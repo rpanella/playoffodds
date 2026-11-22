@@ -13,7 +13,7 @@ Users pick winners of upcoming games and see the playoff odds recalculate as pro
 
 Everything happens inside the same simulated season.
 
-- **Picks affect later games.** With the result-coupled drift built first in M4 ([01](../01-simulation-engine.md) §4), a picked win also nudges that team's later games and playoff matchups, as a real win would move later lines.
+- **Picks affect later games.** With the result-coupled drift built first ([01](../01-simulation-engine.md) §4; its timing is D60), a picked win also nudges that team's later games and playoff matchups, as a real win would move later lines.
 - **Picks don't reshuffle anything else.** Because draws are keyed by sim, purpose and game, a pick changes only what that result touches. Changes against baseline therefore reflect the pick, not reshuffled randomness.
 
 ## 2. Picks, seeds and share links

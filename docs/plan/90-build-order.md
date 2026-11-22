@@ -133,7 +133,7 @@ In priority order (D49, D50, D51):
 
 1. **Clinching scenarios** ([features/14](features/14-clinch-magic-elimination.md) §5): "clinches with…" on team pages and a league scenarios page. Target Week 16, when they matter most.
 2. **NFL postseason:** resume from actual playoff results ([01](01-simulation-engine.md) §7) and show a playoff bracket view. **Must be live by Wild Card weekend.**
-3. **Result-coupled drift** ([01](01-simulation-engine.md) §4), then the **picker** ([features/12](features/12-interactive-picker.md)): the engine in a Web Worker, pick winners, shareable URL. Aim for Weeks 17–18 if possible; otherwise it debuts for the NFL playoffs and the NBA/NHL seasons.
+3. **Result-coupled drift** ([01](01-simulation-engine.md) §4), then the **picker** ([features/12](features/12-interactive-picker.md)): the engine in a Web Worker, pick winners, shareable URL. Aim for Weeks 17–18 if possible; otherwise it debuts for the NFL playoffs and the NBA/NHL seasons. The drift change waits until SportsCrunch's win-total correction is in place and past seasons have injury-adjusted projections (D60). If the picker is ready first, decide then.
 4. **JSON API + MCP** ([features/16](features/16-public-api.md), [05](05-agent-and-search-discovery.md) §3); O3 before announcing the API.
 5. **Calibration check** from the doc 06 backlog, using 2026 data.
 

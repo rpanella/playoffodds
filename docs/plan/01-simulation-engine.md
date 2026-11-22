@@ -84,10 +84,33 @@ All of a team's games read the same path, which is what makes a team's results m
 
 **Beyond the fitted range.** The fit covers 17 weeks. Playoff rounds early in the season can be further out; hold the last increment's variance constant beyond 17 and note it as a limitation.
 
-**Before the picker (M4): add result coupling.** As ported, the walk is drawn up front and doesn't react to simulated results. Pinning the Bills to win next week wouldn't make them stronger afterwards, though real lines move after wins.
-- Measure from line history how much of a team's weekly line movement is explained by its result surprise (`actual − expected`).
-- Add that part as an in-sim update to the team's walk after each round: `W_t += K × (actual − expected)`.
-- Shrink the walk so total movement still matches the measured curve.
+**Result coupling (deferred, D60).** As ported, the walk is drawn up front and doesn't react to simulated results. A team that loses two games it was favored to win is no weaker afterwards. Pinning the Bills to win next week wouldn't make them stronger later either, though real lines move after results.
+
+**Why it matters for every number, not only the picker.** Our win distributions are narrower than Kalshi's (D60).
+- A result-driven update ties a team's remaining games together far more than a random walk with the same total movement. The link between results grows with the update size `K`, while line movement grows with `K²`.
+- In a toy check (one team, 7 games left at 60% each, the same total movement throughout), moving part of the coherent weekly walk into the update raised the win SD:
+
+  | Share of weekly movement driven by results | Win SD |
+  |---|---|
+  | None (today's engine) | 1.36 |
+  | A quarter | 1.45 |
+  | Half | 1.48 |
+  | All | 1.53 |
+
+  Kalshi's average is 1.55.
+
+**Plan:**
+1. Measure `K` on the 2014–2025 weekly boards from PoolCrunch's drift fit: how much a team's lines for later games move after a result, against its result surprise (`actual − expected`). That also gives the share of weekly movement that results explain.
+2. In the engine:
+   - Process each sim's games in week order.
+   - Keep a per-team shift, `W_t += K × (actual − expected)` after each round, and carry it into the playoffs.
+   - Shrink the walk so total movement still matches the measured curve.
+   - Publish it as a new drift ID (`nfl-line-drift@v3`) and engine version.
+3. Re-run `scripts/kalshi-gap.ts` and backtest past seasons. Markets may overreact to results, so a `K` measured from lines could overstate the effect.
+
+**Waiting on:**
+- SportsCrunch's season-win-total correction layer (its Phase 5), so any gap left with Kalshi is about spread rather than means;
+- injury-adjusted projections for past seasons, so the backtest is meaningful.
 
 **Other leagues.** Re-run PoolCrunch's measurement (`driftmodel.py`, `driftgen.fit`) on NBA, NHL and MLB line history before M5 and M6. Use calendar days or weeks as the horizon unit, as fits each league.
 
@@ -152,7 +175,7 @@ These are stated on the methodology page:
 
 - No player-level context beyond what the market prices into each game's probability.
 - Week 18 rest decisions are not modeled.
-- Drift doesn't react to simulated results until the M4 split.
+- Drift doesn't react to simulated results yet (§4, D60).
 - Drift beyond 17 weeks is extrapolated.
 - Score-based tiebreak steps use a draw in simulated worlds.
 
