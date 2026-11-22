@@ -9,10 +9,10 @@ Create a server in Forge:
 
 | Setting | Value |
 |---|---|
-| Provider, region | AWS, us-east-1 (where SportsCrunch is) |
-| Size | t3.medium (2 vCPU, 4 GB) |
+| Provider, region | AWS, us-west-2 (where SportsCrunch is) |
+| Size | t3.small (2 vCPU, 2 GB) before launch; t3.medium (4 GB) if memory runs short |
 | OS | Ubuntu 24.04 |
-| PHP | 8.4 |
+| PHP | 8.5 |
 | Database | MySQL 8, with a database named `podds` |
 | Also | Redis and Node (Forge installs both; the engine needs Node 20 or later) |
 
@@ -82,22 +82,38 @@ SITE_BASIC_AUTH_PASSWORD=
 
 ## 4. Deploy script
 
-Start from Forge's default Laravel deploy script and add the front-end and engine builds after `composer install`
-and before migrations:
+Forge's default zero-downtime Laravel script, with the SSR and engine builds added:
 
 ```bash
+$CREATE_RELEASE()
+
+cd $FORGE_RELEASE_DIRECTORY
+
+$FORGE_COMPOSER install --no-dev --no-interaction --prefer-dist --optimize-autoloader
+
 npm ci
 npm run build:ssr      # the site's assets and the SSR bundle (Vite+); the Wayfinder plugin calls `php artisan`
 npm run build:cli      # the engine and standings CLIs into packages/cli/dist (gitignored)
+
 $FORGE_PHP artisan optimize
+$FORGE_PHP artisan storage:link
 $FORGE_PHP artisan migrate --force
-$FORGE_PHP artisan inertia:stop-ssr   # the SSR daemon (section 5) restarts with the new bundle
+
+$ACTIVATE_RELEASE()
+
+# After activation, so the SSR daemon (section 5) restarts in the new release with the new bundle.
+# --graceful: not an error when the daemon isn't running, as on the first deploy.
+$FORGE_PHP artisan inertia:stop-ssr --graceful
+
+$RESTART_QUEUES()
 ```
 
-Keep Forge's queue restart at the end of the script (`$FORGE_PHP artisan queue:restart` if your script doesn't
-already include it), so the worker loads the new code.
+`npm ci` alone, without Forge's `|| npm install` fallback, so a lockfile out of step with `package.json` fails the
+deploy instead of installing different versions.
 
 ## 5. Scheduler and queue worker
+
+Set these up after the first deploy, once the site's `current` directory exists.
 
 - **Scheduler:** turn on Forge's Laravel scheduler for the site (`php artisan schedule:run` every minute). It runs the
   daily snapshot at 9:00 ET and the `snapshot:watch` poll every 10 minutes (`php artisan schedule:list` shows both).
@@ -110,11 +126,14 @@ already include it), so the worker loads the new code.
 
 ## 6. SportsCrunch
 
-On SportsCrunch, in the account that owns PlayoffOdds' token (use a separate account, not PoolCrunch's):
+PlayoffOdds gets its own SportsCrunch user, separate from PoolCrunch's. Create it on the SportsCrunch server with
+`php artisan make:filament-user`. It can't log in itself (SportsCrunch's panels only admit the admin), so set it up
+as the admin: in the API panel (`https://sportscrunch.com/admin/api`), open Users, then the PlayoffOdds user, and:
 
-1. Set the account's webhook URL to `https://playoffodds.com/webhooks/sportscrunch`.
-2. Create a webhook signing secret and put it in `SPORTSCRUNCH_WEBHOOK_SECRET`.
-3. Make sure webhook sending is switched on in SportsCrunch's production environment.
+1. Set its webhook URL to `https://playoffodds.com/webhooks/sportscrunch`.
+2. Generate a signing secret and put it in `SPORTSCRUNCH_WEBHOOK_SECRET`.
+3. Create a read-only token and put it in `SPORTSCRUNCH_API_KEY`.
+4. Make sure webhook sending is switched on in SportsCrunch's production environment.
 
 ## 7. First run
 
