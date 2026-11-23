@@ -75,6 +75,8 @@ export interface ExactResult {
 }
 
 const TIMEOUT = Symbol('timeout');
+/** The most clubs of one division level with the team that ties are settled among (sets grow as 2^n). */
+const MAX_SETTLED_LEVEL = 8;
 
 /**
  * @param opts.winsOut   Fix the team's remaining games as wins first, for "controls its own destiny".
@@ -134,16 +136,70 @@ export function exactSearch(
   const games = (i: number) => idx.teamGames[i]!.length;
   const rivals = idx.confTeams[idx.confOf[team]!]!.filter((i) => i !== team && (target !== 'division' || idx.divOf[i] === idx.divOf[team]));
 
-  // Ties already settled for the bounds (wild card and top seed). The team's games are all decided, so its record,
-  // conference record and head-to-head results are final. Take a division other than the team's in which every club
-  // that could finish level with it is sure of a better conference record and never lost to... the team never beat
-  // it. Then in any wild-card or seeding tie that includes the team and that division's best-ranked club, the team
-  // can't come out first: it can't win a head-to-head step or sweep against that club, that club can't be swept, and
-  // at conference record the club is ahead. The division's clubs therefore all rank ahead of the team, and a level
-  // one can count against it in a make search. Symmetrically, when the team is sure of the better conference record
-  // and none of the division's clubs ever beat it, they rank behind it, so a level one needn't count in a miss
-  // search; that needs the team never to be pruned for a division rival, so no rival may be able to finish level.
+  // Ties already settled for the bounds. The team's games are all decided, so its record, division and conference
+  // records and head-to-head results are final, and some ties with it already have a known winner: a club level with
+  // the team then surely counts against it, or surely doesn't.
+  //
+  // In the team's division, the division order ranks its level clubs, and a wild-card tie looks at each division's
+  // highest-ranked club first, so the division order decides between the team and a division rival in any tie. That
+  // order picks one club at a time from a shrinking set of level clubs, so the team comes after rival x if it can't be
+  // picked first from any set that holds both (`notPickedFirst`), and before it if x can't be.
+  //
+  // Against another division's club x, in a wild-card or seeding tie that includes the team and x as its division's
+  // highest-ranked club, the team can't come out first if it never beat x and x is sure of the better conference
+  // record: the team can't win a head-to-head step or sweep against x, x can't be swept, and at conference record x
+  // is ahead. Symmetrically, when x never beat the team and the team is sure of the better conference record, x
+  // can't come out first while the team is in the tie, so x never counts in a miss search; that needs the team to be
+  // its division's highest-ranked club in every tie, so every rival that can finish level must rank below it. Either
+  // way the bound also takes the most-counting club of each division as its winner, so the division's other level
+  // clubs must rank below such clubs (make) or above them (miss) in its order: then a make search's settled clubs
+  // always include the division's highest-ranked club in the tie, and a level winner counts exactly when the bound
+  // counts it.
   const n = s.n;
+  const h2hRange = (c: number, set: readonly number[]): [number, number, number] => {
+    let num = 0, den = 0, open = 0;
+    for (const o of set) {
+      if (o === c) continue;
+      const w = s.h2hW[c * n + o]!, l = s.h2hW[o * n + c]!, t = s.h2hT[c * n + o]!;
+      num += 2 * w + t;
+      den += 2 * (w + l + t);
+    }
+    for (const g of idx.teamGames[c]!) {
+      if (s.result[g] === UNPLAYED && set.includes(idx.home[g] === c ? idx.away[g]! : idx.home[g]!)) open++;
+    }
+    return [num, num + 2 * open, den + 2 * open];
+  };
+  const divisionRange = (c: number): [number, number, number] => {
+    let open = 0;
+    for (const g of idx.teamGames[c]!) if (s.result[g] === UNPLAYED && idx.divisionGame[g]) open++;
+    const num = 2 * s.dw[c]! + s.dt[c]!;
+    return [num, num + 2 * open, 2 * (s.dw[c]! + s.dl[c]! + s.dt[c]! + open)];
+  };
+  // Whether club c surely isn't the one the division tiebreaker picks first from `set` (clubs of one division at the
+  // same percentage): some club surely beats it at head-to-head in games among the set, or every club's head-to-head
+  // is decided and equal and some club surely has the better division record. Percentages as [lowest, highest, den].
+  const notPickedFirst = (c: number, set: readonly number[]): boolean => {
+    for (const range of [(z: number) => h2hRange(z, set), divisionRange]) {
+      const r = set.map(range);
+      if (r.some(([, , den]) => den === 0)) return false;
+      const [cLo, cHi, cDen] = r[set.indexOf(c)]!;
+      if (set.some((z, k) => z !== c && r[k]![0] * cDen > cHi * r[k]![2])) return true;
+      if (!r.every(([lo, hi, den]) => lo === hi && lo * cDen === cLo * den)) return false;
+    }
+    return false;
+  };
+  // Whether every club of `clubs` is surely never picked first from a set of `level` that also holds one of `ahead`.
+  // Every set is checked, so past `MAX_SETTLED_LEVEL` level clubs (far beyond any real division) nothing is settled.
+  const allBehind = (clubs: readonly number[], ahead: readonly number[], level: readonly number[]): boolean =>
+    level.length <= MAX_SETTLED_LEVEL &&
+    clubs.every((c) => {
+      const others = level.filter((i) => i !== c);
+      for (let mask = 1; mask < 1 << others.length; mask++) {
+        const set = [c, ...others.filter((_, k) => (mask & (1 << k)) !== 0)];
+        if (set.some((i) => ahead.includes(i)) && !notPickedFirst(c, set)) return false;
+      }
+      return true;
+    });
   const confGames = (i: number) => {
     let open = 0, all = 0;
     for (const g of idx.teamGames[i]!) {
@@ -156,37 +212,60 @@ export function exactSearch(
   const teamConf = { num: 2 * s.cw[team]! + s.ct[team]!, den: 2 * confGames(team).all };
   const ownDivision = idx.divOf[team]!;
   const levelSettled = new Int8Array(n); // per team: +1 counts against the team when level, -1 doesn't, 0 unknown
+  // Level clubs whose tie with the team could be settled once their games (or a division rival's) are decided: the
+  // search branches on their games first.
+  const blocking = new Uint8Array(n);
+  const settled = (i: number) => (levelSettled[i] === 0 ? undefined : levelSettled[i] === 1);
   const settleTies = (): ((i: number) => boolean | undefined) | undefined => {
-    if (target === 'division' || teamConf.den === 0) return undefined;
     const tNum = s.pctNum(team);
     const tG = games(team);
     const canBeLevel = (i: number) => {
       const lo = s.pctNum(i);
       return lo * tG <= tNum * games(i) && (lo + 2 * left[i]!) * tG >= tNum * games(i);
     };
-    if (!make && idx.divTeams[ownDivision]!.some((i) => i !== team && canBeLevel(i))) return undefined;
-    // Conference record applies to a tie only if every club in it has conference games, so one that can be level
-    // with the team and has none could skip the step in any tie, and nothing is settled.
-    if (rivals.some((i) => canBeLevel(i) && confGames(i).all === 0)) return undefined;
     levelSettled.fill(0);
+    blocking.fill(0);
     let any = false;
+    const own = idx.divTeams[ownDivision]!.filter((i) => i !== team && canBeLevel(i));
+    for (const x of own) {
+      // Made: the team is never picked first from a set holding x. Missed: x is never picked first from one holding the team.
+      if (make ? !allBehind([team], [x], [team, ...own]) : !allBehind([x], [team], [team, ...own])) {
+        blocking[x] = 1;
+        continue;
+      }
+      levelSettled[x] = make ? 1 : -1;
+      any = true;
+    }
+    const done = any ? settled : undefined;
+    if (target === 'division' || teamConf.den === 0) return done;
+    if (!make && own.some((i) => levelSettled[i] !== -1)) return done;
+    // Conference record applies to a tie only if every club in it has conference games, so one that can be level
+    // with the team and has none could skip the step in any tie, and nothing more is settled.
+    if (rivals.some((i) => canBeLevel(i) && confGames(i).all === 0)) return done;
     for (const d of idx.divsOfConf[idx.confOf[team]!]!) {
       if (d === ownDivision) continue;
       const level = idx.divTeams[d]!.filter(canBeLevel);
-      if (level.length === 0) continue;
-      const settled = level.every((i) => {
+      // Conference percentages over full schedules, cross-multiplied: the club's worst against the team's, or its best.
+      const sure = level.filter((i) => {
         const { open, all } = confGames(i);
         const num = 2 * s.cw[i]! + s.ct[i]!;
-        // Conference percentages over full schedules, cross-multiplied: the club's worst against the team's, or its best.
         return make
           ? s.h2hW[team * n + i] === 0 && num * teamConf.den > teamConf.num * 2 * all
           : s.h2hW[i * n + team] === 0 && (num + 2 * open) * teamConf.den < teamConf.num * 2 * all;
       });
-      if (!settled) continue;
+      if (sure.length === 0) continue;
+      // The division's winner, when level, must be a club that counts exactly when the bound counts it: a sure club in
+      // a make search (every sure club precedes every other level club), any other in a miss search (every sure club
+      // follows them).
+      const unsure = level.filter((i) => !sure.includes(i));
+      if (make ? !allBehind(unsure, sure, level) : !allBehind(sure, unsure, level)) {
+        for (const i of level) blocking[i] = 1;
+        continue;
+      }
       any = true;
-      for (const i of level) levelSettled[i] = make ? 1 : -1;
+      for (const i of sure) levelSettled[i] = make ? 1 : -1;
     }
-    return any ? (i) => (levelSettled[i] === 0 ? undefined : levelSettled[i] === 1) : undefined;
+    return any ? settled : undefined;
   };
 
   let nodes = 0;
@@ -206,6 +285,9 @@ export function exactSearch(
 
   // The next game to branch on: games of clubs that can still finish level with the team, two such clubs first, then
   // the clubs with the fewest games left (on hard 2020–2023 proofs this took ~10% fewer nodes than the alternatives).
+  // Before those, games of clubs whose tie with the team isn't settled yet but could be (`blocking`, from the last
+  // `settleTies`): deciding them first settles ties that prune whole subtrees. Without it, the 2026 Cardinals' week 12
+  // eliminations playoffstatus.com lists (D64) ran past 60 s; with it, they take 0.1 s.
   const weight = new Int32Array(s.n);
   const pick = (): number => {
     const tLo = s.pctNum(team);
@@ -226,7 +308,7 @@ export function exactSearch(
         if (s.result[g] !== UNPLAYED) continue;
         const h = idx.home[g]!;
         const a = idx.away[g]!;
-        const score = (weight[h]! + weight[a]!) * 64 - left[h]! - left[a]!; // then clubs nearest to decided
+        const score = (blocking[h]! + blocking[a]!) * 4096 + (weight[h]! + weight[a]!) * 64 - left[h]! - left[a]!;
         if (score > bestScore) {
           bestScore = score;
           best = g;
@@ -254,6 +336,26 @@ export function exactSearch(
     }
     if (!weight[h] && !weight[a]) return HOME_FIRST;
     return !!weight[h] !== make ? HOME_FIRST : AWAY_FIRST;
+  };
+  // For a game of a club blocking a settlement, the results that settle the fewest ties against a witness first (in a
+  // make search, clubs settled ahead of the team; in a miss search, behind it), keeping `firstTry`'s order otherwise.
+  // A witness often needs the one result that keeps a tie open, and the other results' subtrees can take minutes to
+  // rule out: in the 2026 Cardinals' week 12, the Packers beating the Bears again, so that the Packers lead the North's
+  // level clubs.
+  const tryOrder = (g: number): readonly Outcome[] => {
+    const base = firstTry(g);
+    if (!blocking[idx.home[g]!] && !blocking[idx.away[g]!]) return base;
+    const against = make ? 1 : -1;
+    const settledAgainst = base.map((outcome) => {
+      play(g, outcome);
+      settleTies();
+      let k = 0;
+      for (let i = 0; i < n; i++) if (levelSettled[i] === against) k++;
+      undo(g);
+      return k;
+    });
+    settleTies();
+    return base.map((outcome, k) => ({ outcome, cost: settledAgainst[k]! })).sort((x, y) => x.cost - y.cost).map((x) => x.outcome);
   };
 
   // The witness, for `opts.witness`: the results at the moment one is found, any result for a game left open (an
@@ -300,7 +402,7 @@ export function exactSearch(
       return true;
     }
     const g = pick();
-    if (g >= 0) return branch(g, firstTry(g));
+    if (g >= 0) return branch(g, tryOrder(g));
     return judge();
   };
 

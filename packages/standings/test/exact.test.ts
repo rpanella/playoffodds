@@ -14,7 +14,7 @@ import { NeedGames, type Projection, type TieContext, type TieResolver } from '.
 import { computeSeeding } from '../src/core/seeding';
 import { strengthOfVictory } from '../src/core/steps';
 import { AWAY_WIN, HOME_WIN, TIE, type Outcome } from '../src/types';
-import { randomSeason, scenario } from './helpers';
+import { divisionalSeason, randomSeason, scenario } from './helpers';
 
 interface Possible {
   make: boolean;
@@ -106,6 +106,26 @@ const SEASONS = [
   ...Array.from({ length: 6 }, (_, i) => ({ seed: 3000 + i, perTeam: 4 + (i % 2), unplayed: 5, nfc: 4, same: 0.15 })),
   ...Array.from({ length: 4 }, (_, i) => ({ seed: 5000 + i, perTeam: 6, unplayed: 6, nfc: 0, same: 0.6 })),
 ];
+// Seasons scheduled like the NFL's, with the open games mostly division games, for the ties the bounds settle in
+// advance (D64). Picked from a sweep of 3000 against this oracle, which found no mismatch, for the wrong versions of
+// the settling they catch:
+// - only pairs of rivals checked, not every set of level clubs: 3, 8, 185;
+// - division record compared before head-to-head is decided and equal: 18, 23, 99, 185, 200;
+// - another division's sure clubs settled without its other level clubs ranking behind them (make side): 34, 99;
+// - ... or ranking ahead of them (miss side): 61, 200, 221.
+// Four more have 40% of division games taken out, so some rivals meet once or never, and one has none, so no club
+// has a division record (sweeps of 1000 and 300 such found no mismatch).
+const DIVISIONAL = [
+  ...[3, 8, 18, 23, 34, 61, 99, 185, 200, 221].map((seed) => ({ seed, dropped: 0 })),
+  ...[1, 2, 5, 7].map((seed) => ({ seed, dropped: 0.4 })),
+  { seed: 9, dropped: 1 },
+].map(({ seed, dropped }) => ({
+  seed,
+  extra: [4, 6, 8, 10][seed % 4]!,
+  unplayed: 5 + (seed % 3),
+  ties: seed % 5 === 0 ? 0.08 : 0.02,
+  dropped,
+}));
 // Across all seasons: claims the points-only check can't make, and branchings asked for by strength of victory or schedule.
 const totals = { tiebreakOnly: 0, refinements: 0 };
 let witnesses = 0;
@@ -135,9 +155,8 @@ function waysUnder(idx: SeasonIndex, baseline: SeasonState, rules: RulesModule, 
   }
 }
 
-describe('exact clinch search', () => {
-  it.each(SEASONS)('matches the unreduced oracle (seed $seed, $unplayed AFC and $nfc NFC open games)', ({ seed, perTeam, unplayed, nfc, same }) => {
-    const input = randomSeason(seed, perTeam, unplayed, nfc, same);
+/** Every AFC team and target against the oracle, then every status computeClinch reports. */
+function matchesOracle(input: StandingsInput, seed: number): void {
     const { idx, baseline, rules } = prepareSeason(input);
     const possible = oracle(input);
     for (const team of idx.confTeams[idx.conferenceNames.indexOf('AFC')]!) {
@@ -189,6 +208,15 @@ describe('exact clinch search', () => {
       if (st.status === 'eliminated') expect(p.make, `${label} claimed eliminated`).toBe(false);
       if (st.controls_destiny === true) expect(p.missWinningOut, `${label} claimed controls its destiny`).toBe(false);
     }
+}
+
+describe('exact clinch search', () => {
+  it.each(SEASONS)('matches the unreduced oracle (seed $seed, $unplayed AFC and $nfc NFC open games)', ({ seed, perTeam, unplayed, nfc, same }) => {
+    matchesOracle(randomSeason(seed, perTeam, unplayed, nfc, same), seed);
+  });
+
+  it.each(DIVISIONAL)('matches the unreduced oracle on a divisional schedule (seed $seed, $unplayed open games, $dropped dropped)', ({ seed, extra, unplayed, ties, dropped }) => {
+    matchesOracle(divisionalSeason(90000 + seed, extra, unplayed, ties, dropped), seed);
   });
 
   it('exercised claims only tiebreakers can make, and strength-of-victory refinement', () => {
@@ -215,6 +243,22 @@ describe('exact clinch search', () => {
     expect(oracle(input).get(`${s1}|top_seed`)!.make).toBe(true);
     expect(exactSearch(idx, baseline, rules, s1, 'top_seed', 'eliminated').found).toBe(true);
     expect(computeClinch(input, { destiny: false }).statuses.find((st) => st.team === 's1' && st.target === 'top_seed')!.status).toBe('alive');
+  });
+
+  it('settles no tie within a division of more level clubs than it checks', () => {
+    // Found in a review: 32 level rivals made the sets of clubs to check 2^32, which overflowed to none, so every tie
+    // read as settled and both searches found no witness. All 33 clubs are 1-0 and a coin toss decides the division.
+    const clubs = Array.from({ length: 33 }, (_, i) => ({ id: `a${i}`, conference: 'AFC', division: 'AFC East' }));
+    const input: StandingsInput = {
+      league: 'nfl',
+      season: 2026,
+      teams: [...clubs, { id: 'x', conference: 'NFC', division: 'NFC East' }],
+      games: clubs.map((c, i) => ({ id: `g${i}`, season_type: 'regular', home: c.id, away: 'x', status: 'final', home_score: 20, away_score: 10 })),
+    };
+    const { idx, baseline, rules } = prepareSeason(input);
+    const a0 = idx.teamIndex.get('a0')!;
+    expect(exactSearch(idx, baseline, rules, a0, 'division', 'clinched').found).toBe(true);
+    expect(exactSearch(idx, baseline, rules, a0, 'division', 'eliminated').found).toBe(true);
   });
 
   it('decides every team and target once the season is over', () => {

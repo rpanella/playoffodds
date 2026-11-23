@@ -142,3 +142,57 @@ export function randomSeason(seed: number, perTeam: number, unplayed: number, nf
   if (nfcUnplayed > 0) leaveOpen(games.filter((g) => !afc.includes(g.home) && !afc.includes(g.away)), nfcUnplayed);
   return { league: 'nfl', season: 2026, teams, games };
 }
+
+/**
+ * A random season scheduled like the NFL's: every team plays each division rival twice, then about `extra` more
+ * games, mostly against its conference's other divisions. Stronger teams win more often, `tieRate` of games are
+ * tied, and `unplayed` AFC games stay open, nearly all of them division games, as late in a real season. Ties with
+ * a division rival then reach head-to-head and division record, and ties across divisions conference record. With
+ * `dropped`, that share of division games is taken out, so some rivals meet once or never.
+ */
+export function divisionalSeason(seed: number, extra: number, unplayed: number, tieRate: number, dropped = 0): StandingsInput {
+  const r = rng(seed);
+  const teams = fullTeams();
+  const ids = teams.map((t) => t.id);
+  const divisionOf = new Map(teams.map((t) => [t.id, t.division]));
+  const conferenceOf = new Map(teams.map((t) => [t.id, t.conference]));
+  const games: GameInput[] = [];
+  const add = (home: string, away: string) => games.push({ id: `g${games.length}`, season_type: 'regular', home, away, status: 'final', home_score: 0, away_score: 0 });
+  for (const a of ids) for (const b of ids) if (a < b && divisionOf.get(a) === divisionOf.get(b)) {
+    add(a, b);
+    add(b, a);
+  }
+  const divisionGames = games.length;
+  const count = new Map(ids.map((id) => [id, 0]));
+  let guard = 0;
+  while ([...count.values()].some((c) => c < extra) && guard++ < 20_000) {
+    const h = ids[Math.floor(r() * ids.length)]!;
+    if (count.get(h)! >= extra) continue;
+    const pool = r() < 0.8
+      ? ids.filter((id) => conferenceOf.get(id) === conferenceOf.get(h) && divisionOf.get(id) !== divisionOf.get(h))
+      : ids.filter((id) => conferenceOf.get(id) !== conferenceOf.get(h));
+    const a = pool[Math.floor(r() * pool.length)]!;
+    if (count.get(a)! >= extra + 1) continue;
+    count.set(h, count.get(h)! + 1);
+    count.set(a, count.get(a)! + 1);
+    add(h, a);
+  }
+  const strength = new Map(ids.map((id) => [id, r()]));
+  for (const g of games) {
+    const tie = r() < tieRate;
+    [g.home_score, g.away_score] = tie ? [17, 17] : r() < 0.5 + 0.4 * (strength.get(g.home)! - strength.get(g.away)!) ? [24, 17] : [17, 24];
+  }
+  // Dropped games come from their own random stream, so without `dropped` a seed gives the same season as before.
+  const drop = rng(seed + 1);
+  const kept = games.filter((_, i) => i >= divisionGames || drop() >= dropped);
+  const afc = (id: string) => !id.startsWith('x');
+  const division = (g: GameInput) => divisionOf.get(g.home) === divisionOf.get(g.away);
+  const pool = kept.filter((g) => (afc(g.home) || afc(g.away)) && r() < (division(g) ? 0.9 : 0.3));
+  for (let k = 0; k < unplayed && pool.length; k++) {
+    const g = pool.splice(Math.floor(r() * pool.length), 1)[0]!;
+    g.status = 'scheduled';
+    delete g.home_score;
+    delete g.away_score;
+  }
+  return { league: 'nfl', season: 2026, teams, games: kept };
+}

@@ -200,17 +200,20 @@ describe('clinching scenarios', () => {
   });
 
   it('searches a target whose status timed out only on controls-own-destiny', () => {
-    // Found in a review: with a 5-node budget, n1's playoff status is settled as alive but its destiny search runs
-    // out, so the status reads timed_out. Its scenarios are simple: a win clinches, a loss or tie eliminates.
-    const input = randomSeason(8105, 4, 6, 0, 0.7);
+    // Found in a review: with a 3-node budget, w4's playoff status is settled as alive but its destiny search runs
+    // out, so the status reads timed_out. Its scenarios are simple: a win with an n3 win clinches, a loss or tie
+    // eliminates.
+    const input = randomSeason(8101, 4, 6, 0, 0.7);
     let k = 0;
     for (const g of input.games) g.week = g.status === 'final' ? 1 : k++ < 4 ? 2 : 3;
-    const statuses = computeClinch(input, { maxNodes: 5 }).statuses;
-    expect(statuses.find((st) => st.team === 'n1' && st.target === 'playoffs')).toMatchObject({ status: 'alive', timed_out: true });
+    const w4 = (statuses: { team: string; target: string }[]) => statuses.find((st) => st.team === 'w4' && st.target === 'playoffs');
+    expect(w4(computeClinch(input, { maxNodes: 3, destiny: false }).statuses)).toMatchObject({ status: 'alive', timed_out: false });
+    const statuses = computeClinch(input, { maxNodes: 3 }).statuses;
+    expect(w4(statuses)).toMatchObject({ status: 'alive', timed_out: true });
     const out = computeScenarios(input, { maxNodes: 1_000_000, statuses });
-    const words = (outcome: 'clinch' | 'eliminate') => out.scenarios.find((sc) => sc.team === 'n1' && sc.target === 'playoffs' && sc.outcome === outcome)!;
-    expect(words('clinch')).toMatchObject({ complete: true, alternatives: [[{ team: 'n1', result: 'win' }]] });
-    expect(words('eliminate')).toMatchObject({ complete: true, alternatives: [[{ team: 'n1', result: 'loss_or_tie' }]] });
+    const words = (outcome: 'clinch' | 'eliminate') => out.scenarios.find((sc) => sc.team === 'w4' && sc.target === 'playoffs' && sc.outcome === outcome)!;
+    expect(words('clinch')).toMatchObject({ complete: true, alternatives: [[{ team: 'w4', result: 'win' }, { team: 'n3', result: 'win' }]] });
+    expect(words('eliminate')).toMatchObject({ complete: true, alternatives: [[{ team: 'w4', result: 'loss_or_tie' }]] });
   });
 
   it('takes the earliest week with a game to play, by kickoff, and needs a week on every open game', () => {
