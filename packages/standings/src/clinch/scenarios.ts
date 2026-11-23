@@ -1,11 +1,12 @@
-// Clinching and elimination scenarios for this week (features/14 §5, D59).
+// Clinching and elimination scenarios for this week (features/14 §5, D62, D63).
 //
 // For a team and a target it hasn't settled, the scenarios are the results of this week's games under which it
 // clinches the target (or is eliminated from it) whatever happens afterwards: a list of alternatives, each a set of
 // game results that together decide it, whatever the week's other games and every later game do. Each alternative
 // is minimal (widening or dropping any of its conditions would no longer decide it), and together they cover every
 // way it can happen this week. The list says when it isn't complete (time ran out, or it would be too long); every
-// alternative listed still decides it.
+// alternative listed still decides it. Once a week is down to its last game or two, "this week" is the next one,
+// with those games among its conditions.
 //
 // The week's results are split into cubes: some games' results set, the rest open. A cube is kept when the exact
 // search (exact.ts) finds no completion of everything still open in which the team misses the target (makes it,
@@ -16,6 +17,11 @@
 // cube splits on one of its open games: the team's own first, then games of clubs that can still finish level with
 // it. Cubes are taken fewest games first, so if time runs out the simplest alternatives are already found. The
 // kept cubes are then merged into their prime implicants (implicants.ts): the alternatives.
+//
+// A team's lists share what they find, since the targets nest (as in compute.ts): a division title clinches a
+// playoff spot, and a playoff elimination is a division and top-seed elimination. So a cube kept for a stronger
+// list is kept for a weaker one without a search, and a witness for a weaker one (the team misses the playoffs, so
+// misses the division too) is one for the stronger.
 //
 // Strength of victory is what makes lists long: when it decides a race, each combination of the results that move
 // it can count, so the exact list for the 2024 NFC West in week 17 ("4 wins among these 6 teams") runs to scores of
@@ -36,7 +42,7 @@ import { buildProblem, type ClinchQuestion, type ClinchTarget } from './problem'
 import { branchAndBound } from './solvers';
 
 /** Bump when the scenario method changes; snapshots record it with each scenario. */
-export const SCENARIO_METHOD = 'exact-scenarios@1';
+export const SCENARIO_METHOD = 'exact-scenarios@2';
 
 export type ScenarioOutcome = 'clinch' | 'eliminate';
 export type GameResult = 'home' | 'away' | 'tie';
@@ -71,6 +77,8 @@ export interface Scenario {
   runtime_ms: number;
   /** With `opts.diagnostics`: exact searches by kind, as [count, ms]. */
   searches?: Record<'out_of_reach' | 'decide' | 'rule_out' | 'transfer', [number, number]>;
+  /** With `opts.diagnostics`: cubes kept without a search, because a stronger list for the team had kept them. */
+  borrowed?: number;
 }
 
 /** `scenarios-output/1`. */
@@ -82,10 +90,15 @@ export interface ScenariosOutput {
   league: string;
   season: number;
   as_of: string | null;
-  /** The week the scenarios are about: the earliest with a game still to play. Null when the season is over. */
+  /**
+   * The week the scenarios are about: the earliest with a game still to play, or the one after it once that one has
+   * at most two games left (from Sunday evening, next week's scenarios). Null when the season is over.
+   */
   week: number | null;
-  /** That week's games still to play, by kickoff. */
+  /** The games the scenarios are over, by kickoff: that week's games still to play, and any carried into it. */
   games: string[];
+  /** Of `games`, those of the week before still to play (its last game or two), carried into this week's scenarios. */
+  carried: string[];
   /** Each team and target not yet clinched or eliminated, both ways. */
   scenarios: Scenario[];
   runtime_ms: number;
@@ -143,6 +156,11 @@ const MAX_QUEUE = 50_000;
 const MERGE_MS = 3000;
 const MERGE_GRACE_MS = 20_000;
 const MERGE_ALWAYS = 200;
+/**
+ * A week with this few games still to play is carried into the next week's scenarios: once Sunday's late games
+ * are done (Sunday and Monday night left), the next week's scenarios are what fans look for.
+ */
+const CARRY_GAMES = 2;
 
 /**
  * The scenarios for one team, target and outcome. A cube is an Int8Array over this week's games: 0 for open,
@@ -158,7 +176,13 @@ class Explorer {
   /** A cube left undecided: the list can't be complete. */
   unknown = false;
   cubes = 0;
+  borrowed = 0;
   ms = 0;
+  /**
+   * The team's lists for stronger targets, the same outcome: a cube one of them keeps is kept here too, and a
+   * witness found here is one for them (see the header).
+   */
+  stronger: Explorer[] = [];
   readonly searches: Record<'out_of_reach' | 'decide' | 'rule_out' | 'transfer', [number, number]> = { out_of_reach: [0, 0], decide: [0, 0], rule_out: [0, 0], transfer: [0, 0] };
   private readonly witnesses: Int8Array[] = [];
   /** This week's results of verified witnesses: combinations known not to decide it. */
@@ -234,6 +258,13 @@ class Explorer {
   }
 
   private examine(cube: Int8Array, deadline: number, searchMs: number, retryLater: boolean): void {
+    // Inside a cube a stronger list kept: every combination in it decides this one too.
+    if (this.stronger.some((e) => e.kept.some((k) => k.every((o, v) => o === 0 || o === cube[v])))) {
+      this.borrowed++;
+      this.kept.push(cube);
+      return;
+    }
+
     const { week } = this.ctx;
     const s = this.s;
     s.copyFrom(this.ctx.baseline);
@@ -324,6 +355,11 @@ class Explorer {
   }
 
   private remember(witness: Int8Array, verified: boolean): void {
+    this.store(witness, verified);
+    for (const e of this.stronger) e.store(witness, verified);
+  }
+
+  private store(witness: Int8Array, verified: boolean): void {
     this.witnesses.unshift(witness);
     if (this.witnesses.length > WITNESSES_KEPT) this.witnesses.pop();
     if (verified) {
@@ -474,20 +510,27 @@ function condition(
   };
 }
 
-/** This week's open games: the earliest week with a game still to play (by `week`), by kickoff. */
-function thisWeek(input: StandingsInput, idx: SeasonIndex, baseline: SeasonState): { week: number | null; games: number[] } {
+/**
+ * This week's open games, by kickoff: those of the earliest week with a game still to play (by `week`), or, once
+ * that week has at most `CARRY_GAMES` left, those of the next such week together with them (`carried`).
+ */
+function thisWeek(input: StandingsInput, idx: SeasonIndex, baseline: SeasonState): { week: number | null; games: number[]; carried: number[] } {
   const byId = new Map(input.games.map((g) => [g.id, g]));
   const open = idx.gameIds.map((id, g) => ({ g, game: byId.get(id)! })).filter(({ g }) => baseline.result[g] === UNPLAYED);
-  if (open.length === 0) return { week: null, games: [] };
+  if (open.length === 0) return { week: null, games: [], carried: [] };
   for (const { game } of open) {
     if (!Number.isInteger(game.week)) throw new InputError(`game ${game.id} has no week; scenarios need the week of every game still to play`);
   }
-  const week = Math.min(...open.map(({ game }) => game.week!));
+  const weeks = [...new Set(open.map(({ game }) => game.week!))].sort((a, b) => a - b);
+  const first = weeks[0]!;
+  const next = weeks.length > 1 && open.filter(({ game }) => game.week === first).length <= CARRY_GAMES ? weeks[1]! : null;
+  const byKickoff = (x: (typeof open)[number], y: (typeof open)[number]) => (x.game.start ?? '').localeCompare(y.game.start ?? '') || x.game.id.localeCompare(y.game.id);
   const games = open
-    .filter(({ game }) => game.week === week)
-    .sort((x, y) => (x.game.start ?? '').localeCompare(y.game.start ?? '') || x.game.id.localeCompare(y.game.id))
+    .filter(({ game }) => game.week === first || game.week === next)
+    .sort(byKickoff)
     .map(({ g }) => g);
-  return { week, games };
+  const carried = next === null ? [] : games.filter((g) => byId.get(idx.gameIds[g]!)!.week === first);
+  return { week: next ?? first, games, carried };
 }
 
 /**
@@ -499,7 +542,7 @@ function thisWeek(input: StandingsInput, idx: SeasonIndex, baseline: SeasonState
 export function computeScenarios(input: StandingsInput, opts: ScenarioOptions = {}): ScenariosOutput {
   const started = performance.now();
   const { rules, idx, baseline } = prepareSeason(input);
-  const { week, games } = thisWeek(input, idx, baseline);
+  const { week, games, carried } = thisWeek(input, idx, baseline);
   const inWeek = new Uint8Array(idx.gameIds.length);
   for (const g of games) inWeek[g] = 1;
   const ctx: Context = { idx, rules, baseline, week: games, inWeek, maxNodes: opts.maxNodes };
@@ -526,14 +569,33 @@ export function computeScenarios(input: StandingsInput, opts: ScenarioOptions = 
       }
     }
   }
+  // Each list shares with the team's lists for stronger targets: a top-seed clinch is a division clinch, which is a
+  // playoff clinch; a playoff elimination is a division elimination, which is a top-seed elimination.
+  const strongestFirst = (e: Explorer): ClinchTarget[] => (e.outcome === 'clinch' ? ['top_seed', 'division', 'playoffs'] : ['playoffs', 'division', 'top_seed']);
+  for (const e of explorers) {
+    const order = strongestFirst(e);
+    const stronger = new Set(order.slice(0, order.indexOf(e.target)));
+    e.stronger = explorers.filter((x) => x.team === e.team && x.outcome === e.outcome && stronger.has(x.target));
+  }
   // Clinches first, then eliminations from a playoff spot or division title, then from the top seed (a weak team's
-  // top-seed elimination is the slowest list and the least read). If the first pass runs out of time, the lists
-  // left unexamined are the last of these.
+  // top-seed elimination is the slowest list and the least read); within each, stronger targets first, so that
+  // what they keep is there for the weaker ones. If the first pass runs out of time, the lists left unexamined are
+  // the last of these.
   const rank = (e: Explorer) => (e.outcome === 'clinch' ? 0 : e.target === 'top_seed' ? 2 : 1);
-  explorers.sort((x, y) => rank(x) - rank(y));
+  explorers.sort((x, y) => rank(x) - rank(y) || strongestFirst(x).indexOf(x.target) - strongestFirst(y).indexOf(y.target));
 
   if (onePass) {
-    for (const e of explorers) e.run(Infinity, Infinity, { maxCubes: opts.maxCubes });
+    // Turns of a cube each, interleaving the lists as the timed turns do: a stronger list gets the witnesses a
+    // weaker one finds while it still has cubes to examine.
+    const cap = opts.maxCubes ?? Infinity;
+    for (let more = true; more; ) {
+      more = false;
+      for (const e of explorers) {
+        if (!e.pending || e.cubes >= cap) continue;
+        e.run(Infinity, Infinity, { maxCubes: Math.min(cap, e.cubes + 1) });
+        more = true;
+      }
+    }
   } else {
     for (const e of explorers) e.run(Math.min(end, performance.now() + (opts.firstPassMs ?? 2000)), searchMs, { retryLater: true });
     // Then turns for those still incomplete, in the same order, until the run's time is up.
@@ -589,7 +651,7 @@ export function computeScenarios(input: StandingsInput, opts: ScenarioOptions = 
       return vars.map((v) => condition(idx, games[v]!, c[v]!, e.team, racing, distance));
     });
     const searches = opts.diagnostics
-      ? { searches: Object.fromEntries(Object.entries(e.searches).map(([k, [n, ms]]) => [k, [n, Math.round(ms)]])) as Scenario['searches'] }
+      ? { searches: Object.fromEntries(Object.entries(e.searches).map(([k, [n, ms]]) => [k, [n, Math.round(ms)]])) as Scenario['searches'], borrowed: e.borrowed }
       : {};
     return { team: idx.teamIds[e.team]!, target: e.target, outcome: e.outcome, complete, alternatives, cubes: e.cubes, runtime_ms: Math.round(e.ms), ...searches };
   });
@@ -604,6 +666,7 @@ export function computeScenarios(input: StandingsInput, opts: ScenarioOptions = 
     as_of: input.as_of ?? null,
     week,
     games: games.map((g) => idx.gameIds[g]!),
+    carried: carried.map((g) => idx.gameIds[g]!),
     scenarios,
     runtime_ms: Math.round(performance.now() - started),
   };

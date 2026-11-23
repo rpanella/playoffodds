@@ -115,11 +115,11 @@ Only teams the simulation puts at or very near 0% or 100% for a target need a se
   - The test (`clinch.test.ts`) replays week by week with a fixed node budget (30,000 per search, the same on any machine). It keeps "never ahead", "every official entry proven by season's end" and a baseline of 245 in the same week.
 - **Live:** compare with the official markers each snapshot. If we show clinched and the official source never does, investigate as a bug. Official-only clinches are expected (lag).
 
-## 5. Clinching scenarios (built 2026-11-23, D62)
+## 5. Clinching scenarios (built 2026-11-23, D62, D63)
 
 The text fans look for each week: "Bills clinch a playoff spot with: a win; or a tie plus a Jaguars loss; or a Jaguars loss plus a Colts loss."
 
-**What's computed.** For every team and target not yet clinched or eliminated (playoff spot, division title, No. 1 seed), both ways: the results of this week's games under which the team clinches the target, and those under which it's eliminated, whatever happens afterwards. "This week" is the earliest week with a game still to play, so after Thursday night the lists cover the rest of the week. Later weeks stay open: a clinch that needs next week's results too isn't listed until then.
+**What's computed.** For every team and target not yet clinched or eliminated (playoff spot, division title, No. 1 seed), both ways: the results of this week's games under which the team clinches the target, and those under which it's eliminated, whatever happens afterwards. "This week" is the earliest week with a game still to play, so after Thursday night the lists cover the rest of the week. Once that week is down to its last two games (in practice Sunday and Monday night), it's the next week instead, with those games among its conditions (D63): from Sunday evening through Monday, the next week's scenarios are what fans look for. The week with games carried is stored as the scenarios' week, and pages name the carried games ("week 12, with week 11's CIN at WSH"). Later weeks stay open: a clinch that needs results beyond these isn't listed until then.
 
 **What's stored** (`clinch_scenarios`, one row per team, target and outcome). A list of alternatives, each a set of conditions that together decide it, whatever the week's other games and every later game do.
 - **A condition** is a game and the results that meet it: one or two of home win, away win and tie. It is also worded from one side for display (win, loss, tie, win or tie, loss or tie, win or loss): the team's own game from its side, otherwise from the club racing it (the nearer one in the standings if both are), otherwise from the club it goes against.
@@ -133,6 +133,7 @@ The text fans look for each week: "Bills clinch a playoff spot with: a win; or a
   - On points alone, with the team's own game at its best and every other open game this week at its worst for it, the later games can still leave it short whatever the tiebreakers say. Mid-season this settles nearly every list at once (week 11 of 2026: 180 lists in 0.1 s).
   - A witness (a completion of the later games in which the team misses) beats every combination of the cube's open games: the opposite search, now requiring the result however the unknowable steps go (`allTies`), finds none in which the team is sure to make it.
   - Witnesses found in one cube are tried first in the next, and a witness's later games can show that a cube holds a combination that doesn't decide it (no search of its own needed). A witness that rests on an unrefined strength-of-victory choice is refined all the way first, since it may not be real.
+- **A team's lists share what they find**, because the targets nest (§3): a top-seed clinch is a division clinch, which is a playoff clinch, and a playoff elimination is a division elimination, which is a top-seed elimination. A cube a stronger list kept is kept by the weaker one without a search, and a witness found by the weaker one (the team misses the playoffs, so it misses the division) is tried by the stronger. Stronger lists run first.
 - **Otherwise it splits** on one open game: the team's own first, then games of clubs that can still finish level with it.
 - Cubes are taken fewest games first, so if time runs out the simplest alternatives are already found.
 - The kept cubes are merged into all their prime implicants by iterated consensus (`implicants.ts`).
@@ -143,13 +144,16 @@ The text fans look for each week: "Bills clinch a playoff spot with: a win; or a
 - **Weeks 12–15:** every run uses its 4 minutes, and 3–15 of 98–190 lists stay incomplete. Most are top-seed eliminations of weak teams and eliminations of teams barely alive, but some are contenders' playoff clinches (2023 Ravens, Cowboys and 49ers; 2024 Eagles, Lions and Packers; 2025 Rams), where finding the completions that keep a team out takes seconds per cube, as in the status search.
 - **Weeks 16–17:** 0–7 incomplete, in 42 s to 4 minutes. The 2024 NFC West race (strength of victory, above) is four of them.
 - **Week 18:** every list complete, in under 0.3 s, and the same as the league's.
-- **Mid-season:** after Sunday of 2026 week 11, with one game left, 180 lists (all "can't happen this week") in 0.1 s.
+- **Mid-season:** after Sunday of 2026 week 11, with one game left and before carrying (D63), 180 lists (all "can't happen this week") in 0.1 s.
 - Once some of the week's games are played (Thursday night, each Sunday slot) there are fewer games to combine, so later runs in the week are faster.
 
-Faster lists would come from reusing the status search's witnesses (it has already found most of the completions that keep a team out) or from splitting the run across processes.
+**Where the time goes.** Not in the status search's own questions: each list's first cube is that question, and it takes milliseconds (2024 week 13: 1–7 ms for each of the 15 lists left incomplete). The time goes to a few cubes per list whose exact search runs out, five or six weeks from the end: whether a weak team is out once some of this week's results go against it, or whether a contender is in. Sharing between a team's lists (above) settles some of these (2024 week 13: 15 lists incomplete before, 12 after) and none in the other weeks measured (2023–2025 weeks 13–14). Faster lists need a faster exact search on such cubes, or the run split across processes.
+
+**Compared with playoffstatus.com** (the only site we know that lists every team's scenarios; it lists them by seed, and its elimination from the 7th seed is ours from a playoff spot). For 2026 week 12 with week 11's Monday game, it gives two ways the Cardinals are eliminated, each needing a tie (Lions–Bears or Rams–Packers). Our search can't settle that list: in 15 minutes it found no way and couldn't rule them out, and with either case's five results set, or all 17 games set, the exact search decided nothing in 10 minutes. A comparison waits on a faster exact search for such eliminations.
 
 **Checks** (`packages/standings/test/clinch-scenarios.test.ts`):
 - On random seasons, an unreduced oracle judges every combination of this week's results over every completion of the later games and every way the unknowable steps could go. Every alternative must decide what it claims, every list must be complete and cover every combination that does, and no alternative may be widened or shortened and still decide it. Breaking the points-only rule-out makes these fail.
+- The oracle seasons include weeks down to one or two games, carried into the next week; a separate check covers which week's games are taken (a week with three left stays alone, and the last week has nothing to carry into). Breaking the carrying, or sharing in the wrong direction between a team's lists, makes these fail.
 - 2024 week 18 gives the league's lists (Denver's playoff spot, Baltimore's division).
 - Prime implicants match brute force on random functions.
 

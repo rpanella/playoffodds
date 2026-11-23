@@ -3,6 +3,7 @@ import { Head, Link } from '@inertiajs/vue3';
 import { computed } from 'vue';
 import ScenarioLists from '@/components/ScenarioLists.vue';
 import SiteLayout from '@/layouts/SiteLayout.vue';
+import { carriedGames } from '@/lib/format';
 import type { League, Meta, Scenarios } from '@/types/odds';
 
 const props = defineProps<{
@@ -13,6 +14,9 @@ const props = defineProps<{
 
 const title = computed(() =>
     `${props.league.name} Clinching Scenarios ${props.meta?.season ?? ''}`.trim(),
+);
+const carriedText = computed(() =>
+    carriedGames(props.scenarios?.carried ?? []),
 );
 const conferences = computed(() => {
     const out: Record<string, NonNullable<Scenarios>['lists']> = {};
@@ -39,10 +43,13 @@ const conferences = computed(() => {
         <p v-else-if="scenarios.week === null">The regular season is over.</p>
         <template v-else>
             <p class="mb-2">
-                Week {{ scenarios.week }}: every way this week's results can
-                clinch a playoff spot, a division or the No. 1 seed, or end a
-                team's chances, whatever happens after this week. Each line is
-                one way; all of its results must happen.
+                Week {{ scenarios.week
+                }}<template v-if="scenarios.carried.length">
+                    (with {{ carriedText }})</template
+                >: every way this week's results can clinch a playoff spot, a
+                division or the No. 1 seed, or end a team's chances, whatever
+                happens after this week. Each line is one way; all of its
+                results must happen.
             </p>
             <p v-if="!scenarios.lists.length">
                 No team can clinch or be eliminated this week.

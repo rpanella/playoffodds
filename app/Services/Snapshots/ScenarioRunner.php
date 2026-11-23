@@ -114,6 +114,8 @@ class ScenarioRunner
             return [
                 'method' => $output['method'],
                 'week' => $output['week'],
+                // The week before's last games still to play, carried into this week's scenarios.
+                'carried' => array_map($gameId, $output['carried'] ?? []),
                 'runtime_ms' => $output['runtime_ms'],
                 'lists' => count($output['scenarios']),
                 'incomplete' => count(array_filter($output['scenarios'], fn (array $sc): bool => ! $sc['complete'])),

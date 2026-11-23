@@ -126,9 +126,10 @@ class LeagueOdds
      * This week's clinching scenarios (features/14 §5): for each team (or just `$team`), every target it can clinch
      * or be eliminated from with this week's results, and every way; plus the lists the search couldn't finish,
      * found ways or not. Only the current snapshot's own: unlike a clinch, a scenario list from before a result came
-     * in is out of date. Null while its job runs or if it failed.
+     * in is out of date. Null while its job runs or if it failed. `carried` names the week before's last games
+     * still to play when they're part of this week's scenarios (from Sunday evening on).
      *
-     * @return array{week: int|null, lists: list<array<string, mixed>>}|null
+     * @return array{week: int|null, carried: list<array{week: int|null, game: string}>, lists: list<array<string, mixed>>}|null
      */
     public function scenarios(Season $season, Snapshot $snapshot, ?SeasonTeam $team = null): ?array
     {
@@ -144,6 +145,8 @@ class LeagueOdds
         $gameIds = $rows->flatMap(fn (ClinchScenario $sc): array => array_column(array_merge(...$sc->alternatives), 'game_id'))->unique()->values();
         $games = Game::whereIn('id', $gameIds)->get()->keyBy('id');
         $targets = ['playoffs' => 0, 'division' => 1, 'top_seed' => 2];
+        $carriedIds = $snapshot->diagnostics['scenarios']['carried'] ?? [];
+        $carriedIds = is_array($carriedIds) ? $carriedIds : [];
 
         $lists = $rows
             ->sortBy([
@@ -151,7 +154,7 @@ class LeagueOdds
                     <=> [$teams[$b->season_team_id]->conference, $teams[$b->season_team_id]->division, $teams[$b->season_team_id]->team->name],
                 fn (ClinchScenario $a, ClinchScenario $b): int => [$a->outcome !== ClinchScenario::CLINCH, $targets[$a->target] ?? 9] <=> [$b->outcome !== ClinchScenario::CLINCH, $targets[$b->target] ?? 9],
             ])
-            ->map(function (ClinchScenario $sc) use ($teams, $games): array {
+            ->map(function (ClinchScenario $sc) use ($teams, $games, $carriedIds): array {
                 $st = $teams[$sc->season_team_id];
 
                 return [
@@ -161,16 +164,21 @@ class LeagueOdds
                     'heading' => self::scenarioHeading($sc->outcome, $sc->target, $st->division),
                     'can' => self::scenarioHeading($sc->outcome, $sc->target, $st->division, after: 'can'),
                     'complete' => $sc->complete,
+                    // A carried game is flagged: its teams also play this week, so "ATL win" alone could be either.
                     'alternatives' => array_map(fn (array $alternative): array => array_map(fn (array $c): array => [
                         'text' => $teams[$c['season_team_id']]->team->abbreviation.' '.self::RESULT_WORDS[$c['result']],
                         'game' => self::gameLabel($games[$c['game_id']], $teams),
+                        'carried' => in_array($c['game_id'], $carriedIds, true),
                     ], $alternative), $sc->alternatives),
                 ];
             })->values()->all();
 
         $week = $snapshot->diagnostics['scenarios']['week'] ?? null;
+        $carried = Game::whereIn('id', $carriedIds)->orderBy('start_at')->orderBy('sc_game_id')->get()
+            ->map(fn (Game $game): array => ['week' => $game->week, 'game' => self::gameLabel($game, $teams)])
+            ->all();
 
-        return ['week' => is_int($week) ? $week : null, 'lists' => array_values($lists)];
+        return ['week' => is_int($week) ? $week : null, 'carried' => array_values($carried), 'lists' => array_values($lists)];
     }
 
     /**

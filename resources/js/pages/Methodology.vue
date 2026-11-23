@@ -66,10 +66,12 @@ defineProps<{
             combination of that week's results: a combination is listed when it
             decides the clinch (or elimination) however every later game turns
             out. Each line is one way, and each is as short as it can be:
-            leaving out any of its results would no longer guarantee it. When
-            strength of victory decides a race, the ways can be too many to work
-            out in time; such a list says it isn't complete, though every way it
-            shows holds.
+            leaving out any of its results would no longer guarantee it. Once a
+            week is down to its last game or two (Sunday and Monday night), the
+            scenarios are next week's, with those games among the results. When
+            a race is close five or six weeks out, or strength of victory
+            decides it, the ways can take too long to work out; such a list says
+            it isn't complete, though every way it shows holds.
         </p>
 
         <h2 class="mt-4 text-lg font-bold">History</h2>

@@ -54,7 +54,7 @@ it('writes this week\'s scenarios after the clinch statuses, for the targets sti
 
     expect($snapshot->clinch_status)->toBe(Snapshot::CLINCH_DONE)
         ->and($snapshot->scenarios_status)->toBe(Snapshot::SCENARIOS_DONE)
-        ->and($snapshot->diagnostics['scenarios'])->toMatchArray(['method' => 'exact-scenarios@1', 'week' => 17, 'incomplete' => 0]);
+        ->and($snapshot->diagnostics['scenarios'])->toMatchArray(['method' => 'exact-scenarios@2', 'week' => 17, 'carried' => [], 'incomplete' => 0]);
     // As the league put the 2024 week 18 races (the helper numbers the weeks 1-17).
     expect(($this->words)($snapshot, 'DEN', 'playoffs', 'clinch'))->toBe([['DEN win_or_tie'], ['CIN loss_or_tie', 'MIA loss_or_tie']])
         ->and(($this->words)($snapshot, 'BAL', 'division', 'clinch'))->toBe([['BAL win_or_tie'], ['PIT loss_or_tie']])
@@ -65,7 +65,21 @@ it('writes this week\'s scenarios after the clinch statuses, for the targets sti
     $rows = ClinchScenario::where('snapshot_id', $snapshot->id)->get();
     expect($rows)->toHaveCount(2 * $alive->count())
         ->and($rows->every(fn (ClinchScenario $sc): bool => $alive->contains(fn (ClinchStatus $c): bool => $c->season_team_id === $sc->season_team_id && $c->target === $sc->target)))->toBeTrue()
-        ->and($rows->every(fn (ClinchScenario $sc): bool => $sc->complete && $sc->week === 17 && $sc->method_version === 'exact-scenarios@1'))->toBeTrue();
+        ->and($rows->every(fn (ClinchScenario $sc): bool => $sc->complete && $sc->week === 17 && $sc->method_version === 'exact-scenarios@2'))->toBeTrue();
+});
+
+it('carries the last two games of a week into the next week scenarios', function () {
+    // Week 16's last two games still to play.
+    $lastTwo = Game::where('week', 16)->orderByDesc('start_at')->orderByDesc('sc_game_id')->limit(2)->get();
+    Game::whereKey($lastTwo->modelKeys())->update(['status' => 'scheduled', 'home_score' => null, 'away_score' => null]);
+    $at = CarbonImmutable::parse(Game::where('status', 'scheduled')->min('start_at'))->subHour();
+
+    $snapshot = ($this->run)($at)->snapshot->refresh();
+
+    expect($snapshot->scenarios_status)->toBe(Snapshot::SCENARIOS_DONE)
+        ->and($snapshot->diagnostics['scenarios']['week'])->toBe(17)
+        ->and($snapshot->diagnostics['scenarios']['carried'])->toEqualCanonicalizing($lastTwo->modelKeys())
+        ->and(ClinchScenario::where('snapshot_id', $snapshot->id)->pluck('week')->unique()->all())->toBe([17]);
 });
 
 it('copies the scenarios when only the odds moved', function () {

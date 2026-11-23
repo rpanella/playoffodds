@@ -36,6 +36,21 @@ export interface Clinch {
     controls_destiny: boolean | null;
 }
 
+/**
+ * The week before's last games, carried into this week's scenarios: "week 11's CIN at WSH" (or "... and ...").
+ * Empty when there are none.
+ */
+export function carriedGames(
+    carried: { week: number | null; game: string }[],
+): string {
+    if (carried.length === 0) {
+        return '';
+    }
+    const games = carried.map((c) => c.game).join(' and ');
+    const week = carried[0]!.week;
+    return week === null ? games : `week ${week}'s ${games}`;
+}
+
 /** The strongest proven status, from the clinch check only (never from a probability). */
 export function clinchLabel(
     clinch: Partial<Record<'playoffs' | 'division' | 'top_seed', Clinch>>,

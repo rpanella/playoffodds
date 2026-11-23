@@ -4,7 +4,7 @@ import { computed } from 'vue';
 import HistoryChart from '@/components/HistoryChart.vue';
 import ScenarioLists from '@/components/ScenarioLists.vue';
 import SiteLayout from '@/layouts/SiteLayout.vue';
-import { change, clinchLabel, pct, record } from '@/lib/format';
+import { carriedGames, change, clinchLabel, pct, record } from '@/lib/format';
 import type { League, Meta, Scenarios, TeamRow } from '@/types/odds';
 
 interface Opponent {
@@ -58,6 +58,9 @@ const title = computed(
     () => `${props.team.name} Playoff Odds ${props.meta.season}`,
 );
 const status = computed(() => clinchLabel(props.team.clinch));
+const carriedText = computed(() =>
+    carriedGames(props.scenarios?.carried ?? []),
+);
 const destiny = computed(
     () =>
         props.team.clinch.playoffs?.status === 'alive' &&
@@ -116,7 +119,10 @@ const where = (g: { home: boolean; neutral: boolean }) =>
         <template v-if="scenarios === null || scenarios.week !== null">
             <h2 class="text-lg font-bold">
                 This week<span v-if="scenarios">
-                    (week {{ scenarios.week }})</span
+                    (week {{ scenarios.week
+                    }}<template v-if="scenarios.carried.length"
+                        >, with {{ carriedText }}</template
+                    >)</span
                 >
             </h2>
             <p v-if="!scenarios" class="mb-4">

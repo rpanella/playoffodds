@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { change, clinchLabel, pct, record } from './format';
+import { carriedGames, change, clinchLabel, pct, record } from './format';
 
 describe('pct', () => {
     it('shows one decimal and never 0% or 100%', () => {
@@ -20,6 +20,21 @@ describe('change', () => {
         expect(change(-0.02)).toBe('▼ 2.0');
         expect(change(0.0002)).toBe('0.0');
         expect(change(null)).toBe('–');
+    });
+});
+
+describe('carried games', () => {
+    it('names the week before and its games', () => {
+        expect(carriedGames([])).toBe('');
+        expect(carriedGames([{ week: 11, game: 'CIN at WSH' }])).toBe(
+            "week 11's CIN at WSH",
+        );
+        expect(
+            carriedGames([
+                { week: 11, game: 'CIN at WSH' },
+                { week: 11, game: 'NYG at DAL' },
+            ]),
+        ).toBe("week 11's CIN at WSH and NYG at DAL");
     });
 });
 

@@ -112,11 +112,12 @@ it('shows the clinching scenarios on the team page and for the league', function
     $this->get('/nfl/denver-broncos')->assertOk()->assertInertia(fn (Assert $page) => $page
         ->component('League/Team')
         ->where('scenarios.week', 17)
+        ->where('scenarios.carried', [])
         ->where('scenarios.lists.0', fn ($list) => $list['outcome'] === 'clinch' && $list['target'] === 'playoffs'
             && $list['heading'] === 'clinch a playoff spot' && $list['complete'] === true
             && $list['alternatives'] === [
-                [['text' => 'DEN win or tie', 'game' => 'KC at DEN']],
-                [['text' => 'CIN loss or tie', 'game' => 'CIN at PIT'], ['text' => 'MIA loss or tie', 'game' => 'MIA at NYJ']],
+                [['text' => 'DEN win or tie', 'game' => 'KC at DEN', 'carried' => false]],
+                [['text' => 'CIN loss or tie', 'game' => 'CIN at PIT', 'carried' => false], ['text' => 'MIA loss or tie', 'game' => 'MIA at NYJ', 'carried' => false]],
             ])
         ->where('scenarios.lists', fn ($lists) => collect($lists)->every(fn ($l) => $l['team']['slug'] === 'denver-broncos')));
 
@@ -141,6 +142,26 @@ it('says when a list could not be worked out in time, and leaves out what cannot
             'target' => 'playoffs', 'outcome' => 'eliminate', 'heading' => 'are eliminated from playoff contention', 'can' => 'be eliminated from playoff contention',
             'complete' => false, 'alternatives' => [],
         ]]));
+});
+
+it('names the games of the week before carried into the scenarios', function () {
+    // As a run with week 16's last two games still to play stores them (ScenarioRunner).
+    $carried = Game::where('week', 16)->orderByDesc('start_at')->orderByDesc('sc_game_id')->limit(2)->get()->sortBy([['start_at', 'asc'], ['sc_game_id', 'asc']])->values();
+    $snapshot = Snapshot::where('id', CurrentSnapshot::value('snapshot_id'))->sole();
+    $snapshot->update(['diagnostics' => array_replace_recursive($snapshot->diagnostics, ['scenarios' => ['carried' => $carried->modelKeys()]])]);
+    $label = fn (Game $g): string => SeasonTeam::with('team')->find($g->away_season_team_id)->team->abbreviation.' at '.SeasonTeam::with('team')->find($g->home_season_team_id)->team->abbreviation;
+
+    // A condition on a carried game is flagged, since its teams also play this week.
+    $game = $carried[0];
+    $home = SeasonTeam::with('team')->find($game->home_season_team_id);
+    ClinchScenario::where(['snapshot_id' => $snapshot->id, 'season_team_id' => SeasonTeam::whereRelation('team', 'slug', 'denver-broncos')->value('id'), 'target' => 'playoffs', 'outcome' => 'clinch'])
+        ->update(['alternatives' => [[['game_id' => $game->id, 'results' => ['home'], 'season_team_id' => $home->id, 'result' => 'win']]]]);
+
+    $this->get('/nfl/scenarios')->assertOk()->assertInertia(fn (Assert $page) => $page
+        ->where('scenarios.week', 17)
+        ->where('scenarios.carried', $carried->map(fn (Game $g): array => ['week' => 16, 'game' => $label($g)])->values()->all()));
+    $this->get('/nfl/denver-broncos')->assertOk()->assertInertia(fn (Assert $page) => $page
+        ->where('scenarios.lists.0.alternatives', [[['text' => $home->team->abbreviation.' win', 'game' => $label($game), 'carried' => true]]]));
 });
 
 it('shows no scenarios while the ones for the latest results are being worked out', function () {

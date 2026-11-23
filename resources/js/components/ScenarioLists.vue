@@ -28,7 +28,12 @@ defineProps<{ lists: ScenarioList[] }>();
                     >
                     <template v-for="(c, j) in alt" :key="j"
                         ><span v-if="j > 0"> + </span
-                        ><span :title="c.game">{{ c.text }}</span></template
+                        ><span :title="c.game"
+                            >{{ c.text
+                            }}<template v-if="c.carried">
+                                ({{ c.game }})</template
+                            ></span
+                        ></template
                     >
                 </li>
             </ol>

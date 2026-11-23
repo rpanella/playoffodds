@@ -13,7 +13,10 @@ import { computeSeeding } from '../src/core/seeding';
 import { AWAY_WIN, HOME_WIN, TIE, type Outcome } from '../src/types';
 import { randomSeason } from './helpers';
 
-/** A random season with `now` of its open games this week (week 2) and the rest later (week 3). */
+/**
+ * A random season with `now` of its open games this week (week 2) and the rest later (week 3). With two or fewer
+ * this week, the scenarios are week 3's, over every open game (those of week 2 carried).
+ */
 function season(seed: number, perTeam: number, unplayed: number, nfc: number, same: number, now: number): StandingsInput {
   const input = randomSeason(seed, perTeam, unplayed, nfc, same);
   let k = 0;
@@ -107,15 +110,18 @@ const SEASONS = [
   ...Array.from({ length: 8 }, (_, i) => ({ seed: 7000 + i, perTeam: 9 + (i % 4), unplayed: 6 + (i % 2), nfc: 0, same: 0.75, now: 3 + (i % 2) })),
   ...Array.from({ length: 4 }, (_, i) => ({ seed: 7100 + i, perTeam: 4 + (i % 2), unplayed: 5, nfc: 3, same: 0.15, now: 4 })),
   ...Array.from({ length: 4 }, (_, i) => ({ seed: 7200 + i, perTeam: 6, unplayed: 7, nfc: 0, same: 0.6, now: 4 })),
+  ...Array.from({ length: 3 }, (_, i) => ({ seed: 7300 + i, perTeam: 8 + i, unplayed: 6, nfc: 0, same: 0.75, now: 1 + (i % 2) })),
 ];
-const totals = { lists: 0, alternatives: 0, widened: 0 };
+const totals = { lists: 0, alternatives: 0, widened: 0, borrowed: 0 };
 
 describe('clinching scenarios', () => {
-  it.each(SEASONS)('match the unreduced oracle (seed $seed, $now of $unplayed open games this week)', ({ seed, perTeam, unplayed, nfc, same, now }) => {
+  it.each(SEASONS)('match the unreduced oracle (seed $seed, $now of $unplayed open games in week 2)', ({ seed, perTeam, unplayed, nfc, same, now }) => {
     const input = season(seed, perTeam, unplayed, nfc, same, now);
-    const out = computeScenarios(input, { maxNodes: 1_000_000, maxCubes: 100_000 });
+    const out = computeScenarios(input, { maxNodes: 1_000_000, maxCubes: 100_000, diagnostics: true });
     const week = out.games;
-    expect(week.length).toBe(now);
+    expect(week.length).toBe(now <= 2 ? unplayed : now);
+    expect(out.carried.length).toBe(now <= 2 ? now : 0);
+    for (const sc of out.scenarios) totals.borrowed += sc.borrowed!;
     const o = oracle(input, week);
     const listed = new Set(out.scenarios.map((sc) => `${sc.team}|${sc.target}|${sc.outcome}`));
     for (let team = 0; team < o.idx.teamIds.length; team++) {
@@ -161,10 +167,11 @@ describe('clinching scenarios', () => {
     }
   });
 
-  it('exercised lists with alternatives', () => {
+  it('exercised lists with alternatives, some kept from a stronger list', () => {
     expect(totals.lists).toBeGreaterThan(100);
     expect(totals.alternatives).toBeGreaterThan(50);
     expect(totals.widened).toBeGreaterThan(100);
+    expect(totals.borrowed).toBeGreaterThan(0);
   });
 
   it('marks a list cut short incomplete, keeping only alternatives that hold', () => {
@@ -220,7 +227,23 @@ describe('clinching scenarios', () => {
     delete open[1]!.week;
     expect(() => computeScenarios(input)).toThrow(InputError);
     const over = { ...input, games: input.games.filter((g) => g.status === 'final') };
-    expect(computeScenarios(over)).toMatchObject({ week: null, games: [], scenarios: [] });
+    expect(computeScenarios(over)).toMatchObject({ week: null, games: [], carried: [], scenarios: [] });
+  });
+
+  it('carries a week down to its last two games into the next one, and the last week stays alone', () => {
+    const input = season(7004, 10, 6, 0, 0.75, 3);
+    const open = input.games.filter((g) => g.status === 'scheduled');
+    open.forEach((g, i) => (g.start = `2026-10-${String(10 + i).padStart(2, '0')}T17:00:00Z`));
+    const run = () => computeScenarios(input, { maxNodes: 1_000_000, statuses: [] });
+    // Three left in week 2: week 2 alone.
+    expect(run()).toMatchObject({ week: 2, games: open.slice(0, 3).map((g) => g.id), carried: [] });
+    // Two left (Sunday and Monday night): week 3's scenarios, those two among the games, by kickoff.
+    open[0]!.week = 4;
+    expect(run()).toMatchObject({ week: 3, games: open.slice(1).map((g) => g.id), carried: [open[1]!.id, open[2]!.id] });
+    // Two left in the last week: nothing to carry them into.
+    for (const g of open.slice(3)) g.week = 2;
+    for (const g of open.slice(0, 4)) Object.assign(g, { status: 'final', home_score: 20, away_score: 17 });
+    expect(run()).toMatchObject({ week: 2, games: open.slice(4).map((g) => g.id), carried: [] });
   });
 
   it('lists the 2024 week 18 races as the league did', () => {

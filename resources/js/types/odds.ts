@@ -54,9 +54,19 @@ export interface ScenarioList {
     can: string;
     /** False: each alternative holds, but there may be others. */
     complete: boolean;
-    /** Each a set of conditions that together decide it, e.g. "BUF win or tie" in "MIA at BUF". */
-    alternatives: { text: string; game: string }[][];
+    /**
+     * Each a set of conditions that together decide it, e.g. "BUF win or tie" in "MIA at BUF". `carried`: the game
+     * is the week before's (its teams also play this week), so pages name it.
+     */
+    alternatives: { text: string; game: string; carried: boolean }[][];
 }
 
-/** Null while the scenarios for the latest results are being worked out. */
-export type Scenarios = { week: number | null; lists: ScenarioList[] } | null;
+/**
+ * Null while the scenarios for the latest results are being worked out. `carried`: the week before's last games
+ * still to play, when they're part of this week's scenarios (from Sunday evening on).
+ */
+export type Scenarios = {
+    week: number | null;
+    carried: { week: number | null; game: string }[];
+    lists: ScenarioList[];
+} | null;
