@@ -37,6 +37,8 @@ function pruneToDivisionLeaders(clubs: number[], ctx: TieContext): number[] {
  * more to the multi-club steps.
  */
 export function pickWinner(clubs: number[], proc: Procedure, ctx: TieContext): number {
+  // In a clinch search, a tie among clubs that all finish below the searched team can't change its outcome.
+  if (ctx.projection?.irrelevant(clubs)) return clubs[0]!;
   let set = clubs;
   if (proc.pruneToDivisionLeaders && set.length > 2) set = pruneToDivisionLeaders(set, ctx);
   if (set.length === 1) return set[0]!;
@@ -45,8 +47,10 @@ export function pickWinner(clubs: number[], proc: Procedure, ctx: TieContext): n
     return ctx.divisionRank(set[0]!) < ctx.divisionRank(set[1]!) ? set[0]! : set[1]!;
   }
   const steps = set.length === 2 ? proc.twoClub : proc.multiClub;
+  // Points are known only once every game has been played with a score.
+  const scoresKnown = ctx.s.scoresComplete && !ctx.projection?.open;
   for (const step of steps) {
-    if (step.needs && !(step.needs === 'scores' && ctx.s.scoresComplete)) {
+    if (step.needs && !(step.needs === 'scores' && scoresKnown)) {
       const winner = ctx.resolver.decide(set, NEEDS_REASON[step.needs], ctx);
       ctx.trace?.push({ context: ctx.label, clubs: ids(ctx, set), step: `${step.id} (${NEEDS_REASON[step.needs]})`, survivors: ids(ctx, [winner]) });
       return winner;

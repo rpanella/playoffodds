@@ -92,10 +92,10 @@ JavaScript workspaces (npm or pnpm, chosen at scaffold time) let the Laravel Vit
 |---|---|---|
 | M0 Engine spike | Oct 22 – ~Nov 2 | NFL standings engine passing 2020–2025 golden seeds; simulator with measured drift running on live 2026 data |
 | M1 Pipeline | ~Nov 2 – ~Nov 16 | Laravel app syncing SportsCrunch, publishing snapshots on a schedule, 2026 history backfilled |
-| Clinch track | ~Nov 2 – ~Dec 4 (parallel) | Clinch/elimination check validated against brute force and 2020–2025 history, wired into snapshots |
+| Clinch track | ~Nov 2 – ~Dec 11 (parallel) | Clinch/elimination check under the real tiebreakers, validated against brute force and 2020–2025 history, wired into snapshots; then clinching scenarios (D58, D59) |
 | M2 Site | ~Nov 16 – ~Dec 11 | Public pages, history chart, clinch badges, methodology, mobile layout |
 | M3 Launch | ~Dec 16 (before Week 15) | Launch checklist done, public |
-| M4 Late season | Dec – Jan | Clinching scenarios, NFL postseason resume (by Wild Card), result-coupled drift + picker, JSON API + MCP |
+| M4 Late season | Dec – Jan | NFL postseason resume (by Wild Card), picker, JSON API + MCP |
 | M5 NBA + NHL | Jan – Mar 2027 | Both leagues live before the stretch runs |
 | M6 MLB | by Opening Day 2027 | MLB live |
 

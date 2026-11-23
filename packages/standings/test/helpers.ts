@@ -89,3 +89,56 @@ export function nfcLosses(team: string, n: number): string[] {
   const opponents = ['xw2', 'xw1', 'xs2', 'xs1', 'xn2', 'xn1', 'xe2', 'xe1'];
   return Array.from({ length: n }, (_, i) => `${team}<${opponents[i % opponents.length]}`);
 }
+
+/** Deterministic pseudo-random numbers (mulberry32). */
+export function rng(seed: number) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/**
+ * A random season: every team plays `perTeam` games against random opponents (its own conference with
+ * probability `sameConference`), all final except `unplayed` games chosen among AFC teams and `nfcUnplayed`
+ * among NFC teams. Ties are rare but present. Few conference games make ties reach strength of victory.
+ */
+export function randomSeason(seed: number, perTeam: number, unplayed: number, nfcUnplayed = 0, sameConference = 0.75): StandingsInput {
+  const r = rng(seed);
+  const teams = fullTeams();
+  const ids = teams.map((t) => t.id);
+  const afc = ids.filter((id) => !id.startsWith('x'));
+  const games: GameInput[] = [];
+  const count = new Map(ids.map((id) => [id, 0]));
+  let guard = 0;
+  while ([...count.values()].some((c) => c < perTeam) && guard++ < 10_000) {
+    const h = ids[Math.floor(r() * ids.length)]!;
+    if (count.get(h)! >= perTeam) continue;
+    const pool = r() < sameConference ? ids.filter((id) => id.startsWith('x') === h.startsWith('x')) : ids;
+    const a = pool[Math.floor(r() * pool.length)]!;
+    if (a === h || count.get(a)! >= perTeam + 1) continue;
+    count.set(h, count.get(h)! + 1);
+    count.set(a, count.get(a)! + 1);
+    games.push({ id: `g${games.length}`, season_type: 'regular', home: h, away: a, status: 'final', home_score: 0, away_score: 0 });
+  }
+  for (const g of games) {
+    const u = r();
+    [g.home_score, g.away_score] = u < 0.02 ? [17, 17] : u < 0.52 ? [24, 17] : [17, 24];
+  }
+  // Leave `unplayed` AFC games open, and `nfcUnplayed` games between NFC teams (they move AFC strength of victory).
+  const leaveOpen = (pool: GameInput[], n: number) => {
+    for (let k = 0; k < n && pool.length; k++) {
+      const g = pool.splice(Math.floor(r() * pool.length), 1)[0]!;
+      g.status = 'scheduled';
+      delete g.home_score;
+      delete g.away_score;
+    }
+  };
+  leaveOpen(games.filter((g) => afc.includes(g.home) || afc.includes(g.away)), unplayed);
+  if (nfcUnplayed > 0) leaveOpen(games.filter((g) => !afc.includes(g.home) && !afc.includes(g.away)), nfcUnplayed);
+  return { league: 'nfl', season: 2026, teams, games };
+}

@@ -1,4 +1,5 @@
-import type { TieContext } from './context';
+import { NeedGames, type TieContext } from './context';
+import type { SeasonState } from './season';
 
 /**
  * One tiebreak step. `apply` returns the clubs that survive it (all of them when the step
@@ -130,49 +131,106 @@ export function commonGamesPct(minimum = 0): Step {
   };
 }
 
-/** Combined percentage of the opponents each club defeated, one entry per win. */
-export const strengthOfVictory: Step = {
-  id: 'strength_of_victory',
-  apply(clubs, ctx) {
-    const { idx, s } = ctx;
-    const num: number[] = [];
-    const den: number[] = [];
-    for (const c of clubs) {
-      let a = 0, b = 0;
-      for (const g of idx.teamGames[c]!) {
-        if (s.gameResultFor(g, c) !== 1) continue;
-        const o = opponent(ctx, g, c);
-        a += s.pctNum(o);
-        b += s.pctDen(o);
+/**
+ * Combined percentage of the opponents in each club's `counted` games (wins for strength of victory, all games
+ * for strength of schedule), one entry per game. `emptyIsZero`: a club with no counted games scores 0 instead
+ * of making the step inapplicable.
+ *
+ * Under a projection (a clinch search) the percentages are the opponents' final ones, over full schedules, and
+ * unplayed games among the opponents are still open. When the best club depends on them, the search either
+ * branches on them or lets the resolver pick among the clubs that could come out best.
+ */
+function opponentsPct(id: string, counted: (s: SeasonState, g: number, c: number) => boolean, emptyIsZero: boolean): Step {
+  return {
+    id,
+    apply(clubs, ctx) {
+      const { idx, s, projection } = ctx;
+      if (!projection) {
+        const num: number[] = [];
+        const den: number[] = [];
+        for (const c of clubs) {
+          let a = 0, b = 0;
+          for (const g of idx.teamGames[c]!) {
+            if (!counted(s, g, c)) continue;
+            const o = opponent(ctx, g, c);
+            a += s.pctNum(o);
+            b += s.pctDen(o);
+          }
+          num.push(a);
+          den.push(b === 0 && emptyIsZero ? 1 : b);
+        }
+        return bestRatio(clubs, num, den);
       }
-      num.push(a);
-      den.push(b === 0 ? 1 : b);
-    }
-    return bestRatio(clubs, num, den);
-  },
-};
+
+      const own = clubs.flatMap((c) => idx.teamGames[c]!.filter((g) => s.result[g] === 0));
+      if (own.length > 0) throw new NeedGames([...new Set(own)]);
+      // Each club's value is its opponents' points over a fixed total (2 per opponent game, full schedules).
+      const coef = clubs.map(() => new Map<number, number>()); // opponent -> entries
+      const base: number[] = [];
+      const den: number[] = [];
+      let anyEmpty = false;
+      clubs.forEach((c, k) => {
+        let a = 0, b = 0;
+        for (const g of idx.teamGames[c]!) {
+          if (!counted(s, g, c)) continue;
+          const o = opponent(ctx, g, c);
+          a += s.pctNum(o);
+          b += 2 * idx.teamGames[o]!.length;
+          coef[k]!.set(o, (coef[k]!.get(o) ?? 0) + 1);
+        }
+        if (b === 0) anyEmpty = true;
+        base.push(a);
+        den.push(b === 0 ? 1 : b);
+      });
+      if (anyEmpty && !emptyIsZero) return clubs;
+
+      // den_j·value_i − den_i·value_j has the sign of value_i − value_j and is linear in each open game's result,
+      // so its exact range over every completion adds up game by game. `spread` collects how much each game moves it.
+      const range = (i: number, j: number, spread?: Map<number, number>): [number, number] => {
+        const w = (o: number) => (coef[i]!.get(o) ?? 0) * den[j]! - (coef[j]!.get(o) ?? 0) * den[i]!;
+        let lo = base[i]! * den[j]! - base[j]! * den[i]!;
+        let hi = lo;
+        const seen = new Set<number>();
+        for (const m of [coef[i]!, coef[j]!]) {
+          for (const o of m.keys()) {
+            for (const g of idx.teamGames[o]!) {
+              if (s.result[g] !== 0 || seen.has(g)) continue;
+              seen.add(g);
+              const hw = 2 * w(idx.home[g]!);
+              const aw = 2 * w(idx.away[g]!); // a tie gives the average of the two
+              lo += Math.min(hw, aw);
+              hi += Math.max(hw, aw);
+              if (spread && hw !== aw) spread.set(g, (spread.get(g) ?? 0) + Math.abs(hw - aw));
+            }
+          }
+        }
+        return [lo, hi];
+      };
+      const k = clubs.length;
+      const ranges = clubs.map((_, i) => clubs.map((_, j) => (i === j ? ([0, 0] as [number, number]) : range(i, j))));
+      // Surely best: at least level with everyone in every completion. Surely not: someone is always better.
+      const surelyBest = clubs.map((_, i) => ranges[i]!.every(([lo], j) => j === i || lo >= 0));
+      const surelyNot = clubs.map((_, i) => ranges[i]!.some(([, hi], j) => j !== i && hi < 0));
+      if (clubs.every((_, i) => surelyBest[i] || surelyNot[i])) return clubs.filter((_, i) => surelyBest[i]);
+      const spread = new Map<number, number>();
+      for (let i = 0; i < k; i++) {
+        for (let j = 0; j < k; j++) {
+          const [lo, hi] = ranges[i]![j]!;
+          if (i !== j && lo < 0 && hi >= 0) range(i, j, spread);
+        }
+      }
+      const games = [...spread.entries()].sort((x, y) => y[1] - x[1]).map(([g]) => g);
+      if (projection.refine(games)) throw new NeedGames(games);
+      return [ctx.resolver.decide(clubs.filter((_, i) => !surelyNot[i]), 'open_games', ctx)];
+    },
+  };
+}
+
+/** Combined percentage of the opponents each club defeated, one entry per win. Tie games are not victories. */
+export const strengthOfVictory: Step = opponentsPct('strength_of_victory', (s, g, c) => s.gameResultFor(g, c) === 1, true);
 
 /** Combined percentage of every opponent played, one entry per game. */
-export const strengthOfSchedule: Step = {
-  id: 'strength_of_schedule',
-  apply(clubs, ctx) {
-    const { idx, s } = ctx;
-    const num: number[] = [];
-    const den: number[] = [];
-    for (const c of clubs) {
-      let a = 0, b = 0;
-      for (const g of idx.teamGames[c]!) {
-        if (s.result[g] === 0) continue;
-        const o = opponent(ctx, g, c);
-        a += s.pctNum(o);
-        b += s.pctDen(o);
-      }
-      num.push(a);
-      den.push(b);
-    }
-    return bestRatio(clubs, num, den);
-  },
-};
+export const strengthOfSchedule: Step = opponentsPct('strength_of_schedule', (s, g) => s.result[g] !== 0, false);
 
 /** Rank in points scored plus rank in points allowed among `pool`; ties share the better rank. Lower wins. */
 function combinedRanking(id: string, poolOf: (club: number, ctx: TieContext) => readonly number[]): Step {

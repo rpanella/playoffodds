@@ -73,7 +73,7 @@ it('lists the current run on the methodology page and every page in the sitemap'
         ->component('Methodology')
         ->where('current.0.sims', 300)
         ->where('current.0.rules_id', 'nfl@2020')
-        ->where('current.0.clinch_method', 'conservative-bnb@1'));
+        ->where('current.0.clinch_method', 'exact-tiebreaks@1'));
 
     $xml = $this->get('/sitemap.xml')->assertOk()->assertHeader('Content-Type', 'application/xml')->getContent();
     expect(substr_count($xml, '<loc>'))->toBe(2 + 2 + 32)->and($xml)->toContain('/nfl/buffalo-bills');

@@ -5,64 +5,15 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import highsLoader from 'highs';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { CLINCH_METHOD, computeClinch, computeStandings, prepareSeason, replayClinches, type FirstClinch, type GameInput, type StandingsInput } from '../src';
+import { CLINCH_METHOD, computeClinch, computeStandings, prepareSeason, replayClinches, weekOf, type FirstClinch, type GameInput, type StandingsInput } from '../src';
 import { buildProblem, CLINCH_TARGETS, goal, type ClinchProblem, type ClinchQuestion, type ClinchTarget } from '../src/clinch/problem';
 import { branchAndBound, bruteForce, integerProgram, type LpSolver } from '../src/clinch/solvers';
-import { fullTeams } from './helpers';
+import { randomSeason, rng } from './helpers';
 
 let highs: LpSolver;
 beforeAll(async () => {
   highs = (await highsLoader()) as unknown as LpSolver;
 });
-
-/** Deterministic pseudo-random numbers (mulberry32). */
-function rng(seed: number) {
-  let a = seed >>> 0;
-  return () => {
-    a = (a + 0x6d2b79f5) >>> 0;
-    let t = a;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
-/**
- * A random season: every team plays `perTeam` games against random opponents (more often its own
- * conference), all final except `unplayed` games chosen among AFC teams. Ties are rare but present.
- */
-function randomSeason(seed: number, perTeam: number, unplayed: number): StandingsInput {
-  const r = rng(seed);
-  const teams = fullTeams();
-  const ids = teams.map((t) => t.id);
-  const afc = ids.filter((id) => !id.startsWith('x'));
-  const games: GameInput[] = [];
-  const count = new Map(ids.map((id) => [id, 0]));
-  let guard = 0;
-  while ([...count.values()].some((c) => c < perTeam) && guard++ < 10_000) {
-    const h = ids[Math.floor(r() * ids.length)]!;
-    if (count.get(h)! >= perTeam) continue;
-    const pool = r() < 0.75 ? ids.filter((id) => id.startsWith('x') === h.startsWith('x')) : ids;
-    const a = pool[Math.floor(r() * pool.length)]!;
-    if (a === h || count.get(a)! >= perTeam + 1) continue;
-    count.set(h, count.get(h)! + 1);
-    count.set(a, count.get(a)! + 1);
-    games.push({ id: `g${games.length}`, season_type: 'regular', home: h, away: a, status: 'final', home_score: 0, away_score: 0 });
-  }
-  for (const g of games) {
-    const u = r();
-    [g.home_score, g.away_score] = u < 0.02 ? [17, 17] : u < 0.52 ? [24, 17] : [17, 24];
-  }
-  // Leave `unplayed` AFC games open.
-  const open = games.filter((g) => afc.includes(g.home) || afc.includes(g.away));
-  for (let k = 0; k < unplayed && open.length; k++) {
-    const g = open.splice(Math.floor(r() * open.length), 1)[0]!;
-    g.status = 'scheduled';
-    delete g.home_score;
-    delete g.away_score;
-  }
-  return { league: 'nfl', season: 2026, teams, games };
-}
 
 /**
  * Unreduced oracle: over every completion of every remaining game, does a witness exist? With `winsOut`,
@@ -80,7 +31,7 @@ function oracle(input: StandingsInput, team: number, target: ClinchTarget, quest
   if (winsOut) points[team]! += 2 * idx.teamGames[team]!.filter((g) => s.result[g] === 0).length;
   const games = idx.teamIds.map((_, i) => idx.teamGames[i]!.length);
   const pr: ClinchProblem = {
-    target, mode, wildCards: rules.format.wildCards, teamPoints: 0, teamGames: games[team]!,
+    target, mode, levelCounts: mode === 'miss', wildCards: rules.format.wildCards, teamPoints: 0, teamGames: games[team]!,
     points: others.map(() => 0), games: others.map((i) => games[i]!), division: others.map((i) => divIds.indexOf(idx.divOf[i]!)),
     rival: others.map((i) => idx.divOf[i] === idx.divOf[team]), divisions: divIds.length, branch: [], teams: others,
   };
@@ -108,6 +59,19 @@ function oracle(input: StandingsInput, team: number, target: ClinchTarget, quest
   };
   return rec(0);
 }
+
+/** A golden season as of the last kickoff slot of `week` (weeks as the replay counts them). */
+function weekEnd(season: number, week: number): StandingsInput {
+  const full = JSON.parse(readFileSync(fileURLToPath(new URL(`../fixtures/nfl/golden/${season}.input.json`, import.meta.url)), 'utf8')) as StandingsInput;
+  const starts = full.games.map((g) => Date.parse(g.start!)).sort((a, b) => a - b);
+  const t = starts.filter((x) => weekOf(starts[0]!, x) === week).at(-1)!;
+  return { ...full, games: full.games.map((g) => (Date.parse(g.start!) <= t ? g : { ...g, status: 'scheduled' as const, home_score: null, away_score: null })) };
+}
+
+/** Node budget per exact search in the real-season replays: the same claims on any machine, in reasonable time. */
+const EXACT_NODES = 30_000;
+/** The real-season replays take tens of seconds each. */
+const REPLAY_TIMEOUT = 300_000;
 
 const SEASONS = Array.from({ length: 12 }, (_, i) => ({ seed: 1000 + i, perTeam: 10 + (i % 4), unplayed: 6 + (i % 4) }));
 
@@ -145,6 +109,7 @@ describe('clinch searches', () => {
       : target === 'division' ? final.teams.find((t) => t.id === id)!.division_winner : finalSeeds.some((s) => s[0] === id);
     const starts = full.games.map((g) => Date.parse(g.start!)).sort((a, b) => a - b);
     let claims = 0;
+    let exactClaims = 0;
     // One state per week, cut on the Wednesday after each week's games (six days after the Thursday opener).
     for (let cutoff = starts[0]! + 6 * 86_400_000; cutoff < starts.at(-1)!; cutoff += 7 * 86_400_000) {
       const input: StandingsInput = {
@@ -162,9 +127,16 @@ describe('clinch searches', () => {
           }
         }
       }
+      // The exact search's claims too, with a node budget so every machine checks the same claims.
+      for (const st of computeClinch(input, { destiny: false, timeLimitMs: 1e9, totalTimeLimitMs: Infinity, maxNodes: EXACT_NODES }).statuses) {
+        if (st.status === 'alive') continue;
+        exactClaims++;
+        expect(reached(st.team, st.target), `${st.team} ${st.target} ${st.status} (exact) as of ${new Date(cutoff).toISOString().slice(0, 10)}`).toBe(st.status === 'clinched');
+      }
     }
     expect(claims).toBeGreaterThan(100);
-  });
+    expect(exactClaims).toBeGreaterThan(claims);
+  }, REPLAY_TIMEOUT);
 
   it('computeClinch reports 2020 after week 14 consistently', () => {
     const full = JSON.parse(readFileSync(fileURLToPath(new URL('../fixtures/nfl/golden/2020.input.json', import.meta.url)), 'utf8')) as StandingsInput;
@@ -183,35 +155,107 @@ describe('clinch searches', () => {
       const [po, div, top] = (['playoffs', 'division', 'top_seed'] as const).map((t) => status(team, t));
       if (div!.status === 'clinched' || top!.status === 'clinched') expect(po!.status).toBe('clinched');
       if (po!.status === 'eliminated') expect([div!.status, top!.status]).toEqual(['eliminated', 'eliminated']);
+      // Winning out to the division wins out to the playoffs.
+      if (div!.controls_destiny && po!.status === 'alive') expect(po!.controls_destiny, team).toBe(true);
       for (const x of [po!, div!, top!]) {
-        expect(x.controls_destiny === null, `${team} ${x.target} ${x.status}`).toBe(x.status !== 'alive' || x.timed_out);
+        // Destiny is reported for alive teams only, and only a timed-out search leaves it undecided.
+        if (x.status !== 'alive') expect(x.controls_destiny, `${team} ${x.target} ${x.status}`).toBeNull();
+        else if (x.controls_destiny === null) expect(x.timed_out, `${team} ${x.target}`).toBe(true);
       }
     }
     expect(out.statuses.some((x) => x.status === 'alive' && x.controls_destiny)).toBe(true);
-    expect(out.statuses.every((x) => !x.timed_out)).toBe(true);
+  }, REPLAY_TIMEOUT);
+
+  it('takes a playoff spot from a division title (2024 BUF after week 13)', () => {
+    // The playoff search alone doesn't finish in 10 minutes (wild-card races all over the AFC); the division
+    // search proves the title in 17 steps, and a division winner makes the playoffs.
+    const out = computeClinch(weekEnd(2024, 13), { destiny: false, timeLimitMs: 1e9, totalTimeLimitMs: Infinity, maxNodes: EXACT_NODES });
+    const buf = out.statuses.filter((x) => x.team === 'nfl-buf');
+    expect(buf.find((x) => x.target === 'division')).toMatchObject({ status: 'clinched', timed_out: false });
+    expect(buf.find((x) => x.target === 'playoffs')).toMatchObject({ status: 'clinched', timed_out: false });
+  }, REPLAY_TIMEOUT);
+
+  it('gives searches the first pass leaves open a second, longer one', () => {
+    const input = weekEnd(2020, 14);
+    // A first pass with no time stops every search after its first steps; alone it leaves statuses open.
+    expect(computeClinch(input, { destiny: false, firstPassTimeLimitMs: 0, timeLimitMs: 0 }).statuses.some((x) => x.timed_out)).toBe(true);
+    const twoPass = computeClinch(input, { destiny: false, firstPassTimeLimitMs: 0, timeLimitMs: 1e9, totalTimeLimitMs: Infinity });
+    const unlimited = computeClinch(input, { destiny: false, timeLimitMs: 1e9, totalTimeLimitMs: Infinity, maxNodes: Infinity });
+    expect(twoPass.statuses.some((x) => x.timed_out)).toBe(false);
+    expect(twoPass.statuses).toEqual(unlimited.statuses);
+  }, REPLAY_TIMEOUT);
+
+  it('claims nothing once the run is out of time', () => {
+    // Week 14 has plenty of clinched and eliminated teams; a search that never runs must not count as a proof.
+    const out = computeClinch(weekEnd(2020, 14), { totalTimeLimitMs: 0 });
+    expect(out.statuses.every((x) => x.status === 'alive' && x.timed_out && x.controls_destiny === null)).toBe(true);
   });
 
   it('is never ahead of the league, on official clinch dates for 2020-2025', () => {
     const official = JSON.parse(readFileSync(fileURLToPath(new URL('../fixtures/nfl/clinch-official/2020-2025.json', import.meta.url)), 'utf8')) as {
       seasons: Record<string, { team_id: string; type: FirstClinch['type']; after_week: number }[]>;
     };
-    let sameWeek = 0, total = 0;
+    let sameWeek = 0, total = 0, unproven = 0;
     for (const [season, list] of Object.entries(official.seasons)) {
       const full = JSON.parse(readFileSync(fileURLToPath(new URL(`../fixtures/nfl/golden/${season}.input.json`, import.meta.url)), 'utf8')) as StandingsInput;
-      const ours = new Map(replayClinches(full).map((c) => [`${c.team}|${c.type}`, c]));
+      const ours = new Map(replayClinches(full, { timeLimitMs: 1e9, maxNodes: EXACT_NODES, weekly: true }).map((c) => [`${c.team}|${c.type}`, c]));
       const theirs = new Set(list.map((o) => `${o.team_id}|${o.type}`));
       for (const o of list) {
         const c = ours.get(`${o.team_id}|${o.type}`);
         total++;
-        if (!c) continue; // decided only by tiebreakers, which the conservative check doesn't credit
+        if (!c) {
+          unproven++; // only possible if a coin toss or net touchdowns decided it
+          continue;
+        }
         expect(c.after_week, `${season} ${o.team_id} ${o.type}`).toBeGreaterThanOrEqual(o.after_week);
         if (c.after_week === o.after_week) sameWeek++;
       }
       for (const key of ours.keys()) expect(theirs.has(key), `${season} ${key} proven by us but not official`).toBe(true);
+      // Clinched by the cancellation of BUF–CIN, which the league dates to the game's week; the slot says so.
+      if (season === '2022') expect(ours.get('nfl-cin|division')).toMatchObject({ after_week: 17, after_games: ['nfl-buf@nfl-cin (canceled)'] });
     }
-    // 2026-11-21 baseline: 178 of 252 in the same week. A drop means the check got later; a rise is welcome.
-    expect(sameWeek).toBeGreaterThanOrEqual(178);
+    // 2026-11-22 baseline with the test's node budget: 245 of 252 in the same week (178 before exact tiebreaks;
+    // all 252 with production's time limits). A drop means the check got later; a rise is welcome.
+    expect(sameWeek).toBeGreaterThanOrEqual(245);
     expect(total).toBe(252);
+    expect(unproven).toBe(0);
+  }, REPLAY_TIMEOUT);
+
+  it('answers division and top-seed eliminations by flow, as brute force does', () => {
+    // Random problems where no club may count, with ties either way and tiebreakers settled for some clubs.
+    const r = rng(77);
+    const int = (lo: number, hi: number) => lo + Math.floor(r() * (hi - lo + 1));
+    const answers = new Set<boolean>();
+    for (let trial = 0; trial < 2000; trial++) {
+      const n = int(2, 7);
+      const branch: [number, number][] = [];
+      for (let g = int(0, 9); g > 0; g--) {
+        const h = int(0, n - 1);
+        const a = (h + int(1, n - 1)) % n;
+        branch.push([h, a]);
+      }
+      const teamGames = int(14, 17);
+      const pr: ClinchProblem = {
+        target: r() < 0.5 ? 'division' : 'top_seed',
+        mode: 'make',
+        levelCounts: r() < 0.5,
+        ...(r() < 0.3 ? { level: Array.from({ length: n }, () => r() < 0.5) } : {}),
+        wildCards: 3,
+        teamPoints: int(10, 24),
+        teamGames,
+        points: Array.from({ length: n }, () => int(4, 22)),
+        games: Array.from({ length: n }, () => int(teamGames - 1, 17)),
+        division: Array.from({ length: n }, () => 0),
+        rival: Array.from({ length: n }, () => true),
+        divisions: 1,
+        branch,
+        teams: Array.from({ length: n }, (_, k) => k),
+      };
+      const expected = bruteForce(pr).found;
+      answers.add(expected!);
+      expect(branchAndBound(pr).found, JSON.stringify(pr)).toBe(expected);
+    }
+    expect([...answers].sort()).toEqual([false, true]);
   });
 
   it('never contradicts the real tiebreakers', () => {

@@ -22,24 +22,49 @@ The code lives in `@playoffodds/standings` (`computeClinch`, [04](../04-standing
 
 Plus **controls its own destiny**: if the team wins every remaining game, it clinches regardless of other results. This uses the same check with the team's games fixed as wins (ties count as not winning).
 
-## 3. Method (launch version)
+## 3. Method
 
 For team **T** and target **X**:
 
 - **Clinched?** Search for any assignment of remaining results (NFL: home win, away win or tie for every game) in which T misses X. If none exists, T has clinched X.
 - **Eliminated?** Search for any assignment in which T reaches X. If none exists, T is eliminated from X.
 
-### Conservative tiebreaks (never wrong, sometimes late)
+### Tiebreakers in the search (D58, built 2026-11-22)
 
-Evaluating full tiebreakers inside the search is the hard part, because steps like strength of victory depend on games between other teams. The launch version avoids that:
+Each assignment is judged with the full NFL procedure, the same rules module the standings use (`packages/standings/src/clinch/exact.ts`). A `clinched` or `eliminated` result holds under the real tiebreakers.
 
-- **Proving a clinch:** any tie in winning percentage involving T is resolved *against* T. Ties among other teams are resolved however hurts T most. The search plays the adversary and gets every close call.
-- **Proving elimination:** every tie involving T is resolved *in T's favor*.
-- **Division winners** take their playoff spots regardless of record. The search must respect that a weaker team can take a spot by winning its division.
+- **What can't be known yet counts against the claim.** Points scored and allowed in games not yet played, net touchdowns and coin tosses: wherever a tie reaches one of those steps, the search tries every club as the winner. Once every game is final, real points are used.
+- **Bounds.** At every node the points-only search (below) runs twice: with ties in percentage given to the search, and with ties given against it. No witness in the first means none exists under any tiebreakers, so that branch is pruned. A witness in the second holds whatever the tiebreakers say, so the search stops. Only in between, where the answer depends on tiebreakers, does it branch.
+- **What it branches on.**
+  - T's own remaining games are fixed first: lost when looking for a miss, won when looking for a make. A better result for T can only help it, because percentage comes before every tiebreaker.
+  - After that, only games of clubs that can still finish level with T. Clubs sure to finish above or below T can't change T's outcome by who wins among them, so their games stay open.
+- **Strength of victory and schedule** use final-season percentages.
+  - While games that move them are still open, the exact range of the difference between two clubs is computed game by game.
+  - If that leaves the step undecided, the club that comes out best is first treated as the search's own choice. Only a witness that depends on that choice makes the search branch on the open games that decide it, up to three deep.
+- **Tiebreaks known in advance tighten the bounds.** Take another division in which every club that could finish level with T is sure of a better conference record and was never beaten by T. In any wild-card or seeding tie those clubs rank ahead of T: T can't win a head-to-head step or a sweep against that division's best-ranked club, and the club is ahead at conference record. So the bounds count them against T. This needs every club that could be level with T to have conference games, since conference record doesn't apply to a tie that includes a club without any. Real NFL schedules always have them; a review found a false elimination on a short test schedule without this check (2026-11-22). The reverse also holds (T sure of the better record, never beaten by them), provided no division rival can finish level with T, since T must never be pruned for a rival.
+- **The targets nest.** The top seed is a division winner, and every division winner makes the playoffs. So the division title, the cheapest search, answers the others where it can: clinching it clinches a playoff spot, and a completion in which T wins it is one in which T makes the playoffs. Likewise a playoff elimination eliminates T from the division and the top seed. Without this, the 2024 Bills' playoff spot came two weeks after their division title: the division search proved it in 17 steps after week 13, while the playoff search ran 10 minutes without finishing.
+- **Result order.** A proof tries every result, so the order only changes how soon a witness turns up, but a fixed order can wander for minutes (2025 Titans after week 12: 6 minutes to find they could still make the playoffs). For a game between two clubs that could finish either side of T, the first try is chosen by the target:
+  - Making the playoffs: the club ahead wins, piling wins on clubs that are above T anyway.
+  - Missing the division or the top seed: also the club ahead, because one club above T is enough.
+  - The other questions: the club behind wins.
 
-Assuming the worst can only make the check *stricter* than reality, so a `clinched` or `eliminated` result is always true. The cost is lag: when a team has clinched only because it holds a tiebreaker, the league may announce it a week before we prove it. The official marker crawled by SportsCrunch fills that gap and is labeled as official.
+  Against a club that can't finish level with T, the one that can loses in a make search and wins in a miss search. Over every 2020–2025 search from week 9 on, measured before the flow check below, this took about 20% less time than trying the home team first. No answer changed.
+- **Budgets.** Searches run in two passes.
+  - First pass: every search gets 1 s, and controls-own-destiny 50 ms.
+  - Second pass: for teams with a status still undecided, unfinished searches get 60 s each, playoff and division searches first. Top-seed elimination for weak teams (can they still be the #1 seed?) is the slowest question and the least useful, so it only gets the time left over.
+  - A whole run starts no search after 3 minutes. Searches check the clock every few dozen steps, so a run or search can end slightly past its limit.
+  - A search that runs out, or never runs, returns `alive` with `timed_out`, never a claim.
 
-### Solver
+  Tests use a node budget instead, and one pass, so every machine checks the same claims.
+- **Checks** (`packages/standings/test/exact.test.ts`, `clinch.test.ts`):
+  - On random seasons, an unreduced oracle covers every completion of every open game and every way the unknowable steps could break. The search must match it exactly. Breaking either the own-games rule or the "can't finish level" rule makes these tests fail. With no refinement or the default (3), and in the statuses `computeClinch` reports (including those taken from another target), every claim must hold.
+  - Once a season is over, every 2020–2025 team and target is decided, and matches the final standings.
+  - Replaying 2020–2025 week by week, every claim holds in the final standings.
+  - Replaying week by week (each week's last kickoff slot), no claim comes in an earlier week than the league's.
+
+The official marker crawled by SportsCrunch remains a cross-check, and still fills the gap when the league announces first.
+
+### Points-only search (D57)
 
 The search space is far too large to enumerate: about 80 remaining NFL games in Week 14 means 3^80 combinations. Two candidate approaches, to be chosen in the spike:
 
@@ -48,10 +73,11 @@ The search space is far too large to enumerate: about 80 remaining NFL games in 
 
 Either way, cap each problem's time. A timeout returns `alive` (no claim) and is logged.
 
-**Decided by the spike (2026-11-21, D57): branch-and-bound.**
+**Decided by the spike (2026-11-21, D57): branch-and-bound.** It was the whole check at first. Since D58 it provides the bounds above.
 - **Dominance first.** Both questions are monotone in the other teams' points. A clinch search therefore has the team lose all its remaining games and every contender beat every non-contender. An elimination search does the reverse. Only games between two contenders branch.
 - **Contenders** are conference teams (division rivals, for the division title) that can still finish level with the team or better (clinch search), or strictly better (elimination search).
 - **The goal** counts the teams that rank against the team, division by division. A clinch fails if a rival is level or better and at least three non-division-winners are; the division title and top seed are simpler. Code: `packages/standings/src/clinch/`. Benchmark: `scripts/clinch-spike.ts`.
+- **Division and top-seed eliminations by flow (2026-11-22).** For these, every contender must stay below the team. That is the baseball-elimination problem, which a max flow answers exactly: each game hands out 2 points (2-0, 1-1 or 0-2, so ties are covered), and each club can take points until it would count. Searching game by game could take minutes when the answer is no (2024 Giants' top seed after week 10: 48 million nodes for one bound). The flow takes microseconds. A test checks it against brute force on 2,000 random problems.
 - **Spike results:** 6,912 real problems with no disagreements against the HiGHS integer program. The median problem had 2 branching games and the largest 34. Branch-and-bound took at most 8 ms per problem.
 - **Correctness checks** (`packages/standings/test/clinch.test.ts`):
   - On random seasons, all three searches match an unreduced brute force.
@@ -60,7 +86,7 @@ Either way, cap each problem's time. A timeout returns `alive` (no claim) and is
 
 ### Screen with the simulation
 
-Only teams the simulation puts at or very near 0% or 100% for a target need a search. If simulated worlds already show both outcomes, the team is `alive`. This keeps a snapshot to a handful of solver calls. **Not needed at launch (2026-11-21):** with the chosen search, all 32 teams × 3 targets take under 20 ms, so every snapshot checks everything.
+Only teams the simulation puts at or very near 0% or 100% for a target need a search. If simulated worlds already show both outcomes, the team is `alive`. This keeps a snapshot to a handful of solver calls. **Not needed at launch (2026-11-21):** with the points-only search, all 32 teams × 3 targets took under 20 ms, so every snapshot checks everything. With exact tiebreaks (2026-11-22) runs take longer, but the slow searches are for teams the simulation puts at or near 0% or 100% (weak teams' top seed, the 2023 49ers' playoff spot), which a screen would still search.
 
 ## 4. Validation
 
@@ -73,10 +99,23 @@ Only teams the simulation puts at or very near 0% or 100% for a target need a se
   - We are never ahead of the league, and never claim what it doesn't.
   - Of 252 official clinches and eliminations, 178 fall in the same week, 40 a week later and 7 two weeks later. 27 are never proven, because they were decided by tiebreakers, mostly on the last weekend.
   - By type, the count in the same week: playoff spot 59 of 84, division title 34 of 48, top seed 7 of 12, eliminated 78 of 108.
-  - A test keeps "never ahead" and the 178 baseline. The late and never-proven ones are what exact tiebreaks in the search (§8) would recover.
+  - The late and never-proven ones were what exact tiebreaks in the search would recover.
+- **Remeasured 2026-11-22 with exact tiebreaks** (D58), first version: 1 s per search, kickoff slot by kickoff slot.
+  - Of 252: 244 in the same week, 7 a week later, 1 two weeks later, none never proven. Still never ahead of the league.
+  - Checked at the end of each week with the same 1 s limit, 9 were late:
+    - Seven were the time limit. Alone on a dev machine those proofs take 0.7–6 s, and 21 s for the 2023 49ers' playoff spot after week 14. The 2023 Panthers' elimination takes 0.7 s alone but 1.5 s on a busy machine: near a 1 s limit, server load decided the week.
+    - The 2024 Bills' playoff spot needed the link from their division title (§3, the targets nest).
+    - The 2022 Bengals' division title came from the cancellation of BUF–CIN, announced on Thursday, Jan 5. The league dates it to week 17. The replay only saw the cancellation at the first week-18 kickoff; it now counts a canceled game from its scheduled kickoff.
+  - One of the 27 never proven before exact tiebreaks was a replay bug: the 2022 BUF–CIN game, canceled after kickoff, had been treated as still to play, so the Chiefs' top seed was never proven.
+- **Then with the nested targets, result order, flow and two-pass budgets** (§3), at the last kickoff slot of every week. The claims come from `scripts/clinch-lag.ts --weekly`, which uses production's per-search limits but no run cap and no controls-own-destiny; the run times from `computeClinch` with every production default, controls-own-destiny included. The run cap never came into play (slowest run 122 s).
+  - All 252 in the same week as the league. None early, none late, and no claim the league doesn't make.
+  - Run time per week-end snapshot, with controls-own-destiny: median 0.2 s, 90th percentile 29 s, maximum 122 s.
+  - Every status was decided except 12, all top-seed eliminations of weak teams in weeks 10–13, such as the 2021 Lions at 0-8-1 and the 2024 Giants. Each spends its whole 60 s without settling, which is what makes the 10 runs that take over a minute. Without them the slowest run is 29 s, mostly the 2023 49ers proof.
+  - Giving top-seed elimination alone a 10 s limit left every 2020–2025 status the same and brought those runs down to 11–36 s. It wasn't adopted, because accuracy comes first. A 10 s limit for everything would lose the 49ers' week.
+  - The test (`clinch.test.ts`) replays week by week with a fixed node budget (30,000 per search, the same on any machine). It keeps "never ahead", "every official entry proven by season's end" and a baseline of 245 in the same week.
 - **Live:** compare with the official markers each snapshot. If we show clinched and the official source never does, investigate as a bug. Official-only clinches are expected (lag).
 
-## 5. Clinching scenarios (M4, first item after launch)
+## 5. Clinching scenarios (before launch, D59)
 
 The text fans look for each week: "Bills clinch a playoff spot with: a win; or a tie plus a Jaguars loss; or a Jaguars loss plus a Colts loss."
 
@@ -110,7 +149,6 @@ The API returns probability and clinch status as separate fields.
 
 ## 8. Later
 
-- **Exact tiebreaks inside the search,** to remove the lag and match or beat official announcements: head-to-head, division and conference records first, then strength of victory or schedule as needed.
 - **NBA:** including the play-in tier, for example "clinched at least a play-in spot".
 - **NHL:** points with the loser point; needs regulation/OT end types.
 - **NFL seed-level clinches**, for example "clinched at least the 5 seed".

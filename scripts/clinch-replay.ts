@@ -1,6 +1,6 @@
 // Replays NFL 2020–2025 kickoff by kickoff and writes when each team first clinched (playoff spot, division,
-// top seed) or was eliminated under our conservative check (features/14 §4). Compare with official dates
-// using scripts/clinch-lag.ts.
+// top seed) or was eliminated under our check (features/14 §4). Compare with official dates using
+// scripts/clinch-lag.ts.
 //   npx tsx scripts/clinch-replay.ts [--out=path.json]
 import { readFileSync, writeFileSync } from 'node:fs';
 import { replayClinches, type FirstClinch, type StandingsInput } from '../packages/standings/src';

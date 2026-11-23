@@ -1,6 +1,8 @@
-// Compares our conservative clinch dates with the official ones and reports how far behind the league we are
-// (features/14 §4). Replays every season with our check, then matches the official fixture.
-//   npx tsx scripts/clinch-lag.ts [--official=packages/standings/fixtures/nfl/clinch-official/2020-2025.json]
+// Compares our clinch dates with the official ones and reports how far behind the league we are (features/14 §4).
+// Replays every season kickoff slot by kickoff slot with our check, then matches the official fixture.
+//   npx tsx scripts/clinch-lag.ts [--limit=60000] [--weekly] [--official=packages/standings/fixtures/nfl/clinch-official/2020-2025.json]
+// --limit is the second-pass time limit per search in ms (computeClinch's default when omitted). --weekly checks only
+// each week's last kickoff slot: the same weeks, much faster, without the date and games of each claim.
 import { readFileSync } from 'node:fs';
 import { replayClinches, type FirstClinch, type StandingsInput } from '../packages/standings/src';
 import { arg } from './lib/sportscrunch';
@@ -19,7 +21,8 @@ const perSeason: string[] = [];
 
 for (const [season, list] of Object.entries(official.seasons)) {
   const fixture = JSON.parse(readFileSync(`packages/standings/fixtures/nfl/golden/${season}.input.json`, 'utf8')) as StandingsInput;
-  ours[season] = replayClinches(fixture);
+  const limit = arg('limit', '');
+  ours[season] = replayClinches(fixture, { ...(limit ? { timeLimitMs: Number(limit) } : {}), weekly: process.argv.includes('--weekly') });
   const ids = new Set(fixture.teams.map((t) => t.id));
   const idOf = (o: Official) => (ids.has(o.team_id) ? o.team_id : (() => { throw new Error(`${season}: unknown team ${o.team_id}`); })());
   const mine = new Map((ours[season] ?? []).map((c) => [`${c.team}|${c.type}`, c]));

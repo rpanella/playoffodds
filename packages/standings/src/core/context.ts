@@ -9,6 +9,29 @@ export interface TieResolver {
   decide(clubs: number[], reason: TieReason, ctx: TieContext): number;
 }
 
+/**
+ * Set while a clinch search evaluates a season whose remaining games are only partly decided (features/14 §3).
+ * Every club whose tie can matter has all its games decided; other clubs may still have games to play.
+ * Percentages in strength of victory and schedule are then final-season values, and a step that can't be
+ * settled without games still undecided throws `NeedGames` instead of guessing.
+ */
+export interface Projection {
+  /** Some regular-season game is still unplayed, so points scored and allowed aren't final. */
+  open: boolean;
+  /** No club in `clubs` can finish level with the searched team, so how their tie breaks can't matter. */
+  irrelevant(clubs: readonly number[]): boolean;
+  /**
+   * A step's answer depends on open `games`: true to have the search branch on them (the step throws `NeedGames`),
+   * false to leave them open and let the resolver pick among the clubs that could come out best.
+   */
+  refine(games: readonly number[]): boolean;
+}
+
+/** Thrown by a step under a `Projection` when its answer depends on undecided games; the search branches on one. */
+export class NeedGames {
+  constructor(readonly games: number[]) {}
+}
+
 export interface TieContext {
   idx: SeasonIndex;
   s: SeasonState;
@@ -19,6 +42,8 @@ export interface TieContext {
   kind: TieKind;
   /** Position within a club's division (0 = winner); filled on demand for wild-card pruning. */
   divisionRank: (team: number) => number;
+  /** Only inside clinch searches. */
+  projection?: Projection | null;
 }
 
 export function ids(ctx: TieContext, clubs: readonly number[]): string[] {

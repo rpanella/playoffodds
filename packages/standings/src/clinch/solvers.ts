@@ -37,6 +37,8 @@ const OUTCOMES: readonly (readonly [number, number])[] = [[2, 0], [0, 2], [1, 1]
  * as unfavorably as they allow, any completion of the subtree is a witness.
  */
 export function branchAndBound(pr: ClinchProblem, deadline = Infinity): SearchResult {
+  // Making the division or the top seed needs every club that can matter to stay below the team: a flow problem.
+  if (pr.mode === 'make' && pr.target !== 'playoffs') return { found: allStayBelow(pr), nodes: 1 };
   const n = pr.points.length;
   const p = [...pr.points];
   const left = new Int32Array(n);
@@ -112,6 +114,77 @@ export function branchAndBound(pr: ClinchProblem, deadline = Infinity): SearchRe
   return { found: gaveUp ? null : found, nodes };
 }
 
+/**
+ * Whether the branching games can end so that no club counts against the team: the baseball-elimination question
+ * (Schwartz 1966), answered as a flow instead of a search. Each game hands out 2 points (2-0, 1-1 or 0-2, so ties
+ * are covered), and each club can take points until it would count. Searching game by game can take minutes when
+ * the answer is no (2024 NYG's top seed after week 10: 48 million nodes); the flow takes microseconds.
+ */
+export function allStayBelow(pr: ClinchProblem): boolean {
+  const n = pr.points.length;
+  const room = new Int32Array(n);
+  for (let k = 0; k < n; k++) {
+    // The most final points that don't count: p * teamGames below (or, when level doesn't count, up to) the team's.
+    const limit = pr.teamPoints * pr.games[k]!;
+    const most = (pr.level?.[k] ?? pr.levelCounts) ? Math.ceil(limit / pr.teamGames) - 1 : Math.floor(limit / pr.teamGames);
+    room[k] = most - pr.points[k]!;
+    if (room[k]! < 0) return false;
+  }
+  const m = pr.branch.length;
+  const placed = new Int8Array(m); // points of each game handed out so far
+  const toHome = new Int8Array(m); // of those, the home club's; the away club has the rest
+  const gamesOf: number[][] = Array.from({ length: n }, () => []);
+  pr.branch.forEach(([h, a], g) => {
+    gamesOf[h]!.push(g);
+    gamesOf[a]!.push(g);
+  });
+  const from = new Int32Array(n); // breadth-first search: the game whose point moved to this club, or -1 for a start
+  const prev = new Int32Array(n);
+  const queue = new Int32Array(n);
+
+  // Place one point of game g, moving points of other games along a path of clubs if both of its clubs are full.
+  const place = (g: number): boolean => {
+    const [h, a] = pr.branch[g]!;
+    from.fill(-2);
+    let head = 0, tail = 0;
+    for (const c of [h, a]) {
+      if (from[c] !== -2) continue;
+      from[c] = -1;
+      queue[tail++] = c;
+    }
+    while (head < tail) {
+      const c = queue[head++]!;
+      if (room[c]! > 0) {
+        // Give the point to c, and walk back: each club on the path passes one point of its game on.
+        room[c]!--;
+        for (let d = c; ; ) {
+          const via = from[d]!;
+          if (via === -1) {
+            placed[g]!++;
+            if (d === h) toHome[g]!++;
+            return true;
+          }
+          toHome[via]! += pr.branch[via]![0] === d ? 1 : -1;
+          d = prev[d]!;
+        }
+      }
+      // A point c holds from another game can move to that game's other club.
+      for (const x of gamesOf[c]!) {
+        const [xh, xa] = pr.branch[x]!;
+        const held = xh === c ? toHome[x]! : placed[x]! - toHome[x]!;
+        const other = xh === c ? xa : xh;
+        if (held === 0 || from[other] !== -2) continue;
+        from[other] = x;
+        prev[other] = c;
+        queue[tail++] = other;
+      }
+    }
+    return false;
+  };
+  for (let g = 0; g < m; g++) if (!place(g) || !place(g)) return false;
+  return true;
+}
+
 /** The HiGHS loader's solver, for `integerProgram`. */
 export interface LpSolver {
   solve(lp: string, options?: Record<string, unknown>): { Status: string };
@@ -149,12 +222,14 @@ export function toLp(pr: ClinchProblem): string {
     const scaled = terms[k]!.map((t) => t.replace(/^(\d+) /, (_, c) => `${Number(c) * pr.teamGames} `));
     const base = pr.points[k]! * pr.teamGames - pr.teamPoints * pr.games[k]!; // value with no branching points
     const m = 2 * terms[k]!.length * pr.teamGames + Math.abs(base) + 1;
+    // Counting needs a margin of at least 0 (level counts) or 1 (strictly better), in cross-multiplied units.
+    const margin = (pr.level?.[k] ?? pr.levelCounts) ? 0 : 1;
     if (pr.mode === 'miss') {
-      // y = 1 only if level or better: base + scaled - m(1 - y) >= 0.
-      rows.push(`c${k}: ${[...scaled, `-${m} y${k}`].join(' + ').replace(/\+ -/g, '- ')} >= ${-base - m}`);
+      // y = 1 only if it counts: base + scaled - m(1 - y) >= margin.
+      rows.push(`c${k}: ${[...scaled, `-${m} y${k}`].join(' + ').replace(/\+ -/g, '- ')} >= ${margin - base - m}`);
     } else {
-      // y = 0 only if not strictly better: base + scaled - m y <= 0.
-      rows.push(`c${k}: ${[...scaled, `-${m} y${k}`].join(' + ').replace(/\+ -/g, '- ')} <= ${-base}`);
+      // y = 0 only if it doesn't count: base + scaled - m y <= margin - 1.
+      rows.push(`c${k}: ${[...scaled, `-${m} y${k}`].join(' + ').replace(/\+ -/g, '- ')} <= ${margin - 1 - base}`);
     }
   }
   const all = Array.from({ length: n }, (_, k) => `y${k}`);

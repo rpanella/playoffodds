@@ -17,7 +17,7 @@ export interface TiebreakStats {
 export function newTiebreakStats(): TiebreakStats {
   return {
     draws: 0,
-    byReason: { coin_toss: 0, no_scores: 0, no_touchdowns: 0 },
+    byReason: { coin_toss: 0, no_scores: 0, no_touchdowns: 0, open_games: 0 },
     byKind: { division_title: 0, division_order: 0, seeding: 0, wild_card: 0, conference_order: 0 },
   };
 }

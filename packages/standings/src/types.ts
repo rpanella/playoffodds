@@ -38,7 +38,8 @@ export const AWAY_WIN = 2;
 export const TIE = 3;
 export type Outcome = typeof HOME_WIN | typeof AWAY_WIN | typeof TIE;
 
-export type TieReason = 'coin_toss' | 'no_scores' | 'no_touchdowns';
+/** `open_games`: only in clinch searches, a step that depends on games not yet played (strength of victory or schedule). */
+export type TieReason = 'coin_toss' | 'no_scores' | 'no_touchdowns' | 'open_games';
 
 export interface UnresolvedTie {
   context: string;

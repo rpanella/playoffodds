@@ -1,5 +1,5 @@
 import type { TraceEntry } from '../types';
-import type { TieContext, TieKind, TieResolver } from './context';
+import type { Projection, TieContext, TieKind, TieResolver } from './context';
 import { LazyOrder } from './procedure';
 import type { RulesModule } from './rules';
 import type { SeasonState } from './season';
@@ -14,22 +14,27 @@ export interface Seeding {
   divisionWinner: Uint8Array;
 }
 
-/**
- * Division winners, seeds and (in `full` mode) complete division and conference orders.
- * Simulations use `full = false` so only ties that decide a title, a seed or a playoff spot are broken.
- */
-export function computeSeeding(
+/** A tie context plus lazily ordered divisions, shared by full seeding and single-team questions. */
+export interface SeedingContext {
+  ctx: TieContext;
+  /** The division's order to `depth` places, computing only what's needed. */
+  ensureDivision(d: number, depth: number, kind: TieKind): number[];
+  /** Every division winner of conference `c`, in division order. */
+  divisionWinners(c: number): number[];
+}
+
+export function seedingContext(
   s: SeasonState,
   rules: RulesModule,
   resolver: TieResolver,
   trace: TraceEntry[] | null,
-  full: boolean,
-): Seeding {
+  projection: Projection | null = null,
+): SeedingContext & { divOrders: LazyOrder[] } {
   const idx = s.idx;
   const divOrders = idx.divTeams.map((teams) => new LazyOrder(teams, s));
 
   const ctx: TieContext = {
-    idx, s, resolver, trace,
+    idx, s, resolver, trace, projection,
     label: '',
     kind: 'division_title',
     divisionRank: (team) => {
@@ -53,12 +58,34 @@ export function computeSeeding(
     return order;
   }
 
+  return {
+    ctx,
+    divOrders,
+    ensureDivision,
+    divisionWinners: (c) => idx.divsOfConf[c]!.map((d) => ensureDivision(d, 1, 'division_title')[0]!),
+  };
+}
+
+/**
+ * Division winners, seeds and (in `full` mode) complete division and conference orders.
+ * Simulations use `full = false` so only ties that decide a title, a seed or a playoff spot are broken.
+ */
+export function computeSeeding(
+  s: SeasonState,
+  rules: RulesModule,
+  resolver: TieResolver,
+  trace: TraceEntry[] | null,
+  full: boolean,
+): Seeding {
+  const idx = s.idx;
+  const { ctx, divOrders, ensureDivision, divisionWinners } = seedingContext(s, rules, resolver, trace);
+
   const divisionWinner = new Uint8Array(s.n);
   const seeds: number[][] = [];
   const conferenceOrders: number[][] = [];
 
   idx.conferenceNames.forEach((conf, c) => {
-    const winners = idx.divsOfConf[c]!.map((d) => ensureDivision(d, 1, 'division_title')[0]!);
+    const winners = divisionWinners(c);
     for (const w of winners) divisionWinner[w] = 1;
 
     ctx.label = `${conf} division winners`;

@@ -54,9 +54,10 @@ defineProps<{
         <p>
             "Clinched" and "eliminated" are never read off a probability. A
             separate check proves them across every possible result of the
-            remaining games. It is cautious: when a clinch depends on a
-            tiebreaker, it may show up a week or so after the league announces
-            it.
+            remaining games, using the league's tiebreakers. Tiebreakers that
+            depend on points scored in games not yet played are assumed to go
+            against the claim, so a clinch that rests on one may show up after
+            the league announces it.
         </p>
 
         <h2 class="mt-4 text-lg font-bold">History</h2>

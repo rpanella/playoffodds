@@ -77,12 +77,12 @@
 - A forced failure leaves current intact.
 - Re-running a stored input with its seed reproduces the same numbers.
 
-## Clinch track (~Nov 2 – ~Dec 4, in parallel with M1/M2)
+## Clinch track (~Nov 2 – ~Dec 11, in parallel with M1/M2)
 
 Per [features/14](features/14-clinch-magic-elimination.md) §3–4:
 
 - **Solver choice:** prototype the integer-program approach (WebAssembly solver in Node) against a custom branch-and-bound on real Week 12–14 states, and pick one. **Done 2026-11-21: branch-and-bound (D57).**
-- **`computeClinch`** for NFL targets (playoff spot, division, top seed) with conservative tiebreaks, simulation screening, per-problem time caps and controls-own-destiny.
+- **`computeClinch`** for NFL targets (playoff spot, division, top seed) with conservative tiebreaks, simulation screening, per-problem time caps and controls-own-destiny. Then exact tiebreaks in the search (D58).
 - **Brute-force harness:** exhaustive enumeration for small leagues and the last one or two weeks of real seasons.
 - **History replay:** NFL 2020–2025, week by week.
 - **Integration:** the `clinch` CLI command; snapshot job writes `clinch_statuses`.
@@ -90,6 +90,12 @@ Per [features/14](features/14-clinch-magic-elimination.md) §3–4:
   - Built: `computeClinch` (every team and target, plus controls-own-destiny), the `clinch` command, and `clinch_statuses` written by every snapshot.
   - Checked: the brute-force harness (random seasons) and the 2020–2025 replay against final standings.
   - Lag versus official dates measured (features/14 §4): never ahead of the league; 178 of 252 official clinches and eliminations in the same week, 47 one or two weeks later, 27 tiebreaker-only.
+- **Status 2026-11-22:**
+  - Exact tiebreaks in the search (D58, features/14 §3) are built and checked against an unreduced oracle.
+  - Then added: the nested targets, a better result order, a max-flow check for division and top-seed eliminations, and two-pass time limits (60 s per search, 3 minutes per run).
+  - All 252 official 2020–2025 clinches and eliminations now fall in the same week as the league's (features/14 §4).
+  - A week-end run takes 0.2 s at the median and up to about 2 minutes in weeks 10–13, where a weak team's top-seed elimination uses its whole limit.
+- **Then clinching scenarios** ([features/14](features/14-clinch-magic-elimination.md) §5), before launch (D59): "clinches with…" on team pages and a league scenarios page.
 
 **Done when:**
 
@@ -129,13 +135,12 @@ Per [features/14](features/14-clinch-magic-elimination.md) §3–4:
 
 ## M4 — Late NFL season (Dec – Jan)
 
-In priority order (D49, D50, D51):
+In priority order (D49, D50, D51). Clinching scenarios moved before launch (D59, clinch track above).
 
-1. **Clinching scenarios** ([features/14](features/14-clinch-magic-elimination.md) §5): "clinches with…" on team pages and a league scenarios page. Target Week 16, when they matter most.
-2. **NFL postseason:** resume from actual playoff results ([01](01-simulation-engine.md) §7) and show a playoff bracket view. **Must be live by Wild Card weekend.**
-3. **Result-coupled drift** ([01](01-simulation-engine.md) §4), then the **picker** ([features/12](features/12-interactive-picker.md)): the engine in a Web Worker, pick winners, shareable URL. Aim for Weeks 17–18 if possible; otherwise it debuts for the NFL playoffs and the NBA/NHL seasons. The drift change waits until SportsCrunch's win-total correction is in place and past seasons have injury-adjusted projections (D60). If the picker is ready first, decide then.
-4. **JSON API + MCP** ([features/16](features/16-public-api.md), [05](05-agent-and-search-discovery.md) §3); O3 before announcing the API.
-5. **Calibration check** from the doc 06 backlog, using 2026 data.
+1. **NFL postseason:** resume from actual playoff results ([01](01-simulation-engine.md) §7) and show a playoff bracket view. **Must be live by Wild Card weekend.**
+2. **Result-coupled drift** ([01](01-simulation-engine.md) §4), then the **picker** ([features/12](features/12-interactive-picker.md)): the engine in a Web Worker, pick winners, shareable URL. Aim for Weeks 17–18 if possible; otherwise it debuts for the NFL playoffs and the NBA/NHL seasons. The drift change waits until SportsCrunch's win-total correction is in place and past seasons have injury-adjusted projections (D60). If the picker is ready first, decide then.
+3. **JSON API + MCP** ([features/16](features/16-public-api.md), [05](05-agent-and-search-discovery.md) §3); O3 before announcing the API.
+4. **Calibration check** from the doc 06 backlog, using 2026 data.
 
 ## M5 — NBA and NHL (Jan – Mar 2027)
 
@@ -163,7 +168,6 @@ In priority order (D49, D50, D51):
 
 ## Later
 
-- Exact tiebreaks inside the clinch search ([features/14](features/14-clinch-magic-elimination.md) §8).
 - Leverage and rooting ([features/13](features/13-leverage-rooting.md)).
 - Push notifications ([features/15](features/15-notifications-mobile.md)).
 - Draft and lottery odds ([features/17](features/17-draft-order.md)).

@@ -202,6 +202,32 @@ export class SeasonState {
     }
   }
 
+  /** Undo `apply` for a result recorded without scores, as searches over remaining games do. */
+  unapply(g: number): void {
+    const outcome = this.result[g];
+    if (outcome === UNPLAYED) throw new Error(`game ${this.idx.gameIds[g]} has no result to undo`);
+    if (this.homeScore[g]! >= 0) throw new Error(`game ${this.idx.gameIds[g]} has scores; only unscored results can be undone`);
+    const { home, away, divisionGame, conferenceGame } = this.idx;
+    const h = home[g]!;
+    const a = away[g]!;
+    const n = this.n;
+    if (outcome === HOME_WIN) {
+      this.w[h]--; this.l[a]--; this.h2hW[h * n + a]--;
+      if (divisionGame[g]) { this.dw[h]--; this.dl[a]--; }
+      if (conferenceGame[g]) { this.cw[h]--; this.cl[a]--; }
+    } else if (outcome === AWAY_WIN) {
+      this.w[a]--; this.l[h]--; this.h2hW[a * n + h]--;
+      if (divisionGame[g]) { this.dw[a]--; this.dl[h]--; }
+      if (conferenceGame[g]) { this.cw[a]--; this.cl[h]--; }
+    } else {
+      this.t[h]--; this.t[a]--; this.h2hT[h * n + a]--; this.h2hT[a * n + h]--;
+      if (divisionGame[g]) { this.dt[h]--; this.dt[a]--; }
+      if (conferenceGame[g]) { this.ct[h]--; this.ct[a]--; }
+    }
+    this.result[g] = UNPLAYED;
+    this.unscored--;
+  }
+
   get scoresComplete(): boolean {
     return this.unscored === 0;
   }

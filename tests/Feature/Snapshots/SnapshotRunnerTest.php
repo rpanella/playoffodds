@@ -53,7 +53,7 @@ it('publishes a snapshot, makes it current and writes the current game probabili
         ->and(ClinchStatus::where('status', 'eliminated')->count())->toBeGreaterThan(0)
         ->and(ClinchStatus::where('status', '!=', 'alive')->whereNotNull('controls_destiny')->count())->toBe(0)
         ->and(ClinchStatus::where('status', 'alive')->whereNull('controls_destiny')->count())->toBe(0)
-        ->and(ClinchStatus::value('method_version'))->toBe('conservative-bnb@1')
+        ->and(ClinchStatus::value('method_version'))->toBe('exact-tiebreaks@1')
         ->and($snapshot->diagnostics['clinch']['timed_out'])->toBe(0);
 
     $scheduled = Game::where('status', 'scheduled')->get();

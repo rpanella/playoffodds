@@ -9,7 +9,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
 /**
  * Clinched, eliminated or alive for one team and target in a snapshot, from the standings engine's
- * conservative check (features/14). Never inferred from a probability.
+ * search under the real tiebreakers (features/14). Never inferred from a probability.
  *
  * @property int $id
  * @property string $snapshot_id

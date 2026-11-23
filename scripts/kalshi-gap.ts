@@ -113,7 +113,7 @@ const rows = teams.map((t) => {
   const kp = market.playoffs.fair.get(t.id)!, kd = market.division.fair.get(t.id)!;
   const a = asIs[t.id]!, m = matched[t.id]!;
   return {
-    team: t.id, conference: t.conference, division: t.division,
+    team: t.id, conference: t.conference, division_name: t.division,
     record: `${w}-${l}${tie ? `-${tie}` : ''}`,
     wins: { ours: a.wins.mean, kalshi: k.mean, gap: a.wins.mean - k.mean },
     winsSd: { ours: sdOf(a.wins.hist), kalshi: k.sd, matched: sdOf(m.wins.hist) },

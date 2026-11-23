@@ -1,7 +1,7 @@
-// Clinch and elimination as a search over the remaining games (features/14 §3), with conservative
-// tiebreaks: proving a clinch, every percentage tie involving the team goes against it and ties among
-// others go however hurts it; proving elimination, all of that goes its way. A clinched or eliminated
-// result is therefore always true under the real tiebreakers; it may only come later than the league's.
+// Clinch and elimination on points alone (features/14 §3): every percentage tie involving the team is settled
+// one fixed way. With ties given to the search (proving a clinch: against the team; proving elimination: for it)
+// a claim is always true under the real tiebreakers, though it can come later than the league's. The exact
+// search (exact.ts) uses this problem both ways round as the bounds at every node.
 //
 // The search looks for a witness:
 // - "clinched?" searches for a completion in which the team misses the target (`miss`); none means clinched.
@@ -23,6 +23,13 @@ export interface ClinchProblem {
   target: ClinchTarget;
   /** `miss`: is there a completion where the team misses? `make`: one where it gets in? */
   mode: 'miss' | 'make';
+  /**
+   * Whether a contender level with the team counts against it. The conservative check gives ties to the search
+   * (true in a `miss` search, false in a `make` search); the exact search also asks with ties given the other way.
+   */
+  levelCounts: boolean;
+  /** Per contender, overriding `levelCounts` where a tiebreaker is already known (the exact search's bounds). */
+  level?: boolean[];
   wildCards: number;
   /** The team's final points (2 per win, 1 per tie) and games, fixed by dominance. */
   teamPoints: number;
@@ -42,6 +49,11 @@ export interface ClinchProblem {
 /**
  * @param winsOut  Fix the team's remaining games as wins instead of the dominant choice, for "controls its own
  *                 destiny" (a clinch search in which the team wins every remaining game).
+ * @param ties     Who gets ties in percentage with the team: `search` (the conservative check: against the team
+ *                 when looking for a miss, for it when looking for a make) or `other` (the reverse, so a witness
+ *                 found holds whatever the tiebreakers say).
+ * @param levelFor Per team, how a tie with the team is known to go when the tiebreakers already settle it: true
+ *                 if the club would count against the team, false if not, undefined to follow `ties`.
  */
 export function buildProblem(
   idx: SeasonIndex,
@@ -51,47 +63,57 @@ export function buildProblem(
   target: ClinchTarget,
   question: ClinchQuestion,
   winsOut = false,
+  ties: 'search' | 'other' = 'search',
+  levelFor?: (i: number) => boolean | undefined,
 ): ClinchProblem {
   const mode = question === 'clinched' ? 'miss' : 'make';
+  const levelCounts = (mode === 'miss') === (ties === 'search');
+  const { home, away, teamGames: gamesOfTeam } = idx;
   const points = (i: number) => 2 * s.w[i]! + s.t[i]!;
-  const gamesOf = (i: number) => idx.teamGames[i]!.length;
-  const unplayed = (i: number) => idx.teamGames[i]!.filter((g) => s.result[g] === 0);
-  const other = (g: number, i: number) => (idx.home[g] === i ? idx.away[g]! : idx.home[g]!);
+  // Plain loops and typed arrays: the exact search builds this problem at every node.
 
   // The team's own remaining games: lost in a `miss` search, won in a `make` search (or won, for `winsOut`).
   let teamPoints = points(team);
-  const fromTeam = new Map<number, number>();
-  for (const g of unplayed(team)) {
+  const fromTeam = new Int32Array(s.n);
+  for (const g of gamesOfTeam[team]!) {
+    if (s.result[g] !== 0) continue;
     if (mode === 'make' || winsOut) teamPoints += 2;
-    else fromTeam.set(other(g, team), (fromTeam.get(other(g, team)) ?? 0) + 2);
+    else fromTeam[home[g] === team ? away[g]! : home[g]!]! += 2;
   }
-  const teamGames = gamesOf(team);
+  const teamGames = gamesOfTeam[team]!.length;
 
   // Who can matter: conference teams (only division rivals for the division title) that can reach the
-  // threshold: level or better in a `miss` search, strictly better in a `make` search.
-  const conf = idx.confOf[team]!;
-  const candidates = idx.confTeams[conf]!.filter((i) => i !== team && (target !== 'division' || idx.divOf[i] === idx.divOf[team]));
-  const contender = new Set<number>();
-  for (const i of candidates) {
-    const max = points(i) + (fromTeam.get(i) ?? 0) + 2 * unplayed(i).filter((g) => other(g, i) !== team).length;
-    const lhs = max * teamGames;
-    const rhs = teamPoints * gamesOf(i);
-    if (mode === 'miss' ? lhs >= rhs : lhs > rhs) contender.add(i);
+  // threshold: level or better when level counts, otherwise strictly better.
+  const teams: number[] = [];
+  const level: boolean[] = [];
+  const local = new Int32Array(s.n).fill(-1);
+  for (const i of idx.confTeams[idx.confOf[team]!]!) {
+    if (i === team || (target === 'division' && idx.divOf[i] !== idx.divOf[team])) continue;
+    let open = 0;
+    for (const g of gamesOfTeam[i]!) if (s.result[g] === 0 && home[g] !== team && away[g] !== team) open++;
+    const lhs = (points(i) + fromTeam[i]! + 2 * open) * teamGames;
+    const rhs = teamPoints * gamesOfTeam[i]!.length;
+    const levelCountsHere = levelFor?.(i) ?? levelCounts;
+    if (levelCountsHere ? lhs >= rhs : lhs > rhs) {
+      local[i] = teams.length;
+      teams.push(i);
+      level.push(levelCountsHere);
+    }
   }
 
-  const teams = [...contender];
-  const local = new Map(teams.map((t, k) => [t, k]));
-  const divIds = [...new Set(teams.map((t) => idx.divOf[t]!))];
-  const fixed = teams.map((i) => points(i) + (fromTeam.get(i) ?? 0));
+  const divIds: number[] = [];
+  const fixed = teams.map((i) => points(i) + fromTeam[i]!);
   const branch: [number, number][] = [];
   teams.forEach((i, k) => {
-    for (const g of unplayed(i)) {
-      const o = other(g, i);
+    if (!divIds.includes(idx.divOf[i]!)) divIds.push(idx.divOf[i]!);
+    for (const g of gamesOfTeam[i]!) {
+      if (s.result[g] !== 0) continue;
+      const o = home[g] === i ? away[g]! : home[g]!;
       if (o === team) continue;
-      const ko = local.get(o);
-      if (ko === undefined) {
+      const ko = local[o]!;
+      if (ko < 0) {
         if (mode === 'miss') fixed[k]! += 2; // beats a team that can't matter
-      } else if (idx.home[g] === i) {
+      } else if (home[g] === i) {
         branch.push([k, ko]); // each contender game once, from its home side
       }
     }
@@ -100,11 +122,13 @@ export function buildProblem(
   return {
     target,
     mode,
+    levelCounts,
+    ...(levelFor ? { level } : {}),
     wildCards: rules.format.wildCards,
     teamPoints,
     teamGames,
     points: fixed,
-    games: teams.map(gamesOf),
+    games: teams.map((i) => gamesOfTeam[i]!.length),
     division: teams.map((t) => divIds.indexOf(idx.divOf[t]!)),
     rival: teams.map((t) => idx.divOf[t] === idx.divOf[team]),
     divisions: divIds.length,
@@ -113,11 +137,11 @@ export function buildProblem(
   };
 }
 
-/** Whether contender `k` with final points `p` counts against the team: level or better (`miss`), strictly better (`make`). */
+/** Whether contender `k` with final points `p` counts against the team: level or better, or strictly better (`levelCounts`). */
 export function counts(pr: ClinchProblem, k: number, p: number): boolean {
   const lhs = p * pr.teamGames;
   const rhs = pr.teamPoints * pr.games[k]!;
-  return pr.mode === 'miss' ? lhs >= rhs : lhs > rhs;
+  return (pr.level?.[k] ?? pr.levelCounts) ? lhs >= rhs : lhs > rhs;
 }
 
 /**
