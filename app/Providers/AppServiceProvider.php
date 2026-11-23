@@ -4,6 +4,7 @@ namespace App\Providers;
 
 use App\Services\SportsCrunch\SportsCrunchClient;
 use Carbon\CarbonImmutable;
+use Illuminate\Foundation\DevCommands;
 use Illuminate\Support\Facades\Date;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\ServiceProvider;
@@ -29,6 +30,9 @@ class AppServiceProvider extends ServiceProvider
     public function boot(): void
     {
         $this->configureDefaults();
+
+        // `php artisan dev` listens on the default queue; clinch searches have their own (02 §3 step 8).
+        DevCommands::artisan('queue:listen --queue='.config()->string('snapshots.clinch_queue').' --tries=1 --timeout=0', 'clinch');
     }
 
     /**

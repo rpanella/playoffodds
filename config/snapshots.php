@@ -36,6 +36,10 @@ return [
         'in_progress_hours' => 8,
     ],
 
+    // The queue for clinch searches (02 §3 step 8). Give it its own worker, so a search that takes
+    // minutes never holds up the next odds run.
+    'clinch_queue' => env('SNAPSHOT_CLINCH_QUEUE', 'clinch'),
+
     'engine' => [
         'node' => env('NODE_BINARY', 'node'),
         'simulate' => base_path('packages/cli/dist/simulate.mjs'),

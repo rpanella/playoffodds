@@ -44,16 +44,23 @@ class EngineCli
     /** A hash of both bundles, so any change to the engine or the standings package changes it. */
     public function build(): string
     {
-        $hashes = '';
-        foreach (['simulate', 'standings'] as $tool) {
-            $path = config()->string("snapshots.engine.{$tool}");
-            if (! is_file($path)) {
-                throw new SnapshotException("The engine's {$tool} tool isn't built ({$path}); run npm run build:cli");
-            }
-            $hashes .= hash_file('sha256', $path);
+        return hash('sha256', $this->toolHash('simulate').$this->toolHash('standings'));
+    }
+
+    /** A hash of the standings bundle alone: what standings and clinch statuses depend on. */
+    public function standingsBuild(): string
+    {
+        return $this->toolHash('standings');
+    }
+
+    private function toolHash(string $tool): string
+    {
+        $path = config()->string("snapshots.engine.{$tool}");
+        if (! is_file($path)) {
+            throw new SnapshotException("The engine's {$tool} tool isn't built ({$path}); run npm run build:cli");
         }
 
-        return hash('sha256', $hashes);
+        return (string) hash_file('sha256', $path);
     }
 
     /**

@@ -10,7 +10,8 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Support\Carbon;
 
 /**
- * One simulation run for a league-season at `as_of`. Immutable once published (02 §1, §3).
+ * One simulation run for a league-season at `as_of`. Its odds and standings are immutable once published (02 §1,
+ * §3); its clinch statuses can arrive afterwards, from their own job (step 8).
  *
  * @property string $id ULID; also the simulation seed.
  * @property int $league_id
@@ -19,10 +20,13 @@ use Illuminate\Support\Carbon;
  * @property string $trigger scheduled, game_final, backfill or manual.
  * @property string $origin live or reconstructed.
  * @property string $status running, published or failed.
+ * @property string|null $clinch_status pending, done, skipped or failed; null before publish (02 §3 step 8).
+ * @property string|null $clinch_fallback_id While pending, an earlier snapshot whose statuses still hold for this one.
  * @property string|null $input_path
  * @property string|null $input_sha256
  * @property string|null $content_sha256
  * @property string|null $results_sha256
+ * @property string|null $standings_sha256 Equal hashes mean the same standings and clinch statuses.
  * @property string|null $engine_build
  * @property string $seed
  * @property int $sims
@@ -38,9 +42,9 @@ use Illuminate\Support\Carbon;
  * @property Carbon|null $updated_at
  */
 #[Fillable([
-    'id', 'league_id', 'season_id', 'as_of', 'trigger', 'origin', 'status', 'input_path', 'input_sha256', 'content_sha256', 'results_sha256',
-    'engine_build', 'seed', 'sims', 'engine_version', 'standings_version', 'rules_id', 'runtime_ms', 'diagnostics', 'error',
-    'superseded_by_id', 'published_at',
+    'id', 'league_id', 'season_id', 'as_of', 'trigger', 'origin', 'status', 'clinch_status', 'clinch_fallback_id', 'input_path', 'input_sha256', 'content_sha256',
+    'results_sha256', 'standings_sha256', 'engine_build', 'seed', 'sims', 'engine_version', 'standings_version', 'rules_id', 'runtime_ms',
+    'diagnostics', 'error', 'superseded_by_id', 'published_at',
 ])]
 class Snapshot extends Model
 {
@@ -51,6 +55,17 @@ class Snapshot extends Model
     public const STATUS_PUBLISHED = 'published';
 
     public const STATUS_FAILED = 'failed';
+
+    /** Queued: the statuses come from the clinch job (`ComputeClinch`). */
+    public const CLINCH_PENDING = 'pending';
+
+    /** Written, by the job or copied from a snapshot with the same standings. */
+    public const CLINCH_DONE = 'done';
+
+    /** Not computed: a newer snapshot with other results came first, or a backfilled one never became current. */
+    public const CLINCH_SKIPPED = 'skipped';
+
+    public const CLINCH_FAILED = 'failed';
 
     /** @return BelongsTo<League, $this> */
     public function league(): BelongsTo

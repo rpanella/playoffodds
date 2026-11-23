@@ -2,7 +2,7 @@
 
 namespace App\Services\Snapshots;
 
-use App\Models\ClinchStatus;
+use App\Jobs\ComputeClinch;
 use App\Models\CurrentSnapshot;
 use App\Models\Game;
 use App\Models\Season;
@@ -19,8 +19,10 @@ use Throwable;
 
 /**
  * One snapshot run for a season at `as_of` (02 §3): sync, build the input, skip if nothing changed,
- * store the input, run the engine, then publish in one transaction. A failure after the run starts
- * marks the snapshot failed and leaves the current snapshot alone.
+ * store the input, run the engine, then publish in one transaction. Standings and clinch statuses depend
+ * only on results and schedule, so a run whose results match an earlier snapshot copies them; otherwise
+ * the clinch statuses come from their own job after the publish. A failure after the run starts marks the
+ * snapshot failed and leaves the current snapshot alone.
  */
 class SnapshotRunner
 {
@@ -30,6 +32,7 @@ class SnapshotRunner
         private readonly SeasonSync $sync,
         private readonly InputBuilder $builder,
         private readonly EngineCli $engine,
+        private readonly ClinchRunner $clinch,
     ) {}
 
     /**
@@ -73,6 +76,7 @@ class SnapshotRunner
             $input = $this->builder->build($season, $asOf, $id, $sims);
             $contentHash = InputBuilder::contentHash($input);
             $engineBuild = $this->engine->build();
+            $standingsHash = InputBuilder::standingsHash($input, $this->engine->standingsBuild());
         } catch (Throwable $e) {
             Snapshot::create($attributes + ['status' => Snapshot::STATUS_FAILED, 'error' => $e->getMessage()]);
             throw $e;
@@ -86,7 +90,7 @@ class SnapshotRunner
             ->orderByDesc('as_of')
             ->first();
         if ($previous && $previous->content_sha256 === $contentHash && $previous->engine_build === $engineBuild) {
-            $previousInput = $this->storedInput($previous);
+            $previousInput = InputBuilder::stored($previous);
             if ($previousInput !== null && InputBuilder::maxProbabilityChange($previousInput, $input) <= config()->float('snapshots.skip_tolerance')) {
                 return new RunOutcome(null, false, $previous);
             }
@@ -100,6 +104,7 @@ class SnapshotRunner
             'input_sha256' => hash('sha256', $json),
             'content_sha256' => $contentHash,
             'results_sha256' => InputBuilder::resultsHash($input),
+            'standings_sha256' => $standingsHash,
             'engine_build' => $engineBuild,
         ]);
 
@@ -110,51 +115,81 @@ class SnapshotRunner
             }
             Storage::disk(config()->string('snapshots.disk'))->put($path, $gzipped);
             $sim = $this->engine->simulate($input);
-            $standings = $this->engine->standings($input);
-            $clinch = $this->engine->clinch($input);
-            $current = $this->publish($snapshot, $season, $input, $sim, $standings, $clinch);
+            $same = $this->sameStandings($snapshot);
+            $standings = $same === null ? $this->engine->standings($input) : null;
+            $current = $this->publish($snapshot, $season, $input, $sim, $standings, $same);
         } catch (Throwable $e) {
             $snapshot->update(['status' => Snapshot::STATUS_FAILED, 'error' => $e->getMessage()]);
             throw $e;
+        }
+
+        // After the commit, so the job sees the published snapshot. The odds are out either way: if the queue is
+        // down, `snapshot:clinch` queues the search on its next pass.
+        if ($snapshot->clinch_status === Snapshot::CLINCH_PENDING) {
+            try {
+                ComputeClinch::dispatch($snapshot->id);
+            } catch (Throwable $e) {
+                report($e);
+            }
         }
 
         return new RunOutcome($snapshot, $current);
     }
 
     /**
-     * A published snapshot's stored input, or null if the file is gone.
+     * For a snapshot waiting on its clinch statuses: the latest earlier one with statuses, if this one's results only
+     * add to its results under the same engine build, so that everything it proved still holds (pages show it
+     * meanwhile). Otherwise none: after a corrected score or a schedule change, pages show no claim until the search
+     * finishes.
      *
-     * @return array<string, mixed>|null
+     * @param  array<string, mixed>  $input
      */
-    private function storedInput(Snapshot $snapshot): ?array
+    private function clinchFallback(Snapshot $snapshot, array $input): ?string
     {
-        $disk = Storage::disk(config()->string('snapshots.disk'));
-        if ($snapshot->input_path === null || ! $disk->exists($snapshot->input_path)) {
+        $earlier = Snapshot::where('season_id', $snapshot->season_id)
+            ->where('status', Snapshot::STATUS_PUBLISHED)
+            ->where('clinch_status', Snapshot::CLINCH_DONE)
+            ->where('as_of', '<=', $snapshot->as_of)
+            ->whereKeyNot($snapshot->id)
+            ->orderByDesc('as_of')
+            ->first();
+        if ($earlier === null || $earlier->engine_build !== $snapshot->engine_build) {
             return null;
         }
-        $input = json_decode((string) gzdecode((string) $disk->get($snapshot->input_path)), true);
+        $earlierInput = InputBuilder::stored($earlier);
 
-        return is_array($input) ? $input : null;
+        return $earlierInput !== null && InputBuilder::extendsResults($earlierInput, $input) ? $earlier->id : null;
     }
 
     /**
-     * Writes the results and, when this is the newest snapshot, makes it current (02 §3 step 7).
+     * An earlier published snapshot with the same results and schedule, to copy standings (and clinch statuses,
+     * if written) from: one with its clinch statuses first, then the latest.
+     */
+    private function sameStandings(Snapshot $snapshot): ?Snapshot
+    {
+        return Snapshot::where('season_id', $snapshot->season_id)
+            ->where('status', Snapshot::STATUS_PUBLISHED)
+            ->where('standings_sha256', $snapshot->standings_sha256)
+            ->orderByRaw('clinch_status = ? desc', [Snapshot::CLINCH_DONE])
+            ->orderByDesc('as_of')
+            ->first();
+    }
+
+    /**
+     * Writes the results and, when this is the newest snapshot, makes it current (02 §3 step 7). Standings come
+     * from the run (`$standings`) or are copied from `$same`, as are its clinch statuses if it has them; otherwise
+     * a snapshot that becomes current waits for the clinch job, and one that doesn't skips it (history pages don't
+     * show clinch statuses).
      *
      * @param  array<string, mixed>  $input
      * @param  array<string, mixed>  $sim
-     * @param  array<string, mixed>  $standings
-     * @param  array<string, mixed>  $clinch
+     * @param  array<string, mixed>|null  $standings  Null when copied from `$same`.
      */
-    private function publish(Snapshot $snapshot, Season $season, array $input, array $sim, array $standings, array $clinch): bool
+    private function publish(Snapshot $snapshot, Season $season, array $input, array $sim, ?array $standings, ?Snapshot $same): bool
     {
-        $seasonTeamIds = [];
-        foreach ($season->seasonTeams()->with('team')->get() as $st) {
-            $seasonTeamIds[InputBuilder::engineTeamId($season->league->code, $st->team->abbreviation)] = $st->id;
-        }
-        $seasonTeamId = fn (string $teamId): int => $seasonTeamIds[$teamId]
-            ?? throw new SnapshotException("Engine output names team {$teamId}, which isn't in the season");
+        $seasonTeamId = InputBuilder::seasonTeamIdResolver($season);
 
-        return DB::transaction(function () use ($snapshot, $season, $input, $sim, $standings, $clinch, $seasonTeamId): bool {
+        return DB::transaction(function () use ($snapshot, $season, $input, $sim, $standings, $same, $seasonTeamId): bool {
             foreach ($sim['teams'] as $teamId => $odds) {
                 TeamOdds::create([
                     'snapshot_id' => $snapshot->id,
@@ -172,7 +207,14 @@ class SnapshotRunner
                     'wins_hist' => $odds['wins']['hist'],
                 ]);
             }
-            foreach ($standings['teams'] as $t) {
+            if ($standings === null) {
+                foreach (SnapshotStanding::where('snapshot_id', $same?->id)->get() as $row) {
+                    $copy = $row->replicate();
+                    $copy->snapshot_id = $snapshot->id;
+                    $copy->save();
+                }
+            }
+            foreach ($standings['teams'] ?? [] as $t) {
                 SnapshotStanding::create([
                     'snapshot_id' => $snapshot->id,
                     'season_team_id' => $seasonTeamId($t['id']),
@@ -193,38 +235,27 @@ class SnapshotRunner
                 ]);
             }
 
-            foreach ($clinch['statuses'] as $c) {
-                ClinchStatus::create([
-                    'snapshot_id' => $snapshot->id,
-                    'season_team_id' => $seasonTeamId($c['team']),
-                    'target' => $c['target'],
-                    'status' => $c['status'],
-                    'controls_destiny' => $c['controls_destiny'],
-                    'timed_out' => $c['timed_out'],
-                    'method_version' => $clinch['method'],
-                ]);
-            }
+            // A backfilled snapshot older than the current one is published but doesn't become current.
+            $current = CurrentSnapshot::with('snapshot')->find($season->id);
+            $becomesCurrent = $current === null || ! $current->snapshot->as_of->gt($snapshot->as_of);
 
+            $clinch = $same !== null && $same->clinch_status === Snapshot::CLINCH_DONE ? $this->clinch->copy($same, $snapshot) : null;
+            $pending = $clinch === null && $becomesCurrent;
             $snapshot->update([
                 'status' => Snapshot::STATUS_PUBLISHED,
+                'clinch_status' => $clinch !== null ? Snapshot::CLINCH_DONE : ($pending ? Snapshot::CLINCH_PENDING : Snapshot::CLINCH_SKIPPED),
+                'clinch_fallback_id' => $pending ? $this->clinchFallback($snapshot, $input) : null,
                 'engine_version' => $sim['engine_version'],
                 'standings_version' => $sim['standings_version'],
                 'rules_id' => $sim['rules_id'],
                 'runtime_ms' => $sim['runtime_ms'],
                 'diagnostics' => $sim['diagnostics'] + [
-                    'standings_unresolved' => $standings['unresolved'],
-                    'clinch' => [
-                        'method' => $clinch['method'],
-                        'runtime_ms' => $clinch['runtime_ms'],
-                        'timed_out' => count(array_filter($clinch['statuses'], fn (array $c): bool => $c['timed_out'])),
-                    ],
-                ],
+                    'standings_unresolved' => $standings['unresolved'] ?? $same?->diagnostics['standings_unresolved'] ?? [],
+                ] + ($clinch !== null ? ['clinch' => $clinch] : []),
                 'published_at' => now(),
             ]);
 
-            // A backfilled snapshot older than the current one is published but doesn't become current.
-            $current = CurrentSnapshot::with('snapshot')->find($season->id);
-            if ($current !== null && $current->snapshot->as_of->gt($snapshot->as_of)) {
+            if (! $becomesCurrent) {
                 return false;
             }
             CurrentSnapshot::updateOrCreate(['season_id' => $season->id], ['snapshot_id' => $snapshot->id]);

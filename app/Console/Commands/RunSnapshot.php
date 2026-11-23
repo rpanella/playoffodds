@@ -3,6 +3,7 @@
 namespace App\Console\Commands;
 
 use App\Console\Commands\Concerns\ResolvesSeason;
+use App\Models\Snapshot;
 use App\Services\Snapshots\SnapshotRunner;
 use App\Services\SportsCrunch\SeasonSync;
 use Carbon\CarbonImmutable;
@@ -44,10 +45,15 @@ class RunSnapshot extends Command
         if ($outcome->skipped()) {
             $this->components->info("{$label}: unchanged since snapshot {$outcome->previous?->id}, skipped");
         } else {
-            $s = $outcome->snapshot;
+            $s = $outcome->snapshot?->fresh();
             $this->components->info(sprintf(
-                '%s: snapshot %s published%s (%d sims in %d ms, %d tiebreak draws)',
+                '%s: snapshot %s published%s (%d sims in %d ms, %d tiebreak draws; clinch statuses %s)',
                 $label, $s?->id, $outcome->current ? ' and current' : '', $s?->sims, $s?->runtime_ms, $s?->diagnostics['tiebreak_draws']['count'] ?? 0,
+                match ($s?->clinch_status) {
+                    Snapshot::CLINCH_PENDING => 'queued',
+                    Snapshot::CLINCH_DONE => isset($s->diagnostics['clinch']['copied_from']) ? 'copied, results unchanged' : 'computed',
+                    default => (string) $s?->clinch_status,
+                },
             ));
         }
 

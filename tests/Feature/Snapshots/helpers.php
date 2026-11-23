@@ -5,6 +5,7 @@ use App\Models\League;
 use App\Models\Season;
 use App\Models\SeasonTeam;
 use App\Models\Team;
+use Carbon\CarbonImmutable;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
@@ -49,6 +50,15 @@ function seedMirror2024(int $unplayed = 16): Season
     }
 
     return $season;
+}
+
+/** Plays the earliest scheduled game (a home win) and returns an instant after it, for a run with one more result. */
+function playNextGame(): CarbonImmutable
+{
+    $game = Game::where('status', 'scheduled')->orderBy('start_at')->orderBy('sc_game_id')->firstOrFail();
+    $game->update(['status' => 'final', 'home_score' => 24, 'away_score' => 17]);
+
+    return CarbonImmutable::parse($game->start_at)->addHours(4);
 }
 
 /**

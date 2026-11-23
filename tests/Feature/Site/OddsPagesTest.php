@@ -2,13 +2,16 @@
 
 // The odds pages on a real snapshot: the 2024 season with week 17 (16 games) left, run through the engine.
 
+use App\Models\ClinchStatus;
 use App\Models\CurrentSnapshot;
 use App\Models\Game;
 use App\Models\Season;
+use App\Models\Snapshot;
 use App\Services\Site\LeagueOdds;
 use App\Services\Snapshots\SnapshotRunner;
 use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\Process;
+use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Storage;
 use Inertia\Testing\AssertableInertia as Assert;
 
@@ -61,6 +64,46 @@ it('shows a team page with the answer sentence, history and schedule', function 
         ->has('games.remaining', 1)
         ->has('games.results', 16)
         ->where('games.remaining.0.p_win', fn ($p) => $p > 0 && $p < 1));
+});
+
+it('shows the last clinch statuses while the current snapshot\'s are queued', function () {
+    $first = CurrentSnapshot::find($this->season->id)->snapshot;
+    $before = ClinchStatus::where('snapshot_id', $first->id)->get()->groupBy('season_team_id');
+    expect($before->flatten()->contains('controls_destiny', true))->toBeTrue();
+
+    Queue::fake();
+    $current = app(SnapshotRunner::class)->run($this->season, playNextGame(), 'manual', 'live', sims: 300, sync: false)->snapshot;
+    expect($current->clinch_status)->toBe(Snapshot::CLINCH_PENDING);
+
+    $rows = app(LeagueOdds::class)->rows($this->season, $current);
+    expect($rows)->toHaveCount(32);
+    foreach ($rows as $r) {
+        expect(collect($r['clinch'])->map(fn (array $c): string => $c['status'])->sortKeys()->all())
+            ->toBe($before[$r['id']]->pluck('status', 'target')->sortKeys()->all());
+        // A result has come in since, so "controls its own destiny" may no longer hold.
+        expect(collect($r['clinch'])->pluck('controls_destiny')->filter(fn ($v): bool => $v !== null))->toBeEmpty();
+    }
+    $this->get('/methodology')->assertOk()->assertInertia(fn (Assert $page) => $page->where('current.0.clinch_method', 'exact-tiebreaks@1'));
+});
+
+it('shows no earlier clinch claims after a corrected score until the search finishes', function () {
+    Queue::fake();
+    $game = Game::where('status', 'final')->orderByDesc('start_at')->first();
+    $game->update(['home_score' => $game->away_score, 'away_score' => $game->home_score]);
+    $current = app(SnapshotRunner::class)->run($this->season, $this->asOf->addMinutes(20), 'manual', 'live', sims: 300, sync: false)->snapshot;
+
+    expect(collect(app(LeagueOdds::class)->rows($this->season, $current))->every(fn (array $r): bool => $r['clinch'] === []))->toBeTrue();
+    $this->get('/nfl')->assertOk()->assertInertia(fn (Assert $page) => $page->has('conferences.0.divisions.0.teams.0.clinch', 0));
+});
+
+it('shows no clinch statuses before the first clinch search finishes', function () {
+    $snapshot = CurrentSnapshot::find($this->season->id)->snapshot;
+    ClinchStatus::query()->delete();
+    $snapshot->update(['clinch_status' => Snapshot::CLINCH_PENDING]);
+
+    $this->get('/nfl')->assertOk()->assertInertia(fn (Assert $page) => $page->has('conferences.0.divisions.0.teams.0.clinch', 0));
+    $this->get('/nfl/buffalo-bills')->assertOk()->assertInertia(fn (Assert $page) => $page
+        ->where('answer', fn (string $a) => str_starts_with($a, 'The Bills have a ')));
 });
 
 it('answers 404 for an unknown team or league', function () {

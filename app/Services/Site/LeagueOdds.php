@@ -42,6 +42,26 @@ class LeagueOdds
     }
 
     /**
+     * The snapshot whose clinch statuses the pages show: this one once they're written, otherwise (while the clinch
+     * job runs, or if it failed) the earlier one the run found it only adds results to (`clinch_fallback_id`). Its
+     * clinched and eliminated claims still hold, so at worst a new claim shows up a few minutes late. After a
+     * corrected score or a schedule change there's none, and pages show no claims until the search finishes.
+     */
+    public function clinchSnapshot(Season $season, Snapshot $snapshot): ?Snapshot
+    {
+        if ($snapshot->clinch_status === Snapshot::CLINCH_DONE) {
+            return $snapshot;
+        }
+        if ($snapshot->clinch_fallback_id === null) {
+            return null;
+        }
+
+        return Snapshot::where('season_id', $season->id)
+            ->where('clinch_status', Snapshot::CLINCH_DONE)
+            ->find($snapshot->clinch_fallback_id);
+    }
+
+    /**
      * One row per team in the current snapshot: alignment, odds, standing, clinch statuses and movement.
      *
      * @return list<array<string, mixed>>
@@ -51,10 +71,14 @@ class LeagueOdds
         $teams = $season->seasonTeams()->with('team')->get()->keyBy('id');
         $odds = TeamOdds::where('snapshot_id', $snapshot->id)->get()->keyBy('season_team_id');
         $standings = SnapshotStanding::where('snapshot_id', $snapshot->id)->get()->keyBy('season_team_id');
-        $clinch = ClinchStatus::where('snapshot_id', $snapshot->id)->get()->groupBy('season_team_id');
+        $clinchSnapshot = $this->clinchSnapshot($season, $snapshot);
+        $clinch = ClinchStatus::where('snapshot_id', $clinchSnapshot?->id)->get()->groupBy('season_team_id');
+        // From a snapshot with other results, "controls its own destiny" may no longer hold (a loss since), so it's left out.
+        $sameResults = $clinchSnapshot !== null && ($clinchSnapshot->id === $snapshot->id
+            || ($snapshot->standings_sha256 !== null && $clinchSnapshot->standings_sha256 === $snapshot->standings_sha256));
         $before = $this->pointsBefore($season, $snapshot);
 
-        return array_values($teams->map(function (SeasonTeam $st) use ($odds, $standings, $clinch, $before): array {
+        return array_values($teams->map(function (SeasonTeam $st) use ($odds, $standings, $clinch, $sameResults, $before): array {
             $o = $odds[$st->id];
             $s = $standings[$st->id];
             $statuses = collect($clinch[$st->id] ?? [])->keyBy('target');
@@ -80,7 +104,7 @@ class LeagueOdds
                 'change_7d' => isset($before['7d'][$st->id]) ? $o->p_playoffs - $before['7d'][$st->id] : null,
                 'clinch' => $statuses->map(fn (ClinchStatus $c): array => [
                     'status' => $c->status,
-                    'controls_destiny' => $c->controls_destiny,
+                    'controls_destiny' => $sameResults ? $c->controls_destiny : null,
                 ])->all(),
                 'odds' => $o,
             ];

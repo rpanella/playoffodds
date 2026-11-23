@@ -33,7 +33,7 @@ class ListSnapshots extends Command
         $current = CurrentSnapshot::pluck('snapshot_id')->flip();
 
         $this->table(
-            ['Snapshot', 'Season', 'As of (league time)', 'Origin', 'Trigger', 'Status', 'Sims', 'ms', 'Draws', 'Clipped', 'Error'],
+            ['Snapshot', 'Season', 'As of (league time)', 'Origin', 'Trigger', 'Status', 'Clinch', 'Sims', 'ms', 'Draws', 'Clipped', 'Error'],
             $snapshots->map(fn (Snapshot $s): array => [
                 $s->id.($current->has($s->id) ? ' *' : ''),
                 $s->season->year,
@@ -41,6 +41,7 @@ class ListSnapshots extends Command
                 $s->origin,
                 $s->trigger,
                 $s->status,
+                $s->clinch_status ?? '',
                 $s->sims,
                 $s->runtime_ms,
                 $s->diagnostics['tiebreak_draws']['count'] ?? '',

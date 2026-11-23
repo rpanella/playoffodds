@@ -86,7 +86,7 @@ Either way, cap each problem's time. A timeout returns `alive` (no claim) and is
 
 ### Screen with the simulation
 
-Only teams the simulation puts at or very near 0% or 100% for a target need a search. If simulated worlds already show both outcomes, the team is `alive`. This keeps a snapshot to a handful of solver calls. **Not needed at launch (2026-11-21):** with the points-only search, all 32 teams × 3 targets took under 20 ms, so every snapshot checks everything. With exact tiebreaks (2026-11-22) runs take longer, but the slow searches are for teams the simulation puts at or near 0% or 100% (weak teams' top seed, the 2023 49ers' playoff spot), which a screen would still search.
+Only teams the simulation puts at or very near 0% or 100% for a target need a search. If simulated worlds already show both outcomes, the team is `alive`. This keeps a snapshot to a handful of solver calls. **Not needed at launch (2026-11-21):** with the points-only search, all 32 teams × 3 targets took under 20 ms, so every snapshot with new results checks everything (one without copies the last statuses, D61). With exact tiebreaks (2026-11-22) runs take longer, but the slow searches are for teams the simulation puts at or near 0% or 100% (weak teams' top seed, the 2023 49ers' playoff spot), which a screen would still search.
 
 ## 4. Validation
 

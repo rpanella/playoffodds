@@ -62,7 +62,7 @@ REDIS_PASSWORD=null
 REDIS_PORT=6379
 # Laravel re-runs a queued job it thinks has died after this many seconds. The default (90) is shorter than
 # the after-finals job's 10-minute limit, so a slow SportsCrunch call could start a duplicate run.
-REDIS_QUEUE_RETRY_AFTER=660
+REDIS_QUEUE_RETRY_AFTER=660   # also above the clinch job's 6-minute limit
 
 FILESYSTEM_DISK=local
 MAIL_MAILER=log
@@ -116,9 +116,14 @@ deploy instead of installing different versions.
 Set these up after the first deploy, once the site's `current` directory exists.
 
 - **Scheduler:** turn on Forge's Laravel scheduler for the site (`php artisan schedule:run` every minute). It runs the
-  daily snapshot at 9:00 ET and the `snapshot:watch` poll every 10 minutes (`php artisan schedule:list` shows both).
-- **Queue worker:** add a worker (Forge daemon) with connection `redis`, queue `default`, timeout `600`,
-  sleep `3`, 1 process. It runs the after-finals checks queued by webhooks and polls.
+  daily snapshot at 9:00 ET, the `snapshot:watch` poll every 10 minutes and the `snapshot:clinch` check every 5
+  minutes (`php artisan schedule:list` shows all three).
+- **Queue workers:** add two workers (Forge daemons), each with connection `redis`, sleep `3` and 1 process:
+  - queue `default`, timeout `600`: the after-finals checks queued by webhooks and polls, which publish odds and standings.
+  - queue `clinch`, timeout `420`: the clinch searches queued after a publish with new results (02 §3 step 8). They
+    can take up to about 3 minutes, so they have their own worker and never hold up an odds run. On the t3.small the
+    two can run at once, one vCPU each; watch the CPU credit balance on game days. A search that failed twice
+    shows in `php artisan queue:failed`; `php artisan queue:retry all` runs it again.
 - **SSR server (D56):** add a Forge daemon running `php artisan inertia:start-ssr` from the site's current
   directory. It renders the Vue pages to HTML on port 13714 (localhost only). If it's down, pages still work but
   arrive without server-rendered HTML, so check it after deploys: `curl -s https://playoffodds.com/nfl | grep -c data-server-rendered`

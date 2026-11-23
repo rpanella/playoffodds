@@ -5,8 +5,12 @@ namespace App\Services\Snapshots;
 use App\Models\Game;
 use App\Models\Season;
 use App\Models\SeasonTeam;
+use App\Models\Snapshot;
 use App\Services\SportsCrunch\SportsCrunchClient;
 use Carbon\CarbonImmutable;
+use Closure;
+use ErrorException;
+use Illuminate\Support\Facades\Storage;
 
 /**
  * Builds the engine's `sim-input/1` document (01 §2) for a season at `as_of` (02 §3 step 3): teams and
@@ -78,6 +82,87 @@ class InputBuilder
     }
 
     /**
+     * Maps the engine's team IDs in an output back to the season's teams.
+     *
+     * @return Closure(string): int
+     */
+    public static function seasonTeamIdResolver(Season $season): Closure
+    {
+        $ids = [];
+        foreach ($season->seasonTeams()->with('team')->get() as $st) {
+            $ids[self::engineTeamId($season->league->code, $st->team->abbreviation)] = $st->id;
+        }
+
+        return fn (string $teamId): int => $ids[$teamId]
+            ?? throw new SnapshotException("Engine output names team {$teamId}, which isn't in the season");
+    }
+
+    /**
+     * A snapshot's stored input, or null if the file is gone or isn't the input it recorded (`input_sha256`).
+     *
+     * @return array<string, mixed>|null
+     */
+    public static function stored(Snapshot $snapshot): ?array
+    {
+        $disk = Storage::disk(config()->string('snapshots.disk'));
+        if ($snapshot->input_path === null || ! $disk->exists($snapshot->input_path)) {
+            return null;
+        }
+        try {
+            $json = gzdecode((string) $disk->get($snapshot->input_path));
+        } catch (ErrorException) {
+            return null; // truncated or not gzip: the warning Laravel turns into an exception
+        }
+        if ($json === false || hash('sha256', $json) !== $snapshot->input_sha256) {
+            return null;
+        }
+        $input = json_decode($json, true);
+
+        return is_array($input) ? $input : null;
+    }
+
+    /**
+     * Whether `$later` only adds results to `$earlier`: the same league, alignment and games, every earlier result
+     * unchanged and every newly decided game played, not canceled. Then everything clinched or eliminated in
+     * `$earlier` still is (a clinch holds for every way the open games end, and `$later` is one of them). A corrected
+     * score, a schedule change or a cancellation breaks that, so the earlier claims prove nothing.
+     *
+     * @param  array<string, mixed>  $earlier
+     * @param  array<string, mixed>  $later
+     */
+    public static function extendsResults(array $earlier, array $later): bool
+    {
+        $teams = function (array $input): array {
+            $alignment = [];
+            foreach ($input['teams'] as $t) {
+                $alignment[$t['id']] = [$t['conference'], $t['division']];
+            }
+            ksort($alignment);
+
+            return $alignment;
+        };
+        if ($earlier['league'] !== $later['league'] || $earlier['season'] !== $later['season'] || $teams($earlier) !== $teams($later)) {
+            return false;
+        }
+        $laterGames = array_column($later['games'], null, 'id');
+        if (count($laterGames) !== count($earlier['games'])) {
+            return false;
+        }
+        foreach ($earlier['games'] as $g) {
+            $l = $laterGames[$g['id']] ?? null;
+            if ($l === null || [$l['home'], $l['away'], $l['season_type']] !== [$g['home'], $g['away'], $g['season_type']]) {
+                return false;
+            }
+            $same = $l['status'] === $g['status'] && ($g['status'] !== 'final' || [$l['home_score'], $l['away_score']] === [$g['home_score'], $g['away_score']]);
+            if (! $same && ! ($g['status'] === 'scheduled' && $l['status'] === 'final')) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
      * The input without `as_of`, the seed and the probabilities: results, schedule, alignment, which
      * games have market lines, and parameters. SportsCrunch's projections drift a little with every
      * passing second, so probabilities are compared separately with a tolerance (`maxProbabilityChange`).
@@ -135,6 +220,30 @@ class InputBuilder
         $finals = array_filter($input['games'], fn (array $g): bool => $g['status'] === 'final');
 
         return self::hashResults(array_map(fn (array $g): string => "{$g['id']}:{$g['home_score']}-{$g['away_score']}", $finals));
+    }
+
+    /**
+     * Everything the standings tool reads (league, alignment, schedule and results, not `as_of`, dates or
+     * probabilities) with the tool's build. Snapshots with equal hashes get the same standings and clinch
+     * statuses, so a run whose odds moved but whose results didn't copies them (02 §3 step 6).
+     *
+     * @param  array<string, mixed>  $input
+     */
+    public static function standingsHash(array $input, string $standingsBuild): string
+    {
+        $games = array_map(
+            fn (array $g): array => array_intersect_key($g, array_flip(['id', 'season_type', 'home', 'away', 'status', 'home_score', 'away_score'])),
+            $input['games'],
+        );
+        usort($games, fn (array $a, array $b): int => strcmp($a['id'], $b['id']));
+
+        return hash('sha256', self::json([
+            'league' => $input['league'],
+            'season' => $input['season'],
+            'teams' => array_map(fn (array $t): array => array_intersect_key($t, array_flip(['id', 'conference', 'division'])), $input['teams']),
+            'games' => $games,
+            'build' => $standingsBuild,
+        ]));
     }
 
     /** The same hash from the mirror, for the games an input built at `$asOf` would count as final. */

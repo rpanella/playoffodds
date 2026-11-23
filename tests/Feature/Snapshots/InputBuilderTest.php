@@ -68,3 +68,81 @@ it('hashes content without as_of, the seed or the probabilities', function () {
     $c = $builder->build($this->season, $this->asOf->addDays(30), 'seed-c', 500);
     expect(InputBuilder::contentHash($c))->not->toBe(InputBuilder::contentHash($a));
 });
+
+describe('what standings and clinch statuses depend on', function () {
+    beforeEach(function () {
+        $this->input = app(InputBuilder::class)->build($this->season, $this->asOf, 'seed-a', 500);
+        // Edits one game of the input: the first final one, or the first scheduled one.
+        $this->edit = function (string $status, callable $change): array {
+            $input = $this->input;
+            $k = collect($input['games'])->search(fn (array $g): bool => $g['status'] === $status);
+            $input['games'][$k] = $change($input['games'][$k]);
+
+            return $input;
+        };
+    });
+
+    it('hashes alignment, schedule, results and the standings build, and nothing else', function () {
+        $hash = fn (array $input, string $build = 'build-1'): string => InputBuilder::standingsHash($input, $build);
+        $base = $hash($this->input);
+
+        fakeOdds(pHome: 0.6, matrix: 0.6);
+        $later = app(InputBuilder::class)->build($this->season, $this->asOf->addMinutes(30), 'seed-b', 900);
+        // Rescheduled games (the builder already decided which games count as played) in another order.
+        $moved = $this->input;
+        $moved['games'] = array_map(fn (array $g): array => ['week' => 99, 'neutral' => true]
+            + ($g['status'] === 'scheduled' ? ['start' => '2030-01-01T00:00:00Z'] : []) + $g, array_reverse($moved['games']));
+        $moved['teams'] = array_map(fn (array $t): array => ['name' => 'Renamed'] + $t, $moved['teams']);
+        expect($hash($later))->toBe($base)->and($hash($moved))->toBe($base);
+
+        $aligned = $this->input;
+        $aligned['teams'][0]['division'] = 'NFC East';
+        $changed = [
+            'build' => $hash($this->input, 'build-2'),
+            'alignment' => $hash($aligned),
+            'score' => $hash(($this->edit)('final', fn (array $g): array => ['home_score' => $g['home_score'] + 1] + $g)),
+            'participants' => $hash(($this->edit)('scheduled', fn (array $g): array => ['away' => $g['home'], 'home' => $g['away']] + $g)),
+            'played' => $hash(($this->edit)('scheduled', fn (array $g): array => ['status' => 'final', 'home_score' => 20, 'away_score' => 17] + $g)),
+            'canceled' => $hash(($this->edit)('scheduled', fn (array $g): array => ['status' => 'canceled'] + $g)),
+        ];
+        foreach ($changed as $what => $h) {
+            expect($h)->not->toBe($base, $what);
+        }
+    });
+
+    it('tells new results from corrections and schedule changes', function () {
+        $played = ($this->edit)('scheduled', fn (array $g): array => ['status' => 'final', 'home_score' => 20, 'away_score' => 17] + $g);
+        $reordered = $played;
+        $reordered['games'] = array_reverse($reordered['games']);
+        $reordered['teams'] = array_reverse($reordered['teams']);
+        expect(InputBuilder::extendsResults($this->input, $this->input))->toBeTrue()
+            ->and(InputBuilder::extendsResults($this->input, $played))->toBeTrue()
+            ->and(InputBuilder::extendsResults($this->input, $reordered))->toBeTrue()
+            ->and(InputBuilder::extendsResults($played, $this->input))->toBeFalse();
+        $canceled = ($this->edit)('scheduled', fn (array $g): array => ['status' => 'canceled'] + $g);
+
+        $aligned = $this->input;
+        $aligned['teams'][0]['division'] = 'NFC East';
+        $dropped = $this->input;
+        array_pop($dropped['games']);
+        $added = $this->input;
+        $added['games'][] = ['id' => 'sc-999999'] + collect($this->input['games'])->firstWhere('status', 'scheduled');
+        $renamed = $this->input;
+        $renamed['teams'][0]['id'] = 'nfl-xyz';
+        $breaks = [
+            'reinstated game' => [$canceled, ($this->edit)('scheduled', fn (array $g): array => $g)],
+            'added game' => $added,
+            'other season' => ['season' => 2025] + $this->input,
+            'other team' => $renamed,
+            'corrected score' => ($this->edit)('final', fn (array $g): array => ['home_score' => $g['away_score'], 'away_score' => $g['home_score']] + $g),
+            'canceled game' => ($this->edit)('scheduled', fn (array $g): array => ['status' => 'canceled'] + $g),
+            'other opponent' => ($this->edit)('scheduled', fn (array $g): array => ['away' => $g['home'], 'home' => $g['away']] + $g),
+            'removed game' => $dropped,
+            'realigned' => $aligned,
+        ];
+        foreach ($breaks as $what => $later) {
+            [$from, $to] = is_array($later) && array_is_list($later) ? $later : [$this->input, $later];
+            expect(InputBuilder::extendsResults($from, $to))->toBeFalse($what);
+        }
+    });
+});

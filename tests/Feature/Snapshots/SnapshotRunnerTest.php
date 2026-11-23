@@ -2,18 +2,23 @@
 
 // Runs the real engine CLI (packages/cli/dist) on the 2024 season with the last week unplayed.
 
+use App\Jobs\ComputeClinch;
 use App\Models\ClinchStatus;
 use App\Models\CurrentSnapshot;
 use App\Models\Game;
 use App\Models\Snapshot;
 use App\Models\SnapshotStanding;
 use App\Models\TeamOdds;
+use App\Services\Snapshots\ClinchRunner;
+use App\Services\Snapshots\EngineCli;
 use App\Services\Snapshots\SnapshotException;
 use App\Services\Snapshots\SnapshotRunner;
 use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Process;
+use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Storage;
+use Mockery\MockInterface;
 
 require_once __DIR__.'/helpers.php';
 
@@ -48,7 +53,10 @@ it('publishes a snapshot, makes it current and writes the current game probabili
     expect(SnapshotStanding::whereNotNull('seed')->count())->toBe(14);
 
     // With only week 18 left, the clinch check has claims to make, and every team has all three targets.
-    expect(ClinchStatus::where('snapshot_id', $snapshot->id)->count())->toBe(96)
+    // The test queue runs the clinch job at once.
+    $snapshot->refresh();
+    expect($snapshot->clinch_status)->toBe(Snapshot::CLINCH_DONE)
+        ->and(ClinchStatus::where('snapshot_id', $snapshot->id)->count())->toBe(96)
         ->and(ClinchStatus::where('status', 'clinched')->count())->toBeGreaterThan(0)
         ->and(ClinchStatus::where('status', 'eliminated')->count())->toBeGreaterThan(0)
         ->and(ClinchStatus::where('status', '!=', 'alive')->whereNotNull('controls_destiny')->count())->toBe(0)
@@ -79,6 +87,7 @@ it('publishes an older backfilled snapshot without making it current', function 
     $live = ($this->run)()->snapshot;
 
     fakeOdds(pHome: 0.52);
+    Queue::fake();
     $backfilled = ($this->run)($this->asOf->subDays(7), 'backfill');
 
     expect($backfilled->current)->toBeFalse()
@@ -86,6 +95,206 @@ it('publishes an older backfilled snapshot without making it current', function 
         ->and($backfilled->snapshot->origin)->toBe('reconstructed');
     expect(CurrentSnapshot::find($this->season->id)->snapshot_id)->toBe($live->id)
         ->and(Game::where('status', 'scheduled')->first()->p_home)->toBe(0.57);
+    // A week earlier the results differ, and pages never show an older snapshot's statuses.
+    expect($backfilled->snapshot->clinch_status)->toBe(Snapshot::CLINCH_SKIPPED)
+        ->and(ClinchStatus::where('snapshot_id', $backfilled->snapshot->id)->count())->toBe(0);
+    Queue::assertNothingPushed();
+});
+
+it('copies standings and clinch statuses when only the odds moved', function () {
+    $first = ($this->run)()->snapshot;
+
+    fakeOdds(pHome: 0.60);
+    Queue::fake();
+    $this->partialMock(EngineCli::class, function (MockInterface $engine): void {
+        $engine->shouldNotReceive('standings');
+        $engine->shouldNotReceive('clinch');
+    });
+    $moved = ($this->run)($this->asOf->addMinutes(20))->snapshot->refresh();
+
+    expect($moved->clinch_status)->toBe(Snapshot::CLINCH_DONE)
+        ->and($moved->standings_sha256)->toBe($first->standings_sha256)
+        ->and($moved->diagnostics['clinch'])->toMatchArray(['method' => 'exact-tiebreaks@1', 'copied_from' => $first->id]);
+    Queue::assertNothingPushed();
+    $rows = fn (Snapshot $s, string $model, array $columns) => $model::where('snapshot_id', $s->id)->get($columns)->sortBy(fn ($r): string => $r->season_team_id.($r->target ?? ''))->values()->toArray();
+    $clinch = ['season_team_id', 'target', 'status', 'controls_destiny', 'timed_out', 'method_version'];
+    expect($rows($moved, ClinchStatus::class, $clinch))->toBe($rows($first, ClinchStatus::class, $clinch))->toHaveCount(96);
+    $standing = ['season_team_id', 'wins', 'losses', 'ties', 'win_pct', 'division_rank', 'conference_rank', 'seed', 'extras'];
+    expect($rows($moved, SnapshotStanding::class, $standing))->toBe($rows($first, SnapshotStanding::class, $standing))->toHaveCount(32);
+});
+
+it('publishes first and queues the clinch search when a result came in', function () {
+    $first = ($this->run)()->snapshot;
+    Queue::fake();
+    $at = playNextGame();
+
+    $outcome = ($this->run)($at);
+    $snapshot = $outcome->snapshot->refresh();
+
+    expect($outcome->current)->toBeTrue()
+        ->and($snapshot->status)->toBe(Snapshot::STATUS_PUBLISHED)
+        ->and($snapshot->clinch_status)->toBe(Snapshot::CLINCH_PENDING)
+        ->and($snapshot->clinch_fallback_id)->toBe($first->id) // one more result: its claims still hold
+        ->and(ClinchStatus::where('snapshot_id', $snapshot->id)->count())->toBe(0)
+        ->and(SnapshotStanding::where('snapshot_id', $snapshot->id)->count())->toBe(32);
+    Queue::assertPushedOn('clinch', ComputeClinch::class, fn (ComputeClinch $job): bool => $job->snapshotId === $snapshot->id);
+
+    app(ClinchRunner::class)->run($snapshot);
+    expect($snapshot->refresh()->clinch_status)->toBe(Snapshot::CLINCH_DONE)
+        ->and($snapshot->diagnostics['clinch'])->toHaveKeys(['method', 'runtime_ms', 'timed_out'])->not->toHaveKey('copied_from')
+        ->and(ClinchStatus::where('snapshot_id', $snapshot->id)->count())->toBe(96);
+});
+
+it('skips a queued clinch search once newer results are out, and copies one whose results another search settled', function () {
+    Queue::fake();
+    $a = ($this->run)()->snapshot;
+    fakeOdds(pHome: 0.60);
+    $b = ($this->run)($this->asOf->addMinutes(20))->snapshot; // same results, before a's statuses exist
+    $c = ($this->run)(playNextGame())->snapshot;
+    expect([$a, $b, $c])->each(fn ($s) => $s->clinch_status->toBe(Snapshot::CLINCH_PENDING));
+
+    $runner = app(ClinchRunner::class);
+    foreach ([$a, $b, $c] as $s) {
+        $runner->run($s->refresh());
+    }
+
+    expect($a->refresh()->clinch_status)->toBe(Snapshot::CLINCH_SKIPPED)
+        ->and($b->refresh()->clinch_status)->toBe(Snapshot::CLINCH_SKIPPED)
+        ->and($c->refresh()->clinch_status)->toBe(Snapshot::CLINCH_DONE)
+        ->and(ClinchStatus::whereIn('snapshot_id', [$a->id, $b->id])->count())->toBe(0);
+
+    // Odds move again with c's results: copied from c, which the search just settled.
+    fakeOdds(pHome: 0.65);
+    $d = ($this->run)(CarbonImmutable::parse($c->as_of)->addMinutes(20))->snapshot;
+    expect($d->refresh()->clinch_status)->toBe(Snapshot::CLINCH_DONE)->and($d->diagnostics['clinch']['copied_from'])->toBe($c->id);
+});
+
+it('copies statuses in the job when a snapshot with the same results got them first', function () {
+    Queue::fake();
+    $a = ($this->run)()->snapshot;
+    fakeOdds(pHome: 0.60);
+    $b = ($this->run)($this->asOf->addMinutes(20))->snapshot;
+    expect($b->clinch_status)->toBe(Snapshot::CLINCH_PENDING);
+
+    app(ClinchRunner::class)->run($a->refresh());
+    $this->partialMock(EngineCli::class, fn (MockInterface $engine) => $engine->shouldNotReceive('clinch'));
+    app(ClinchRunner::class)->run($b->refresh());
+
+    expect($b->refresh()->clinch_status)->toBe(Snapshot::CLINCH_DONE)
+        ->and($b->diagnostics['clinch']['copied_from'])->toBe($a->id)
+        ->and(ClinchStatus::where('snapshot_id', $b->id)->count())->toBe(96);
+});
+
+it('shows no earlier claims while the search runs after a corrected score', function () {
+    $first = ($this->run)()->snapshot;
+    Queue::fake();
+    $game = Game::where('status', 'final')->orderByDesc('start_at')->first();
+    $game->update(['home_score' => $game->away_score, 'away_score' => $game->home_score]);
+
+    $corrected = ($this->run)($this->asOf->addMinutes(20))->snapshot;
+
+    expect($corrected->clinch_status)->toBe(Snapshot::CLINCH_PENDING)
+        ->and($corrected->standings_sha256)->not->toBe($first->standings_sha256)
+        ->and($corrected->clinch_fallback_id)->toBeNull();
+});
+
+it('publishes new odds when the fallback candidate\'s stored input is corrupt or from another engine', function (string $break) {
+    $first = ($this->run)()->snapshot;
+    match ($break) {
+        'corrupt' => Storage::disk('local')->put($first->input_path, 'not gzip'),
+        'truncated' => Storage::disk('local')->put($first->input_path, substr(Storage::disk('local')->get($first->input_path), 0, 100)),
+        'other engine' => $first->update(['engine_build' => 'an-older-build']),
+    };
+    Queue::fake();
+
+    $outcome = ($this->run)(playNextGame());
+    $snapshot = $outcome->snapshot->refresh();
+
+    expect($outcome->current)->toBeTrue()
+        ->and($snapshot->status)->toBe(Snapshot::STATUS_PUBLISHED)
+        ->and($snapshot->clinch_status)->toBe(Snapshot::CLINCH_PENDING)
+        ->and($snapshot->clinch_fallback_id)->toBeNull()
+        ->and(TeamOdds::where('snapshot_id', $snapshot->id)->count())->toBe(32);
+    app(ClinchRunner::class)->run($snapshot);
+    expect($snapshot->refresh()->clinch_status)->toBe(Snapshot::CLINCH_DONE);
+})->with(['corrupt', 'truncated', 'other engine']);
+
+it('skips a queued search when a deploy changed the standings tool since the publish', function () {
+    Queue::fake();
+    $snapshot = ($this->run)()->snapshot;
+    $this->partialMock(EngineCli::class, function (MockInterface $engine): void {
+        $engine->shouldReceive('standingsBuild')->andReturn('another-build');
+        $engine->shouldNotReceive('clinch');
+    });
+
+    app(ClinchRunner::class)->run($snapshot);
+
+    expect($snapshot->refresh()->clinch_status)->toBe(Snapshot::CLINCH_SKIPPED)
+        ->and($snapshot->diagnostics['clinch']['skipped'])->toContain('standings tool changed')
+        ->and(ClinchStatus::where('snapshot_id', $snapshot->id)->count())->toBe(0);
+});
+
+it('marks a failed clinch search, leaving the snapshot published, and runs it again when the job is retried', function () {
+    Queue::fake();
+    $snapshot = ($this->run)()->snapshot;
+    $disk = Storage::disk('local');
+    $stored = $disk->get($snapshot->input_path);
+    $disk->put($snapshot->input_path, gzencode('{"tampered": true}'));
+
+    $job = new ComputeClinch($snapshot->id);
+    expect(fn () => $job->handle(app(ClinchRunner::class)))->toThrow(SnapshotException::class, 'no stored input');
+    $job->failed(new SnapshotException('no stored input'));
+
+    expect($snapshot->refresh()->clinch_status)->toBe(Snapshot::CLINCH_FAILED)
+        ->and($snapshot->status)->toBe(Snapshot::STATUS_PUBLISHED)
+        ->and($snapshot->diagnostics['clinch']['error'])->toBe('no stored input')
+        ->and(CurrentSnapshot::find($this->season->id)->snapshot_id)->toBe($snapshot->id);
+
+    // queue:retry delivers the same job again once the input is back.
+    $disk->put($snapshot->input_path, $stored);
+    (new ComputeClinch($snapshot->id))->handle(app(ClinchRunner::class));
+    expect($snapshot->refresh()->clinch_status)->toBe(Snapshot::CLINCH_DONE)
+        ->and(ClinchStatus::where('snapshot_id', $snapshot->id)->count())->toBe(96);
+
+    // A late failure report or a repeated job can't undo it.
+    $job->failed(new SnapshotException('late'));
+    (new ComputeClinch($snapshot->id))->handle(app(ClinchRunner::class));
+    expect($snapshot->refresh()->clinch_status)->toBe(Snapshot::CLINCH_DONE)
+        ->and(ClinchStatus::where('snapshot_id', $snapshot->id)->count())->toBe(96);
+});
+
+it('publishes the odds when the queue is down, and queues the search on the next pass', function () {
+    config(['queue.default' => 'missing']);
+    $outcome = ($this->run)();
+    expect($outcome->current)->toBeTrue()
+        ->and($outcome->snapshot->refresh()->clinch_status)->toBe(Snapshot::CLINCH_PENDING);
+
+    config(['queue.default' => 'sync']);
+    $this->artisan('snapshot:clinch')->assertSuccessful();
+    expect($outcome->snapshot->refresh()->clinch_status)->toBe(Snapshot::CLINCH_DONE);
+});
+
+it('queues only the current snapshot\'s search, and settles one left pending by a lost job once it is not current', function () {
+    Queue::fake();
+    $old = ($this->run)()->snapshot;
+    $current = ($this->run)(playNextGame())->snapshot;
+    Queue::fake(); // forget the dispatches at publish: as if both jobs were lost
+
+    $this->artisan('snapshot:clinch')->assertSuccessful();
+
+    expect($old->refresh()->clinch_status)->toBe(Snapshot::CLINCH_SKIPPED)
+        ->and($current->refresh()->clinch_status)->toBe(Snapshot::CLINCH_PENDING);
+    Queue::assertPushedTimes(ComputeClinch::class, 1);
+    Queue::assertPushed(ComputeClinch::class, fn (ComputeClinch $job): bool => $job->snapshotId === $current->id);
+});
+
+it('marks statuses written by a run from before the clinch job as done', function () {
+    $snapshot = ($this->run)()->snapshot;
+    $snapshot->update(['clinch_status' => null]);
+
+    $this->artisan('snapshot:clinch')->assertSuccessful();
+
+    expect($snapshot->refresh()->clinch_status)->toBe(Snapshot::CLINCH_DONE);
 });
 
 it('marks a failed run and leaves the current snapshot alone', function () {

@@ -11,6 +11,12 @@ foreach (config()->array('leagues') as $code => $league) {
         ->onOneServer();
 }
 
+// Queues the clinch search for a current snapshot whose job never reached the queue (02 §3 step 8).
+Schedule::command('snapshot:clinch')
+    ->everyFiveMinutes()
+    ->withoutOverlapping()
+    ->onOneServer();
+
 // The polling fallback for SportsCrunch's webhooks (02 §3 step 1): cheap when no game is in progress.
 if (config('snapshots.poll.enabled')) {
     Schedule::command('snapshot:watch')

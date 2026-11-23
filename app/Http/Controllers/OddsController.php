@@ -104,7 +104,7 @@ class OddsController extends Controller
                 'engine_version' => $s->engine_version,
                 'standings_version' => $s->standings_version,
                 'rules_id' => $s->rules_id,
-                'clinch_method' => $s->diagnostics['clinch']['method'] ?? null,
+                'clinch_method' => $this->odds->clinchSnapshot($context['season'], $s)?->diagnostics['clinch']['method'] ?? null,
                 'origin' => $s->origin,
             ];
         })->filter()->values();

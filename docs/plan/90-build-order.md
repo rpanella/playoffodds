@@ -95,6 +95,7 @@ Per [features/14](features/14-clinch-magic-elimination.md) §3–4:
   - Then added: the nested targets, a better result order, a max-flow check for division and top-seed eliminations, and two-pass time limits (60 s per search, 3 minutes per run).
   - All 252 official 2020–2025 clinches and eliminations now fall in the same week as the league's (features/14 §4).
   - A week-end run takes 0.2 s at the median and up to about 2 minutes in weeks 10–13, where a weak team's top-seed elimination uses its whole limit.
+  - Split the snapshot pipeline by what changed (D61, 02 §3 steps 6–8): odds and standings publish at once; clinch statuses are copied when results are unchanged, else computed by a job on its own queue and worker. Pages show the last written statuses meanwhile.
 - **Then clinching scenarios** ([features/14](features/14-clinch-magic-elimination.md) §5), before launch (D59): "clinches with…" on team pages and a league scenarios page.
 
 **Done when:**
@@ -102,7 +103,7 @@ Per [features/14](features/14-clinch-magic-elimination.md) §3–4:
 - Zero disagreements with brute force.
 - Zero false clinches or eliminations across 2020–2025.
 - Lag versus official recorded.
-- A snapshot's clinch step fits comfortably inside the snapshot job, on the order of seconds.
+- A snapshot's clinch statuses never hold up its odds (D61): a separate job, minutes at most, only when results change.
 
 ## M2 — Site (~Nov 16 – ~Dec 11)
 
