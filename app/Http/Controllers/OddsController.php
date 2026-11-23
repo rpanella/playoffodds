@@ -84,6 +84,19 @@ class OddsController extends Controller
             'answer' => $this->answer($row, $context['meta']['as_of']),
             'history' => $this->odds->history($context['season'], $seasonTeam),
             'games' => $this->odds->games($context['season'], $seasonTeam),
+            'scenarios' => $this->odds->scenarios($context['season'], $context['snapshot'], $seasonTeam),
+        ]);
+    }
+
+    /** This week's clinching and elimination scenarios for every team (features/14 §5). */
+    public function scenarios(League $league): InertiaResponse
+    {
+        $context = $this->context($league);
+
+        return Inertia::render('League/Scenarios', [
+            'league' => ['code' => $league->code, 'name' => $league->name],
+            'meta' => $context['meta'] ?? null,
+            'scenarios' => $context ? $this->odds->scenarios($context['season'], $context['snapshot']) : null,
         ]);
     }
 
@@ -118,6 +131,7 @@ class OddsController extends Controller
         foreach (League::orderBy('code')->get() as $league) {
             $urls[] = route('league', $league->code);
             $urls[] = route('league.seeds', $league->code);
+            $urls[] = route('league.scenarios', $league->code);
             $season = $this->odds->season($league);
             foreach ($season?->seasonTeams()->with('team')->get() ?? [] as $st) {
                 $urls[] = route('team', [$league->code, $st->team->slug]);

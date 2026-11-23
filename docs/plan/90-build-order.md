@@ -97,6 +97,7 @@ Per [features/14](features/14-clinch-magic-elimination.md) §3–4:
   - A week-end run takes 0.2 s at the median and up to about 2 minutes in weeks 10–13, where a weak team's top-seed elimination uses its whole limit.
   - Split the snapshot pipeline by what changed (D61, 02 §3 steps 6–8): odds and standings publish at once; clinch statuses are copied when results are unchanged, else computed by a job on its own queue and worker. Pages show the last written statuses meanwhile.
 - **Then clinching scenarios** ([features/14](features/14-clinch-magic-elimination.md) §5), before launch (D59): "clinches with…" on team pages and a league scenarios page.
+  - **Built 2026-11-23 (D62):** exact lists for this week's games, both ways, every target; a job after the clinch statuses; wireframe display on team pages and `/nfl/scenarios`.
 
 **Done when:**
 

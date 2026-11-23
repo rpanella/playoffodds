@@ -2,6 +2,7 @@
 
 namespace App\Services\Site;
 
+use App\Models\ClinchScenario;
 use App\Models\ClinchStatus;
 use App\Models\CurrentSnapshot;
 use App\Models\Game;
@@ -27,6 +28,16 @@ class LeagueOdds
 
     /** Results in the mirror that the current run hasn't counted, this long after kickoff, also show it. */
     private const STALE_AFTER_KICKOFF_HOURS = 7;
+
+    /** A condition's result, as words after the team's abbreviation. */
+    private const RESULT_WORDS = [
+        'win' => 'win',
+        'loss' => 'loss',
+        'tie' => 'tie',
+        'win_or_tie' => 'win or tie',
+        'loss_or_tie' => 'loss or tie',
+        'win_or_loss' => 'win or loss (not a tie)',
+    ];
 
     public function __construct(private readonly GameWatch $watch) {}
 
@@ -109,6 +120,87 @@ class LeagueOdds
                 'odds' => $o,
             ];
         })->sortBy([['conference', 'asc'], ['division', 'asc'], ['division_rank', 'asc']])->all());
+    }
+
+    /**
+     * This week's clinching scenarios (features/14 §5): for each team (or just `$team`), every target it can clinch
+     * or be eliminated from with this week's results, and every way; plus the lists the search couldn't finish,
+     * found ways or not. Only the current snapshot's own: unlike a clinch, a scenario list from before a result came
+     * in is out of date. Null while its job runs or if it failed.
+     *
+     * @return array{week: int|null, lists: list<array<string, mixed>>}|null
+     */
+    public function scenarios(Season $season, Snapshot $snapshot, ?SeasonTeam $team = null): ?array
+    {
+        if ($snapshot->scenarios_status !== Snapshot::SCENARIOS_DONE) {
+            return null;
+        }
+        $teams = $season->seasonTeams()->with('team')->get()->keyBy('id');
+        $rows = ClinchScenario::where('snapshot_id', $snapshot->id)
+            ->when($team !== null, fn ($q) => $q->where('season_team_id', $team?->id))
+            ->get()
+            // An empty complete list: it can't happen this week, which pages leave unsaid.
+            ->filter(fn (ClinchScenario $sc): bool => $sc->alternatives !== [] || ! $sc->complete);
+        $gameIds = $rows->flatMap(fn (ClinchScenario $sc): array => array_column(array_merge(...$sc->alternatives), 'game_id'))->unique()->values();
+        $games = Game::whereIn('id', $gameIds)->get()->keyBy('id');
+        $targets = ['playoffs' => 0, 'division' => 1, 'top_seed' => 2];
+
+        $lists = $rows
+            ->sortBy([
+                fn (ClinchScenario $a, ClinchScenario $b): int => [$teams[$a->season_team_id]->conference, $teams[$a->season_team_id]->division, $teams[$a->season_team_id]->team->name]
+                    <=> [$teams[$b->season_team_id]->conference, $teams[$b->season_team_id]->division, $teams[$b->season_team_id]->team->name],
+                fn (ClinchScenario $a, ClinchScenario $b): int => [$a->outcome !== ClinchScenario::CLINCH, $targets[$a->target] ?? 9] <=> [$b->outcome !== ClinchScenario::CLINCH, $targets[$b->target] ?? 9],
+            ])
+            ->map(function (ClinchScenario $sc) use ($teams, $games): array {
+                $st = $teams[$sc->season_team_id];
+
+                return [
+                    'team' => ['name' => $st->team->name, 'short_name' => $st->team->short_name, 'abbreviation' => $st->team->abbreviation, 'slug' => $st->team->slug, 'conference' => $st->conference],
+                    'target' => $sc->target,
+                    'outcome' => $sc->outcome,
+                    'heading' => self::scenarioHeading($sc->outcome, $sc->target, $st->division),
+                    'can' => self::scenarioHeading($sc->outcome, $sc->target, $st->division, after: 'can'),
+                    'complete' => $sc->complete,
+                    'alternatives' => array_map(fn (array $alternative): array => array_map(fn (array $c): array => [
+                        'text' => $teams[$c['season_team_id']]->team->abbreviation.' '.self::RESULT_WORDS[$c['result']],
+                        'game' => self::gameLabel($games[$c['game_id']], $teams),
+                    ], $alternative), $sc->alternatives),
+                ];
+            })->values()->all();
+
+        $week = $snapshot->diagnostics['scenarios']['week'] ?? null;
+
+        return ['week' => is_int($week) ? $week : null, 'lists' => array_values($lists)];
+    }
+
+    /**
+     * What the team does in the list, after its name ("clinch a playoff spot", "are eliminated from the AFC East
+     * race") or after "can" ("be eliminated from the AFC East race").
+     */
+    private static function scenarioHeading(string $outcome, string $target, string $division, string $after = 'name'): string
+    {
+        $what = match ($target) {
+            'playoffs' => ['a playoff spot', 'playoff contention'],
+            'division' => ["the {$division}", "the {$division} race"],
+            'top_seed' => ['the No. 1 seed', 'the race for the No. 1 seed'],
+            default => [$target, $target],
+        };
+
+        if ($outcome === ClinchScenario::CLINCH) {
+            return "clinch {$what[0]}";
+        }
+
+        return ($after === 'can' ? 'be' : 'are')." eliminated from {$what[1]}";
+    }
+
+    /** @param  Collection<int, SeasonTeam>  $teams */
+    private static function gameLabel(?Game $game, Collection $teams): string
+    {
+        if ($game === null) {
+            return '';
+        }
+
+        return $teams[$game->away_season_team_id]->team->abbreviation.' at '.$teams[$game->home_season_team_id]->team->abbreviation;
     }
 
     /**

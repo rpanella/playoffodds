@@ -60,6 +60,18 @@ defineProps<{
             the league announces it.
         </p>
 
+        <h2 class="mt-4 text-lg font-bold">Clinching scenarios</h2>
+        <p>
+            Each week's scenarios come from the same check, run on every
+            combination of that week's results: a combination is listed when it
+            decides the clinch (or elimination) however every later game turns
+            out. Each line is one way, and each is as short as it can be:
+            leaving out any of its results would no longer guarantee it. When
+            strength of victory decides a race, the ways can be too many to work
+            out in time; such a list says it isn't complete, though every way it
+            shows holds.
+        </p>
+
         <h2 class="mt-4 text-lg font-bold">History</h2>
         <p>
             Charts show one point per day. Days before the odds were first

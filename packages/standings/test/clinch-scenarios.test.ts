@@ -1,0 +1,265 @@
+// Clinching scenarios (features/14 §5) against an unreduced oracle: on random seasons with a few games this week
+// and a few later, every combination of this week's results, each judged over every completion of the later games
+// and every way the unknowable steps could break. Every alternative must decide what it claims, a complete list
+// must cover every combination that does, and no alternative may be wider or shorter and still decide it.
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, it } from 'vitest';
+import { computeClinch, computeScenarios, InputError, prepareSeason, SeasonState, weekOf, type Scenario, type StandingsInput } from '../src';
+import { ANY, covers, primeImplicants, type Cube } from '../src/clinch/implicants';
+import { CLINCH_TARGETS, type ClinchTarget } from '../src/clinch/problem';
+import type { TieResolver } from '../src/core/context';
+import { computeSeeding } from '../src/core/seeding';
+import { AWAY_WIN, HOME_WIN, TIE, type Outcome } from '../src/types';
+import { randomSeason } from './helpers';
+
+/** A random season with `now` of its open games this week (week 2) and the rest later (week 3). */
+function season(seed: number, perTeam: number, unplayed: number, nfc: number, same: number, now: number): StandingsInput {
+  const input = randomSeason(seed, perTeam, unplayed, nfc, same);
+  let k = 0;
+  for (const g of input.games) g.week = g.status === 'final' ? 1 : k++ < now ? 2 : 3;
+  return input;
+}
+
+/**
+ * Per team and target, per combination of this week's results (base 3 over `week`, in the scenarios' order):
+ * whether it reaches the target in every completion and every way the unknowable steps go (it clinches), and
+ * whether it misses in every one (it's eliminated).
+ */
+function oracle(input: StandingsInput, week: readonly string[]) {
+  const { idx, baseline, rules } = prepareSeason(input);
+  const s = new SeasonState(idx);
+  s.copyFrom(baseline);
+  const now = week.map((id) => idx.gameIndex.get(id)!);
+  const later: number[] = [];
+  for (let g = 0; g < idx.gameIds.length; g++) if (s.result[g] === 0 && !now.includes(g)) later.push(g);
+  const combos = 3 ** now.length;
+  // everReached / everMissed per team, target and combination.
+  const reached = new Map<string, Uint8Array>();
+  const missed = new Map<string, Uint8Array>();
+  for (let t = 0; t < s.n; t++) {
+    for (const target of CLINCH_TARGETS) {
+      reached.set(`${t}|${target}`, new Uint8Array(combos));
+      missed.set(`${t}|${target}`, new Uint8Array(combos));
+    }
+  }
+  const judge = (combo: number) => {
+    const choices: { pick: number; arity: number }[] = [];
+    for (;;) {
+      let depth = 0;
+      const resolver: TieResolver = {
+        decide(clubs) {
+          if (depth === choices.length) choices.push({ pick: 0, arity: clubs.length });
+          return clubs[choices[depth++]!.pick]!;
+        },
+      };
+      const { seeds, divisionWinner } = computeSeeding(s, rules, resolver, null, false);
+      for (let t = 0; t < s.n; t++) {
+        const conf = seeds[idx.confOf[t]!]!;
+        for (const target of CLINCH_TARGETS) {
+          const yes = target === 'playoffs' ? conf.includes(t) : target === 'division' ? divisionWinner[t] === 1 : conf[0] === t;
+          (yes ? reached : missed).get(`${t}|${target}`)![combo] = 1;
+        }
+      }
+      choices.length = depth;
+      while (choices.length > 0 && choices.at(-1)!.pick === choices.at(-1)!.arity - 1) choices.pop();
+      if (choices.length === 0) return;
+      choices.at(-1)!.pick++;
+    }
+  };
+  const outcomes: Outcome[] = [HOME_WIN, AWAY_WIN, TIE];
+  const rec = (games: number[], k: number, done: () => void) => {
+    if (k === games.length) return done();
+    for (const o of outcomes) {
+      s.apply(games[k]!, o);
+      rec(games, k + 1, done);
+      s.unapply(games[k]!);
+    }
+  };
+  // Combination index: digit v (base 3) is game v's result (0 home, 1 away, 2 tie).
+  const comboOf = () => now.reduce((n, g, v) => n + (s.result[g]! - 1) * 3 ** v, 0);
+  rec(now, 0, () => {
+    const combo = comboOf();
+    rec(later, 0, () => judge(combo));
+  });
+  return {
+    idx,
+    decides: (team: number, target: ClinchTarget, outcome: 'clinch' | 'eliminate', combo: number) =>
+      outcome === 'clinch' ? missed.get(`${team}|${target}`)![combo] === 0 : reached.get(`${team}|${target}`)![combo] === 0,
+    open: (team: number, target: ClinchTarget) => missed.get(`${team}|${target}`)!.some((x) => x === 1) && reached.get(`${team}|${target}`)!.some((x) => x === 1),
+    combos,
+  };
+}
+
+/** A list's alternatives as cubes over this week's games (bit 1 home, 2 away, 4 tie). */
+function cubesOf(sc: Scenario, week: readonly string[]): Cube[] {
+  const bit = { home: 1, away: 2, tie: 4 } as const;
+  return sc.alternatives.map((alt) => {
+    const c = new Uint8Array(week.length).fill(ANY);
+    for (const cond of alt) c[week.indexOf(cond.game)] = cond.results.reduce((m, r) => m | bit[r], 0);
+    return c;
+  });
+}
+
+const inCube = (c: Cube, combo: number) => c.every((m, v) => (m >> (Math.floor(combo / 3 ** v) % 3)) & 1);
+
+const SEASONS = [
+  ...Array.from({ length: 8 }, (_, i) => ({ seed: 7000 + i, perTeam: 9 + (i % 4), unplayed: 6 + (i % 2), nfc: 0, same: 0.75, now: 3 + (i % 2) })),
+  ...Array.from({ length: 4 }, (_, i) => ({ seed: 7100 + i, perTeam: 4 + (i % 2), unplayed: 5, nfc: 3, same: 0.15, now: 4 })),
+  ...Array.from({ length: 4 }, (_, i) => ({ seed: 7200 + i, perTeam: 6, unplayed: 7, nfc: 0, same: 0.6, now: 4 })),
+];
+const totals = { lists: 0, alternatives: 0, widened: 0 };
+
+describe('clinching scenarios', () => {
+  it.each(SEASONS)('match the unreduced oracle (seed $seed, $now of $unplayed open games this week)', ({ seed, perTeam, unplayed, nfc, same, now }) => {
+    const input = season(seed, perTeam, unplayed, nfc, same, now);
+    const out = computeScenarios(input, { maxNodes: 1_000_000, maxCubes: 100_000 });
+    const week = out.games;
+    expect(week.length).toBe(now);
+    const o = oracle(input, week);
+    const listed = new Set(out.scenarios.map((sc) => `${sc.team}|${sc.target}|${sc.outcome}`));
+    for (let team = 0; team < o.idx.teamIds.length; team++) {
+      for (const target of CLINCH_TARGETS) {
+        if (!o.open(team, target)) continue;
+        for (const outcome of ['clinch', 'eliminate'] as const) expect(listed.has(`${o.idx.teamIds[team]}|${target}|${outcome}`), `${o.idx.teamIds[team]} ${target} listed`).toBe(true);
+      }
+    }
+    for (const sc of out.scenarios) {
+      const team = o.idx.teamIndex.get(sc.team)!;
+      const label = `${sc.team} ${sc.target} ${sc.outcome} (seed ${seed})`;
+      const decides = (combo: number) => o.decides(team, sc.target, sc.outcome, combo);
+      const cubes = cubesOf(sc, week);
+      expect(sc.complete, `${label} complete`).toBe(true);
+      totals.lists++;
+      totals.alternatives += cubes.length;
+      for (const [k, c] of cubes.entries()) {
+        for (let combo = 0; combo < o.combos; combo++) {
+          if (inCube(c, combo)) expect(decides(combo), `${label}: alternative ${k} includes combination ${combo}`).toBe(true);
+        }
+        // Prime: widening any condition by a result (or dropping it) takes in a combination that doesn't decide it.
+        for (let v = 0; v < c.length; v++) {
+          for (const bit of [1, 2, 4]) {
+            if (c[v]! & bit) continue;
+            const wider = Uint8Array.from(c);
+            wider[v] = c[v]! | bit;
+            totals.widened++;
+            expect([...Array(o.combos).keys()].some((combo) => inCube(wider, combo) && !decides(combo)), `${label}: alternative ${k} widens at game ${v}`).toBe(true);
+          }
+        }
+      }
+      for (let combo = 0; combo < o.combos; combo++) {
+        if (decides(combo)) expect(cubes.some((c) => inCube(c, combo)), `${label}: combination ${combo} not covered`).toBe(true);
+      }
+      // Each condition's wording matches its results.
+      for (const cond of sc.alternatives.flat()) {
+        const gi = input.games.find((g) => g.id === cond.game)!;
+        const side = cond.team === gi.home ? 'home' : cond.team === gi.away ? 'away' : null;
+        expect(side, `${label}: ${cond.team} plays in ${cond.game}`).not.toBeNull();
+        const win = cond.results.includes(side!), loss = cond.results.includes(side === 'home' ? 'away' : 'home'), tie = cond.results.includes('tie');
+        expect(cond.result).toBe(win && tie ? 'win_or_tie' : loss && tie ? 'loss_or_tie' : win && loss ? 'win_or_loss' : win ? 'win' : loss ? 'loss' : 'tie');
+      }
+    }
+  });
+
+  it('exercised lists with alternatives', () => {
+    expect(totals.lists).toBeGreaterThan(100);
+    expect(totals.alternatives).toBeGreaterThan(50);
+    expect(totals.widened).toBeGreaterThan(100);
+  });
+
+  it('marks a list cut short incomplete, keeping only alternatives that hold', () => {
+    const input = season(7001, 10, 7, 0, 0.75, 4);
+    const full = computeScenarios(input, { maxNodes: 1_000_000 });
+    const cut = computeScenarios(input, { maxNodes: 1_000_000, maxCubes: 2 });
+    const o = oracle(input, full.games);
+    let incomplete = 0;
+    for (const sc of cut.scenarios) {
+      if (sc.complete) continue;
+      incomplete++;
+      const team = o.idx.teamIndex.get(sc.team)!;
+      for (const c of cubesOf(sc, full.games)) {
+        for (let combo = 0; combo < o.combos; combo++) if (inCube(c, combo)) expect(o.decides(team, sc.target, sc.outcome, combo)).toBe(true);
+      }
+    }
+    expect(incomplete).toBeGreaterThan(0);
+  });
+
+  it('skips targets the statuses already settle', () => {
+    const input = season(7002, 11, 6, 0, 0.75, 3);
+    const all = computeScenarios(input, { maxNodes: 1_000_000 });
+    const { team, target } = all.scenarios[0]!;
+    const out = computeScenarios(input, { maxNodes: 1_000_000, statuses: [{ team, target, status: 'clinched' }] });
+    expect(out.scenarios.some((sc) => sc.team === team && sc.target === target)).toBe(false);
+  });
+
+  it('searches a target whose status timed out only on controls-own-destiny', () => {
+    // Found in a review: with a 5-node budget, n1's playoff status is settled as alive but its destiny search runs
+    // out, so the status reads timed_out. Its scenarios are simple: a win clinches, a loss or tie eliminates.
+    const input = randomSeason(8105, 4, 6, 0, 0.7);
+    let k = 0;
+    for (const g of input.games) g.week = g.status === 'final' ? 1 : k++ < 4 ? 2 : 3;
+    const statuses = computeClinch(input, { maxNodes: 5 }).statuses;
+    expect(statuses.find((st) => st.team === 'n1' && st.target === 'playoffs')).toMatchObject({ status: 'alive', timed_out: true });
+    const out = computeScenarios(input, { maxNodes: 1_000_000, statuses });
+    const words = (outcome: 'clinch' | 'eliminate') => out.scenarios.find((sc) => sc.team === 'n1' && sc.target === 'playoffs' && sc.outcome === outcome)!;
+    expect(words('clinch')).toMatchObject({ complete: true, alternatives: [[{ team: 'n1', result: 'win' }]] });
+    expect(words('eliminate')).toMatchObject({ complete: true, alternatives: [[{ team: 'n1', result: 'loss_or_tie' }]] });
+  });
+
+  it('takes the earliest week with a game to play, by kickoff, and needs a week on every open game', () => {
+    const input = season(7003, 10, 6, 0, 0.75, 3);
+    const open = input.games.filter((g) => g.status === 'scheduled');
+    open.forEach((g, i) => (g.start = `2026-10-${String(10 + i).padStart(2, '0')}T17:00:00Z`));
+    open[0]!.week = 3;
+    open.at(-1)!.week = 2;
+    open.at(-1)!.start = '2026-10-01T17:00:00Z';
+    const out = computeScenarios(input, { maxNodes: 1_000_000, statuses: [] });
+    expect(out.week).toBe(2);
+    expect(out.games[0]).toBe(open.at(-1)!.id);
+    expect(out.games).not.toContain(open[0]!.id);
+    delete open[1]!.week;
+    expect(() => computeScenarios(input)).toThrow(InputError);
+    const over = { ...input, games: input.games.filter((g) => g.status === 'final') };
+    expect(computeScenarios(over)).toMatchObject({ week: null, games: [], scenarios: [] });
+  });
+
+  it('lists the 2024 week 18 races as the league did', () => {
+    // NFL, Jan 2025: Denver clinches a playoff berth with a win or tie, or Miami and Cincinnati losses or ties;
+    // Baltimore clinches the AFC North with a win or tie, or a Pittsburgh loss or tie.
+    const full = JSON.parse(readFileSync(fileURLToPath(new URL('../fixtures/nfl/golden/2024.input.json', import.meta.url)), 'utf8')) as StandingsInput;
+    const opener = Math.min(...full.games.map((g) => Date.parse(g.start!)));
+    const games = full.games.map((g) => ({ ...g, week: weekOf(opener, Date.parse(g.start!)) }));
+    const input = { ...full, games: games.map((g) => (g.week < 18 ? g : { ...g, status: 'scheduled' as const, home_score: null, away_score: null })) };
+    const out = computeScenarios(input, { maxNodes: 1_000_000 });
+    const words = (team: string, target: ClinchTarget, outcome: 'clinch' | 'eliminate') =>
+      out.scenarios.find((sc) => sc.team === team && sc.target === target && sc.outcome === outcome)!.alternatives.map((alt) => alt.map((c) => `${c.team} ${c.result}`));
+    expect(words('nfl-den', 'playoffs', 'clinch')).toEqual([['nfl-den win_or_tie'], ['nfl-cin loss_or_tie', 'nfl-mia loss_or_tie']]);
+    expect(words('nfl-bal', 'division', 'clinch')).toEqual([['nfl-bal win_or_tie'], ['nfl-pit loss_or_tie']]);
+    expect(words('nfl-den', 'playoffs', 'eliminate')).toEqual([['nfl-den loss', 'nfl-cin win'], ['nfl-den loss', 'nfl-mia win']]);
+    expect(out.scenarios.every((sc) => sc.complete)).toBe(true);
+  });
+});
+
+describe('prime implicants', () => {
+  it('match brute force on random functions', () => {
+    let r = 99;
+    const rand = () => ((r = (Math.imul(r, 1103515245) + 12345) >>> 0) / 2 ** 32);
+    for (let trial = 0; trial < 300; trial++) {
+      const n = 1 + (trial % 4);
+      const size = 3 ** n;
+      const p = rand();
+      const f = Array.from({ length: size }, () => rand() < p);
+      const minterms: Cube[] = [];
+      for (let k = 0; k < size; k++) if (f[k]) minterms.push(Uint8Array.from({ length: n }, (_, v) => 1 << (Math.floor(k / 3 ** v) % 3)));
+      const implicant = (c: Cube) => [...Array(size).keys()].every((k) => !inCube(c, k) || f[k]);
+      const all: Cube[] = [];
+      for (let k = 0; k < 7 ** n; k++) {
+        const c = Uint8Array.from({ length: n }, (_, v) => (Math.floor(k / 7 ** v) % 7) + 1);
+        if (implicant(c)) all.push(c);
+      }
+      const primes = all.filter((c) => !all.some((d) => d !== c && covers(d, c)));
+      const key = (c: Cube) => c.join(',');
+      expect(new Set(primeImplicants(minterms)!.map(key)), `trial ${trial}`).toEqual(new Set(primes.map(key)));
+    }
+  });
+});

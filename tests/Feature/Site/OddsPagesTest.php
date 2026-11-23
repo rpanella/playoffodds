@@ -2,10 +2,12 @@
 
 // The odds pages on a real snapshot: the 2024 season with week 17 (16 games) left, run through the engine.
 
+use App\Models\ClinchScenario;
 use App\Models\ClinchStatus;
 use App\Models\CurrentSnapshot;
 use App\Models\Game;
 use App\Models\Season;
+use App\Models\SeasonTeam;
 use App\Models\Snapshot;
 use App\Services\Site\LeagueOdds;
 use App\Services\Snapshots\SnapshotRunner;
@@ -106,6 +108,48 @@ it('shows no clinch statuses before the first clinch search finishes', function 
         ->where('answer', fn (string $a) => str_starts_with($a, 'The Bills have a ')));
 });
 
+it('shows the clinching scenarios on the team page and for the league', function () {
+    $this->get('/nfl/denver-broncos')->assertOk()->assertInertia(fn (Assert $page) => $page
+        ->component('League/Team')
+        ->where('scenarios.week', 17)
+        ->where('scenarios.lists.0', fn ($list) => $list['outcome'] === 'clinch' && $list['target'] === 'playoffs'
+            && $list['heading'] === 'clinch a playoff spot' && $list['complete'] === true
+            && $list['alternatives'] === [
+                [['text' => 'DEN win or tie', 'game' => 'KC at DEN']],
+                [['text' => 'CIN loss or tie', 'game' => 'CIN at PIT'], ['text' => 'MIA loss or tie', 'game' => 'MIA at NYJ']],
+            ])
+        ->where('scenarios.lists', fn ($lists) => collect($lists)->every(fn ($l) => $l['team']['slug'] === 'denver-broncos')));
+
+    $this->get('/nfl/scenarios')->assertOk()->assertInertia(fn (Assert $page) => $page
+        ->component('League/Scenarios')
+        ->where('scenarios.week', 17)
+        ->where('scenarios.lists', fn ($lists) => collect($lists)->contains(fn ($l) => $l['team']['slug'] === 'baltimore-ravens'
+            && $l['heading'] === 'clinch the AFC North' && $l['alternatives'][1][0]['text'] === 'PIT loss or tie')
+            && collect($lists)->contains(fn ($l) => $l['heading'] === 'are eliminated from playoff contention')
+            && collect($lists)->every(fn ($l) => $l['alternatives'] !== [])));
+});
+
+it('says when a list could not be worked out in time, and leaves out what cannot happen this week', function () {
+    $broncos = SeasonTeam::whereRelation('team', 'slug', 'denver-broncos')->value('id');
+    ClinchScenario::where(['season_team_id' => $broncos, 'target' => 'division', 'outcome' => 'eliminate'])->delete();
+    ClinchScenario::where(['season_team_id' => $broncos, 'target' => 'playoffs', 'outcome' => 'eliminate'])->update(['complete' => false, 'alternatives' => []]);
+    ClinchScenario::where(['season_team_id' => $broncos, 'target' => 'playoffs', 'outcome' => 'clinch'])->update(['alternatives' => []]);
+
+    $this->get('/nfl/denver-broncos')->assertOk()->assertInertia(fn (Assert $page) => $page
+        ->where('scenarios.lists', fn ($lists) => collect($lists)->where('target', 'playoffs')->values()->all() === [[
+            'team' => ['name' => 'Denver Broncos', 'short_name' => 'Broncos', 'abbreviation' => 'DEN', 'slug' => 'denver-broncos', 'conference' => 'AFC'],
+            'target' => 'playoffs', 'outcome' => 'eliminate', 'heading' => 'are eliminated from playoff contention', 'can' => 'be eliminated from playoff contention',
+            'complete' => false, 'alternatives' => [],
+        ]]));
+});
+
+it('shows no scenarios while the ones for the latest results are being worked out', function () {
+    Snapshot::query()->update(['scenarios_status' => Snapshot::SCENARIOS_PENDING]);
+
+    $this->get('/nfl/denver-broncos')->assertOk()->assertInertia(fn (Assert $page) => $page->where('scenarios', null));
+    $this->get('/nfl/scenarios')->assertOk()->assertInertia(fn (Assert $page) => $page->where('scenarios', null));
+});
+
 it('answers 404 for an unknown team or league', function () {
     $this->get('/nfl/not-a-team')->assertNotFound();
     $this->get('/xfl')->assertNotFound();
@@ -119,7 +163,7 @@ it('lists the current run on the methodology page and every page in the sitemap'
         ->where('current.0.clinch_method', 'exact-tiebreaks@1'));
 
     $xml = $this->get('/sitemap.xml')->assertOk()->assertHeader('Content-Type', 'application/xml')->getContent();
-    expect(substr_count($xml, '<loc>'))->toBe(2 + 2 + 32)->and($xml)->toContain('/nfl/buffalo-bills');
+    expect(substr_count($xml, '<loc>'))->toBe(2 + 3 + 32)->and($xml)->toContain('/nfl/buffalo-bills')->and($xml)->toContain('/nfl/scenarios');
 });
 
 it('flags stale odds a day after the last run, or hours after a result it has not counted', function () {

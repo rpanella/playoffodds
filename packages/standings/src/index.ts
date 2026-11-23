@@ -12,4 +12,6 @@ export { CLINCH_METHOD, computeClinch } from './clinch/compute';
 export type { ClinchOptions, ClinchOutput, ClinchState, ClinchStatus } from './clinch/compute';
 export type { ClinchTarget } from './clinch/problem';
 export { replayClinches, weekOf } from './clinch/replay';
+export { computeScenarios, SCENARIO_METHOD } from './clinch/scenarios';
+export type { GameResult, Scenario, ScenarioCondition, ScenarioOptions, ScenarioOutcome, ScenariosOutput, TeamResult } from './clinch/scenarios';
 export type { FirstClinch } from './clinch/replay';

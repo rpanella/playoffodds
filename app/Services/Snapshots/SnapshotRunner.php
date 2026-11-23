@@ -21,8 +21,9 @@ use Throwable;
  * One snapshot run for a season at `as_of` (02 §3): sync, build the input, skip if nothing changed,
  * store the input, run the engine, then publish in one transaction. Standings and clinch statuses depend
  * only on results and schedule, so a run whose results match an earlier snapshot copies them; otherwise
- * the clinch statuses come from their own job after the publish. A failure after the run starts marks the
- * snapshot failed and leaves the current snapshot alone.
+ * the clinch statuses come from their own job after the publish, and the clinching scenarios (which also
+ * depend on which week is next) from another after that. A failure after the run starts marks the snapshot
+ * failed and leaves the current snapshot alone.
  */
 class SnapshotRunner
 {
@@ -33,6 +34,7 @@ class SnapshotRunner
         private readonly InputBuilder $builder,
         private readonly EngineCli $engine,
         private readonly ClinchRunner $clinch,
+        private readonly ScenarioRunner $scenarios,
     ) {}
 
     /**
@@ -77,6 +79,7 @@ class SnapshotRunner
             $contentHash = InputBuilder::contentHash($input);
             $engineBuild = $this->engine->build();
             $standingsHash = InputBuilder::standingsHash($input, $this->engine->standingsBuild());
+            $scenariosHash = InputBuilder::scenariosHash($input, $this->engine->standingsBuild());
         } catch (Throwable $e) {
             Snapshot::create($attributes + ['status' => Snapshot::STATUS_FAILED, 'error' => $e->getMessage()]);
             throw $e;
@@ -105,6 +108,7 @@ class SnapshotRunner
             'content_sha256' => $contentHash,
             'results_sha256' => InputBuilder::resultsHash($input),
             'standings_sha256' => $standingsHash,
+            'scenarios_sha256' => $scenariosHash,
             'engine_build' => $engineBuild,
         ]);
 
@@ -117,7 +121,7 @@ class SnapshotRunner
             $sim = $this->engine->simulate($input);
             $same = $this->sameStandings($snapshot);
             $standings = $same === null ? $this->engine->standings($input) : null;
-            $current = $this->publish($snapshot, $season, $input, $sim, $standings, $same);
+            $current = $this->publish($snapshot, $season, $input, $sim, $standings, $same, $this->sameScenarios($snapshot));
         } catch (Throwable $e) {
             $snapshot->update(['status' => Snapshot::STATUS_FAILED, 'error' => $e->getMessage()]);
             throw $e;
@@ -132,6 +136,8 @@ class SnapshotRunner
                 report($e);
             }
         }
+        // With the statuses copied, the scenarios can start now; otherwise the clinch job queues them.
+        ScenarioRunner::queueIfReady($snapshot);
 
         return new RunOutcome($snapshot, $current);
     }
@@ -175,21 +181,31 @@ class SnapshotRunner
             ->first();
     }
 
+    /** An earlier snapshot with the same results, schedule and weeks whose clinching scenarios are written, to copy. */
+    private function sameScenarios(Snapshot $snapshot): ?Snapshot
+    {
+        return Snapshot::where('season_id', $snapshot->season_id)
+            ->where('scenarios_sha256', $snapshot->scenarios_sha256)
+            ->where('scenarios_status', Snapshot::SCENARIOS_DONE)
+            ->orderByDesc('as_of')
+            ->first();
+    }
+
     /**
      * Writes the results and, when this is the newest snapshot, makes it current (02 §3 step 7). Standings come
      * from the run (`$standings`) or are copied from `$same`, as are its clinch statuses if it has them; otherwise
      * a snapshot that becomes current waits for the clinch job, and one that doesn't skips it (history pages don't
-     * show clinch statuses).
+     * show clinch statuses). Likewise its clinching scenarios, copied from `$sameScenarios` or left to their job.
      *
      * @param  array<string, mixed>  $input
      * @param  array<string, mixed>  $sim
      * @param  array<string, mixed>|null  $standings  Null when copied from `$same`.
      */
-    private function publish(Snapshot $snapshot, Season $season, array $input, array $sim, ?array $standings, ?Snapshot $same): bool
+    private function publish(Snapshot $snapshot, Season $season, array $input, array $sim, ?array $standings, ?Snapshot $same, ?Snapshot $sameScenarios): bool
     {
         $seasonTeamId = InputBuilder::seasonTeamIdResolver($season);
 
-        return DB::transaction(function () use ($snapshot, $season, $input, $sim, $standings, $same, $seasonTeamId): bool {
+        return DB::transaction(function () use ($snapshot, $season, $input, $sim, $standings, $same, $sameScenarios, $seasonTeamId): bool {
             foreach ($sim['teams'] as $teamId => $odds) {
                 TeamOdds::create([
                     'snapshot_id' => $snapshot->id,
@@ -241,17 +257,19 @@ class SnapshotRunner
 
             $clinch = $same !== null && $same->clinch_status === Snapshot::CLINCH_DONE ? $this->clinch->copy($same, $snapshot) : null;
             $pending = $clinch === null && $becomesCurrent;
+            $scenarios = $sameScenarios !== null ? $this->scenarios->copy($sameScenarios, $snapshot) : null;
             $snapshot->update([
                 'status' => Snapshot::STATUS_PUBLISHED,
                 'clinch_status' => $clinch !== null ? Snapshot::CLINCH_DONE : ($pending ? Snapshot::CLINCH_PENDING : Snapshot::CLINCH_SKIPPED),
                 'clinch_fallback_id' => $pending ? $this->clinchFallback($snapshot, $input) : null,
+                'scenarios_status' => $scenarios !== null ? Snapshot::SCENARIOS_DONE : ($becomesCurrent ? Snapshot::SCENARIOS_PENDING : Snapshot::SCENARIOS_SKIPPED),
                 'engine_version' => $sim['engine_version'],
                 'standings_version' => $sim['standings_version'],
                 'rules_id' => $sim['rules_id'],
                 'runtime_ms' => $sim['runtime_ms'],
                 'diagnostics' => $sim['diagnostics'] + [
                     'standings_unresolved' => $standings['unresolved'] ?? $same?->diagnostics['standings_unresolved'] ?? [],
-                ] + ($clinch !== null ? ['clinch' => $clinch] : []),
+                ] + ($clinch !== null ? ['clinch' => $clinch] : []) + ($scenarios !== null ? ['scenarios' => $scenarios] : []),
                 'published_at' => now(),
             ]);
 

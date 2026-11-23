@@ -246,6 +246,41 @@ class InputBuilder
         ]));
     }
 
+    /**
+     * The standings hash's inputs plus the week of every game still to play, with the standings tool's build: what
+     * the clinching scenarios depend on (features/14 §5), since they're about the earliest week with a game to play.
+     * Snapshots with equal hashes have the same scenarios, so a run copies them.
+     *
+     * @param  array<string, mixed>  $input
+     */
+    public static function scenariosHash(array $input, string $standingsBuild): string
+    {
+        $weeks = [];
+        foreach ($input['games'] as $g) {
+            if ($g['status'] === 'scheduled') {
+                $weeks[$g['id']] = $g['week'] ?? null;
+            }
+        }
+        ksort($weeks);
+
+        return hash('sha256', self::standingsHash($input, $standingsBuild).self::json($weeks));
+    }
+
+    /**
+     * The engine's team ID for each of the season's teams, by season team.
+     *
+     * @return array<int, string>
+     */
+    public static function engineTeamIds(Season $season): array
+    {
+        $ids = [];
+        foreach ($season->seasonTeams()->with('team')->get() as $st) {
+            $ids[$st->id] = self::engineTeamId($season->league->code, $st->team->abbreviation);
+        }
+
+        return $ids;
+    }
+
     /** The same hash from the mirror, for the games an input built at `$asOf` would count as final. */
     public static function mirrorResultsHash(Season $season, CarbonImmutable $asOf): string
     {

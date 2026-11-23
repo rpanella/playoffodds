@@ -21,6 +21,9 @@ interface Possible {
   miss: boolean;
   /** A miss in a world where the team won all its open games (so it doesn't control its own destiny). */
   missWinningOut: boolean;
+  /** A completion in which it makes it (misses) however the unknowable steps go. */
+  sureMake: boolean;
+  sureMiss: boolean;
 }
 
 /** Every completion and every resolution of the unknowable steps: which outcomes are possible for each team and target. */
@@ -31,11 +34,14 @@ function oracle(input: StandingsInput): Map<string, Possible> {
   const open: number[] = [];
   for (let g = 0; g < idx.gameIds.length; g++) if (s.result[g] === 0) open.push(g);
   const possible = new Map<string, Possible>();
-  for (let t = 0; t < s.n; t++) for (const target of CLINCH_TARGETS) possible.set(`${t}|${target}`, { make: false, miss: false, missWinningOut: false });
+  for (let t = 0; t < s.n; t++) for (const target of CLINCH_TARGETS) possible.set(`${t}|${target}`, { make: false, miss: false, missWinningOut: false, sureMake: false, sureMiss: false });
   const lostOpen = new Int32Array(s.n); // open games a team didn't win in this completion
 
   const judge = () => {
     const choices: { pick: number; arity: number }[] = [];
+    // Per team and target in this completion: reached in some way the unknowable steps go, missed in some.
+    const someMake = new Set<string>();
+    const someMiss = new Set<string>();
     for (;;) {
       let depth = 0;
       const resolver: TieResolver = {
@@ -50,17 +56,24 @@ function oracle(input: StandingsInput): Map<string, Possible> {
         for (const target of CLINCH_TARGETS) {
           const reached = target === 'playoffs' ? conf.includes(t) : target === 'division' ? divisionWinner[t] === 1 : conf[0] === t;
           const p = possible.get(`${t}|${target}`)!;
-          if (reached) p.make = true;
-          else {
+          if (reached) {
+            p.make = true;
+            someMake.add(`${t}|${target}`);
+          } else {
             p.miss = true;
+            someMiss.add(`${t}|${target}`);
             if (lostOpen[t] === 0) p.missWinningOut = true;
           }
         }
       }
       choices.length = depth;
       while (choices.length > 0 && choices.at(-1)!.pick === choices.at(-1)!.arity - 1) choices.pop();
-      if (choices.length === 0) return;
+      if (choices.length === 0) break;
       choices.at(-1)!.pick++;
+    }
+    for (const [key, p] of possible) {
+      if (!someMiss.has(key)) p.sureMake = true;
+      if (!someMake.has(key)) p.sureMiss = true;
     }
   };
 
@@ -95,6 +108,32 @@ const SEASONS = [
 ];
 // Across all seasons: claims the points-only check can't make, and branchings asked for by strength of victory or schedule.
 const totals = { tiebreakOnly: 0, refinements: 0 };
+let witnesses = 0;
+
+/** Whether the team reaches the target under `witness`'s results, for each way the unknowable steps could go. */
+function waysUnder(idx: SeasonIndex, baseline: SeasonState, rules: RulesModule, witness: Int8Array, team: number, target: ClinchTarget): boolean[] {
+  const s = new SeasonState(idx);
+  s.copyFrom(baseline);
+  for (let g = 0; g < witness.length; g++) if (s.result[g] === 0) s.apply(g, witness[g] as Outcome);
+  const ways: boolean[] = [];
+  const choices: { pick: number; arity: number }[] = [];
+  for (;;) {
+    let depth = 0;
+    const resolver: TieResolver = {
+      decide(clubs) {
+        if (depth === choices.length) choices.push({ pick: 0, arity: clubs.length });
+        return clubs[choices[depth++]!.pick]!;
+      },
+    };
+    const { seeds, divisionWinner } = computeSeeding(s, rules, resolver, null, false);
+    const conf = seeds[idx.confOf[team]!]!;
+    ways.push(target === 'playoffs' ? conf.includes(team) : target === 'division' ? divisionWinner[team] === 1 : conf[0] === team);
+    choices.length = depth;
+    while (choices.length > 0 && choices.at(-1)!.pick === choices.at(-1)!.arity - 1) choices.pop();
+    if (choices.length === 0) return ways;
+    choices.at(-1)!.pick++;
+  }
+}
 
 describe('exact clinch search', () => {
   it.each(SEASONS)('matches the unreduced oracle (seed $seed, $unplayed AFC and $nfc NFC open games)', ({ seed, perTeam, unplayed, nfc, same }) => {
@@ -113,6 +152,21 @@ describe('exact clinch search', () => {
         expect(search('clinched'), `${label}: a world where it misses`).toBe(p.miss);
         expect(search('eliminated'), `${label}: a world where it makes it`).toBe(p.make);
         expect(search('clinched', true), `${label}: a miss while winning out`).toBe(p.missWinningOut);
+        // Every way the unknowable steps go (clinching scenarios rule cubes out with this).
+        const sure = (question: 'clinched' | 'eliminated') => exactSearch(idx, baseline, rules, team, target, question, { refineDepth: Infinity, allTies: true }).found;
+        expect(sure('eliminated'), `${label}: a world where it surely makes it`).toBe(p.sureMake);
+        expect(sure('clinched'), `${label}: a world where it surely misses`).toBe(p.sureMiss);
+        // A witness returned is one: under its results the team misses (makes) it some way the steps go, or every way.
+        for (const question of ['clinched', 'eliminated'] as const) {
+          for (const allTies of [false, true]) {
+            const r = exactSearch(idx, baseline, rules, team, target, question, { refineDepth: Infinity, witness: true, allTies });
+            if (!r.found) continue;
+            witnesses++;
+            const ways = waysUnder(idx, baseline, rules, r.witness!, team, target);
+            const wanted = question === 'eliminated';
+            expect(allTies ? ways.every((x) => x === wanted) : ways.includes(wanted), `${label}: ${question} witness (allTies ${allTies})`).toBe(true);
+          }
+        }
         // With limited refinement (none, or the default) the search may find a witness the oracle doesn't, never the reverse.
         for (const refineDepth of [0, undefined]) {
           const limited = (question: 'clinched' | 'eliminated') => exactSearch(idx, baseline, rules, team, target, question, { refineDepth }).found;
@@ -140,6 +194,7 @@ describe('exact clinch search', () => {
   it('exercised claims only tiebreakers can make, and strength-of-victory refinement', () => {
     expect(totals.tiebreakOnly).toBeGreaterThan(10);
     expect(totals.refinements).toBeGreaterThan(0);
+    expect(witnesses).toBeGreaterThan(500);
   });
 
   it('skips conference record for the bounds when a club that can be level has no conference games', () => {

@@ -2,9 +2,10 @@
 import { Head, Link } from '@inertiajs/vue3';
 import { computed } from 'vue';
 import HistoryChart from '@/components/HistoryChart.vue';
+import ScenarioLists from '@/components/ScenarioLists.vue';
 import SiteLayout from '@/layouts/SiteLayout.vue';
 import { change, clinchLabel, pct, record } from '@/lib/format';
-import type { League, Meta, TeamRow } from '@/types/odds';
+import type { League, Meta, Scenarios, TeamRow } from '@/types/odds';
 
 interface Opponent {
     name: string;
@@ -50,6 +51,7 @@ const props = defineProps<{
             p_source: string | null;
         }[];
     };
+    scenarios: Scenarios;
 }>();
 
 const title = computed(
@@ -110,6 +112,21 @@ const where = (g: { home: boolean; neutral: boolean }) =>
             >
         </p>
         <p class="mb-4">{{ answer }}</p>
+
+        <template v-if="scenarios === null || scenarios.week !== null">
+            <h2 class="text-lg font-bold">
+                This week<span v-if="scenarios">
+                    (week {{ scenarios.week }})</span
+                >
+            </h2>
+            <p v-if="!scenarios" class="mb-4">
+                Clinching scenarios for the latest results are being worked out.
+            </p>
+            <p v-else-if="!scenarios.lists.length" class="mb-4">
+                Nothing can be clinched or lost this week.
+            </p>
+            <ScenarioLists v-else :lists="scenarios.lists" class="mb-4" />
+        </template>
 
         <h2 class="text-lg font-bold">Odds</h2>
         <table class="mb-1 border-collapse">

@@ -54,6 +54,9 @@ export interface ClinchProblem {
  *                 found holds whatever the tiebreakers say).
  * @param levelFor Per team, how a tie with the team is known to go when the tiebreakers already settle it: true
  *                 if the club would count against the team, false if not, undefined to follow `ties`.
+ * @param fixedWorst Open games (not the team's) the search doesn't choose, taken at their worst for it: no points
+ *                 to either club in a `miss` search, two to each in a `make` search. A witness found then holds
+ *                 whatever those games' results (clinching scenarios rule a week out with this).
  */
 export function buildProblem(
   idx: SeasonIndex,
@@ -65,6 +68,7 @@ export function buildProblem(
   winsOut = false,
   ties: 'search' | 'other' = 'search',
   levelFor?: (i: number) => boolean | undefined,
+  fixedWorst?: Uint8Array,
 ): ClinchProblem {
   const mode = question === 'clinched' ? 'miss' : 'make';
   const levelCounts = (mode === 'miss') === (ties === 'search');
@@ -87,11 +91,16 @@ export function buildProblem(
   const teams: number[] = [];
   const level: boolean[] = [];
   const local = new Int32Array(s.n).fill(-1);
+  const worst = new Int32Array(s.n); // points each club gets from `fixedWorst` games
   for (const i of idx.confTeams[idx.confOf[team]!]!) {
     if (i === team || (target === 'division' && idx.divOf[i] !== idx.divOf[team])) continue;
     let open = 0;
-    for (const g of gamesOfTeam[i]!) if (s.result[g] === 0 && home[g] !== team && away[g] !== team) open++;
-    const lhs = (points(i) + fromTeam[i]! + 2 * open) * teamGames;
+    for (const g of gamesOfTeam[i]!) {
+      if (s.result[g] !== 0 || home[g] === team || away[g] === team) continue;
+      if (fixedWorst?.[g]) worst[i]! += mode === 'make' ? 2 : 0;
+      else open++;
+    }
+    const lhs = (points(i) + fromTeam[i]! + worst[i]! + 2 * open) * teamGames;
     const rhs = teamPoints * gamesOfTeam[i]!.length;
     const levelCountsHere = levelFor?.(i) ?? levelCounts;
     if (levelCountsHere ? lhs >= rhs : lhs > rhs) {
@@ -102,14 +111,14 @@ export function buildProblem(
   }
 
   const divIds: number[] = [];
-  const fixed = teams.map((i) => points(i) + fromTeam[i]!);
+  const fixed = teams.map((i) => points(i) + fromTeam[i]! + worst[i]!);
   const branch: [number, number][] = [];
   teams.forEach((i, k) => {
     if (!divIds.includes(idx.divOf[i]!)) divIds.push(idx.divOf[i]!);
     for (const g of gamesOfTeam[i]!) {
       if (s.result[g] !== 0) continue;
       const o = home[g] === i ? away[g]! : home[g]!;
-      if (o === team) continue;
+      if (o === team || fixedWorst?.[g]) continue;
       const ko = local[o]!;
       if (ko < 0) {
         if (mode === 'miss') fixed[k]! += 2; // beats a team that can't matter

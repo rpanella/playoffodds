@@ -115,16 +115,47 @@ Only teams the simulation puts at or very near 0% or 100% for a target need a se
   - The test (`clinch.test.ts`) replays week by week with a fixed node budget (30,000 per search, the same on any machine). It keeps "never ahead", "every official entry proven by season's end" and a baseline of 245 in the same week.
 - **Live:** compare with the official markers each snapshot. If we show clinched and the official source never does, investigate as a bug. Official-only clinches are expected (lag).
 
-## 5. Clinching scenarios (before launch, D59)
+## 5. Clinching scenarios (built 2026-11-23, D62)
 
 The text fans look for each week: "Bills clinch a playoff spot with: a win; or a tie plus a Jaguars loss; or a Jaguars loss plus a Colts loss."
 
-1. Pick this week's games that can matter: games involving T or teams that can still finish around T. The simulation's conditional counts help rank them.
-2. For each combination of those games' results (3 outcomes each for NFL), run the clinch check with this week fixed and later weeks free.
-3. Keep the combinations that clinch, and simplify them into a short list of readable conditions.
-4. Cap the number of games considered. If the list can't be completed in time, say "scenarios too complex to list; X% chance to clinch this week" rather than show a partial list as complete.
+**What's computed.** For every team and target not yet clinched or eliminated (playoff spot, division title, No. 1 seed), both ways: the results of this week's games under which the team clinches the target, and those under which it's eliminated, whatever happens afterwards. "This week" is the earliest week with a game still to play, so after Thursday night the lists cover the rest of the week. Later weeks stay open: a clinch that needs next week's results too isn't listed until then.
 
-Show scenarios on the team page and on a league "clinching scenarios" page. Picker links can encode a scenario.
+**What's stored** (`clinch_scenarios`, one row per team, target and outcome). A list of alternatives, each a set of conditions that together decide it, whatever the week's other games and every later game do.
+- **A condition** is a game and the results that meet it: one or two of home win, away win and tie. It is also worded from one side for display (win, loss, tie, win or tie, loss or tie, win or loss): the team's own game from its side, otherwise from the club racing it (the nearer one in the standings if both are), otherwise from the club it goes against.
+- **The alternatives are all the prime implicants.** Each is minimal: widening or dropping any of its conditions would no longer decide it. Together they cover every way. They can overlap: "DEN win or tie" and "CIN loss or tie + MIA loss or tie" both hold if all three happen.
+- How to show them is left to the pages, for example grouping two alternatives into "D or E loses", or the NFL's "plus clinching the strength-of-victory tiebreaker".
+- An empty complete list means it can't happen this week; pages leave that unsaid.
+
+**Method** (`packages/standings/src/clinch/scenarios.ts`). The week's results are split into cubes: some games set, the rest open.
+- **Kept** when the exact search (§3) finds no completion of everything still open in which the team misses the target (makes it, for elimination). Every combination in the cube then decides it.
+- **Dropped** when no combination in it can decide it. Three checks:
+  - On points alone, with the team's own game at its best and every other open game this week at its worst for it, the later games can still leave it short whatever the tiebreakers say. Mid-season this settles nearly every list at once (week 11 of 2026: 180 lists in 0.1 s).
+  - A witness (a completion of the later games in which the team misses) beats every combination of the cube's open games: the opposite search, now requiring the result however the unknowable steps go (`allTies`), finds none in which the team is sure to make it.
+  - Witnesses found in one cube are tried first in the next, and a witness's later games can show that a cube holds a combination that doesn't decide it (no search of its own needed). A witness that rests on an unrefined strength-of-victory choice is refined all the way first, since it may not be real.
+- **Otherwise it splits** on one open game: the team's own first, then games of clubs that can still finish level with it.
+- Cubes are taken fewest games first, so if time runs out the simplest alternatives are already found.
+- The kept cubes are merged into all their prime implicants by iterated consensus (`implicants.ts`).
+
+**Strength of victory makes lists long.** When it decides a race with a week left, every combination of the results that move it can count. The league's 2024 NFC West condition before week 17 was "LAR win + 4 wins among these 6 teams": dozens of alternatives once ties count as half wins, and more than the search finishes in time. Such lists are kept as far as they got and marked incomplete (`complete: false`); every alternative listed still decides it, and pages say the list isn't complete.
+
+**Budgets.** Like the statuses (§3): a first pass of 2 s per list (1 s per search), then turns of 30 s (10 s per search) for lists still incomplete, until 4 minutes in all. Clinches come first, then eliminations from a playoff spot or division, then from the top seed, which for a weak team is the slowest list and the least read. Measured on 2023–2025 at the start of each week (every game of the week still to play), on a dev machine (`scripts/clinch-scenarios.ts`):
+- **Weeks 12–15:** every run uses its 4 minutes, and 3–15 of 98–190 lists stay incomplete. Most are top-seed eliminations of weak teams and eliminations of teams barely alive, but some are contenders' playoff clinches (2023 Ravens, Cowboys and 49ers; 2024 Eagles, Lions and Packers; 2025 Rams), where finding the completions that keep a team out takes seconds per cube, as in the status search.
+- **Weeks 16–17:** 0–7 incomplete, in 42 s to 4 minutes. The 2024 NFC West race (strength of victory, above) is four of them.
+- **Week 18:** every list complete, in under 0.3 s, and the same as the league's.
+- **Mid-season:** after Sunday of 2026 week 11, with one game left, 180 lists (all "can't happen this week") in 0.1 s.
+- Once some of the week's games are played (Thursday night, each Sunday slot) there are fewer games to combine, so later runs in the week are faster.
+
+Faster lists would come from reusing the status search's witnesses (it has already found most of the completions that keep a team out) or from splitting the run across processes.
+
+**Checks** (`packages/standings/test/clinch-scenarios.test.ts`):
+- On random seasons, an unreduced oracle judges every combination of this week's results over every completion of the later games and every way the unknowable steps could go. Every alternative must decide what it claims, every list must be complete and cover every combination that does, and no alternative may be widened or shortened and still decide it. Breaking the points-only rule-out makes these fail.
+- 2024 week 18 gives the league's lists (Denver's playoff spot, Baltimore's division).
+- Prime implicants match brute force on random functions.
+
+**Built for more targets.** Nothing in the scenario search depends on what the targets are, beyond the exact search answering them. Adding seed targets (§8, "clinches at least the 4 seed") to the search gives them scenarios with no change here, and the table's `target` column has room for them.
+
+Show scenarios on the team page and on a league "clinching scenarios" page (`/nfl/scenarios`, wireframe built). Picker links can encode a scenario later.
 
 ## 6. Magic numbers (MLB, M6)
 
@@ -151,4 +182,4 @@ The API returns probability and clinch status as separate fields.
 
 - **NBA:** including the play-in tier, for example "clinched at least a play-in spot".
 - **NHL:** points with the loser point; needs regulation/OT end types.
-- **NFL seed-level clinches**, for example "clinched at least the 5 seed".
+- **NFL seed-level clinches**, for example "clinched at least the 5 seed". Their scenarios come with them (§5).

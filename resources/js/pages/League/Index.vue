@@ -140,6 +140,9 @@ const title = computed(() =>
             <p>
                 <Link :href="`/${league.code}/seeds`" class="underline"
                     >Seed probabilities</Link
+                >;
+                <Link :href="`/${league.code}/scenarios`" class="underline"
+                    >This week's clinching scenarios</Link
                 >
             </p>
         </template>

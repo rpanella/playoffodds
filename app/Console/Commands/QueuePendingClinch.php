@@ -6,19 +6,21 @@ use App\Jobs\ComputeClinch;
 use App\Models\CurrentSnapshot;
 use App\Models\Snapshot;
 use App\Services\Snapshots\ClinchRunner;
+use App\Services\Snapshots\ScenarioRunner;
 use Illuminate\Console\Attributes\Description;
 use Illuminate\Console\Attributes\Signature;
 use Illuminate\Console\Command;
 
 #[Signature('snapshot:clinch')]
-#[Description('Queue the clinch search for current snapshots still waiting on one (02 §3 step 8)')]
+#[Description('Queue the clinch search and scenarios for current snapshots still waiting on them (02 §3 steps 8-9)')]
 class QueuePendingClinch extends Command
 {
     /**
      * The scheduler runs this every few minutes, so a search whose job never reached the queue still runs. A job
-     * already queued or running holds its uniqueness lock, so this doesn't add a second one.
+     * already queued or running holds its uniqueness lock, so this doesn't add a second one. The scenarios likewise,
+     * once the snapshot's clinch statuses are settled.
      */
-    public function handle(ClinchRunner $runner): int
+    public function handle(ClinchRunner $runner, ScenarioRunner $scenarios): int
     {
         // Published by a run from before the clinch job (a deploy mid-run): its statuses are written.
         $legacy = Snapshot::where('status', Snapshot::STATUS_PUBLISHED)
@@ -41,6 +43,20 @@ class QueuePendingClinch extends Command
         }
 
         $this->components->info("{$queued} pending clinch searches queued (unless already queued), {$skipped} no longer current skipped, {$legacy} earlier snapshots marked done");
+
+        $queued = 0;
+        $skipped = 0;
+        foreach (Snapshot::where('scenarios_status', Snapshot::SCENARIOS_PENDING)->get() as $snapshot) {
+            if ($current->has($snapshot->id)) {
+                // Queued only once the clinch statuses are settled.
+                ScenarioRunner::queueIfReady($snapshot);
+                $queued++;
+            } else {
+                $scenarios->skipObsolete($snapshot);
+                $skipped++;
+            }
+        }
+        $this->components->info("{$queued} pending scenario lists queued (once their statuses are in), {$skipped} no longer current skipped");
 
         return self::SUCCESS;
     }

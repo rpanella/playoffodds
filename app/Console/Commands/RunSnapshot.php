@@ -47,12 +47,17 @@ class RunSnapshot extends Command
         } else {
             $s = $outcome->snapshot?->fresh();
             $this->components->info(sprintf(
-                '%s: snapshot %s published%s (%d sims in %d ms, %d tiebreak draws; clinch statuses %s)',
+                '%s: snapshot %s published%s (%d sims in %d ms, %d tiebreak draws; clinch statuses %s; scenarios %s)',
                 $label, $s?->id, $outcome->current ? ' and current' : '', $s?->sims, $s?->runtime_ms, $s?->diagnostics['tiebreak_draws']['count'] ?? 0,
                 match ($s?->clinch_status) {
                     Snapshot::CLINCH_PENDING => 'queued',
                     Snapshot::CLINCH_DONE => isset($s->diagnostics['clinch']['copied_from']) ? 'copied, results unchanged' : 'computed',
                     default => (string) $s?->clinch_status,
+                },
+                match ($s?->scenarios_status) {
+                    Snapshot::SCENARIOS_PENDING => 'queued after the statuses',
+                    Snapshot::SCENARIOS_DONE => isset($s->diagnostics['scenarios']['copied_from']) ? 'copied, results and weeks unchanged' : 'computed',
+                    default => (string) $s?->scenarios_status,
                 },
             ));
         }

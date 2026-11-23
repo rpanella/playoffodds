@@ -36,3 +36,27 @@ export interface TeamRow {
     change_7d: number | null;
     clinch: Partial<Record<'playoffs' | 'division' | 'top_seed', Clinch>>;
 }
+
+/** This week's scenarios for one team, target and outcome (App\Services\Site\LeagueOdds::scenarios). */
+export interface ScenarioList {
+    team: {
+        name: string;
+        short_name: string;
+        abbreviation: string;
+        slug: string;
+        conference: string;
+    };
+    target: 'playoffs' | 'division' | 'top_seed';
+    outcome: 'clinch' | 'eliminate';
+    /** What the team does, after its name: "clinch a playoff spot". */
+    heading: string;
+    /** The same after "can": "be eliminated from playoff contention". */
+    can: string;
+    /** False: each alternative holds, but there may be others. */
+    complete: boolean;
+    /** Each a set of conditions that together decide it, e.g. "BUF win or tie" in "MIA at BUF". */
+    alternatives: { text: string; game: string }[][];
+}
+
+/** Null while the scenarios for the latest results are being worked out. */
+export type Scenarios = { week: number | null; lists: ScenarioList[] } | null;

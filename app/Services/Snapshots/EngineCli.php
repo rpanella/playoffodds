@@ -41,6 +41,18 @@ class EngineCli
         return $this->run('clinch', [config()->string('snapshots.engine.standings'), 'clinch'], $input);
     }
 
+    /**
+     * This week's clinching and elimination scenarios (features/14 §5). The input carries the clinch statuses for
+     * the same results (`clinch_statuses`), so settled targets are skipped.
+     *
+     * @param  array<string, mixed>  $input
+     * @return array<string, mixed>
+     */
+    public function scenarios(array $input): array
+    {
+        return $this->run('scenarios', [config()->string('snapshots.engine.standings'), 'scenarios'], $input);
+    }
+
     /** A hash of both bundles, so any change to the engine or the standings package changes it. */
     public function build(): string
     {

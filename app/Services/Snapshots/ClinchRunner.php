@@ -3,6 +3,7 @@
 namespace App\Services\Snapshots;
 
 use App\Models\ClinchStatus;
+use App\Models\CurrentSnapshot;
 use App\Models\Snapshot;
 use Closure;
 use Illuminate\Database\Eloquent\Builder;
@@ -95,12 +96,12 @@ class ClinchRunner
     }
 
     /**
-     * Skips a pending snapshot that is no longer current, unless it was settled meanwhile: a newer one is current,
-     * and pages never show an older snapshot's own statuses.
+     * Skips a pending snapshot that is no longer current, unless it was settled meanwhile or is current after all: a
+     * newer one is current, and pages never show an older snapshot's own statuses.
      */
     public function skipObsolete(Snapshot $snapshot): void
     {
-        $this->settle($snapshot, Snapshot::CLINCH_SKIPPED, fn (): array => ['skipped' => 'no longer current']);
+        $this->settle($snapshot, Snapshot::CLINCH_SKIPPED, fn (): array => ['skipped' => 'no longer current'], unlessCurrent: true);
     }
 
     /** Marks the job's snapshot failed, unless it was settled meanwhile; pages keep the last statuses. */
@@ -114,15 +115,21 @@ class ClinchRunner
 
     /**
      * Moves the snapshot from pending to `$status`, with `$write` (which writes any statuses) giving the clinch
-     * diagnostics. Does nothing if it's no longer pending, so it happens once.
+     * diagnostics. Does nothing if it's no longer pending, so it happens once, or with `$unlessCurrent`, if it's the
+     * current snapshot.
      *
      * @param  Closure(): array<string, mixed>  $write
      */
-    private function settle(Snapshot $snapshot, string $status, Closure $write): void
+    private function settle(Snapshot $snapshot, string $status, Closure $write, bool $unlessCurrent = false): void
     {
-        DB::transaction(function () use ($snapshot, $status, $write): void {
+        DB::transaction(function () use ($snapshot, $status, $write, $unlessCurrent): void {
             $locked = Snapshot::whereKey($snapshot->id)->lockForUpdate()->first();
             if ($locked?->clinch_status !== Snapshot::CLINCH_PENDING) {
+                return;
+            }
+            // Checked here, not by the caller: a run may have made it current since the caller looked (it sets
+            // the pointer in the same transaction that leaves this pending, so after the row lock both show).
+            if ($unlessCurrent && CurrentSnapshot::where('snapshot_id', $snapshot->id)->sharedLock()->exists()) {
                 return;
             }
             $locked->update([

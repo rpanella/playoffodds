@@ -120,10 +120,14 @@ Set these up after the first deploy, once the site's `current` directory exists.
   minutes (`php artisan schedule:list` shows all three).
 - **Queue workers:** add two workers (Forge daemons), each with connection `redis`, sleep `3` and 1 process:
   - queue `default`, timeout `600`: the after-finals checks queued by webhooks and polls, which publish odds and standings.
-  - queue `clinch`, timeout `420`: the clinch searches queued after a publish with new results (02 §3 step 8). They
-    can take up to about 3 minutes, so they have their own worker and never hold up an odds run. On the t3.small the
-    two can run at once, one vCPU each; watch the CPU credit balance on game days. A search that failed twice
-    shows in `php artisan queue:failed`; `php artisan queue:retry all` runs it again.
+  - queue `clinch`, timeout `420`: the clinch searches queued after a publish with new results (02 §3 step 8), and
+    then that snapshot's clinching scenarios (step 9). Each takes up to about 3–4 minutes, so they have their own
+    worker and never hold up an odds run. On the t3.small the two workers can run at once, one vCPU each; watch the
+    CPU credit balance on game days. A job that failed twice shows in `php artisan queue:failed`;
+    `php artisan queue:retry all` runs it again.
+- **After a deploy that adds or changes the scenarios:** snapshots published before it have none, and pages say
+  they're being worked out until the next run with a new engine build publishes. Start one with
+  `php artisan snapshot:run nfl`; the clinch worker then computes the statuses and the scenarios.
 - **SSR server (D56):** add a Forge daemon running `php artisan inertia:start-ssr` from the site's current
   directory. It renders the Vue pages to HTML on port 13714 (localhost only). If it's down, pages still work but
   arrive without server-rendered HTML, so check it after deploys: `curl -s https://playoffodds.com/nfl | grep -c data-server-rendered`

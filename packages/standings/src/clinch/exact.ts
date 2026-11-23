@@ -65,6 +65,13 @@ export interface ExactResult {
   nodes: number;
   leaves: number;
   needs: number;
+  /**
+   * With `opts.witness`, when one was found: a result for every game (decided ones as they are) under which the team
+   * misses the target (or makes it, for "eliminated"), for some way the unknowable steps go (every way, with `allTies`).
+   */
+  witness?: Int8Array;
+  /** The witness rests on a strength-of-victory or schedule choice the search didn't refine (past `refineDepth`). */
+  unverified?: boolean;
 }
 
 const TIMEOUT = Symbol('timeout');
@@ -73,6 +80,9 @@ const TIMEOUT = Symbol('timeout');
  * @param opts.winsOut   Fix the team's remaining games as wins first, for "controls its own destiny".
  * @param opts.deadline  Give up (found: null) after this `performance.now()` time.
  * @param opts.maxNodes  Or after this many search nodes: the same answer on any machine, for tests.
+ * @param opts.witness   Return the witness found (clinching scenarios reuse them, scenarios.ts).
+ * @param opts.allTies   A witness must hold however the unknowable steps go, not just one way: "eliminated" then
+ *                       asks whether the team can still be sure to make it.
  */
 export function exactSearch(
   idx: SeasonIndex,
@@ -81,7 +91,7 @@ export function exactSearch(
   team: number,
   target: ClinchTarget,
   question: ClinchQuestion,
-  opts: { winsOut?: boolean; deadline?: number; maxNodes?: number; refineDepth?: number } = {},
+  opts: { winsOut?: boolean; deadline?: number; maxNodes?: number; refineDepth?: number; witness?: boolean; allTies?: boolean } = {},
 ): ExactResult {
   const deadline = opts.deadline ?? Infinity;
   const maxNodes = opts.maxNodes ?? Infinity;
@@ -246,10 +256,49 @@ export function exactSearch(
     return !!weight[h] !== make ? HOME_FIRST : AWAY_FIRST;
   };
 
+  // The witness, for `opts.witness`: the results at the moment one is found, any result for a game left open (an
+  // open game there can't change the outcome).
+  let witness: Int8Array | undefined;
+  let unverified = false;
+  const capture = () => {
+    if (!opts.witness || witness) return;
+    witness = Int8Array.from(s.result);
+    for (let g = 0; g < witness.length; g++) if (witness[g] === UNPLAYED) witness[g] = HOME_WIN;
+  };
+  const surely = (): boolean => {
+    const found = branchAndBound(buildProblem(idx, s, rules, team, target, question, false, 'other'), deadline).found;
+    if (found === null) throw TIMEOUT;
+    return found;
+  };
+  // The points-only bound proved a witness exists among the open games' results without naming one: fix the games of
+  // clubs that can still finish level with the team one at a time, keeping a result under which the bound still holds
+  // (one always does). Then every club is surely above or below the team, so the rest don't matter.
+  const name = () => {
+    const played: number[] = [];
+    try {
+      for (let g = pick(); g >= 0; g = pick()) {
+        const kept = firstTry(g).some((outcome) => {
+          play(g, outcome);
+          if (surely()) return true;
+          undo(g);
+          return false;
+        });
+        if (!kept) throw new Error('the points-only witness was lost while naming it');
+        played.push(g);
+      }
+      capture();
+    } finally {
+      for (const g of played.reverse()) undo(g);
+    }
+  };
+
   const search = (): boolean => {
     check();
     if (branchAndBound(buildProblem(idx, s, rules, team, target, question, false, 'search', settleTies()), deadline).found === false) return false;
-    if (branchAndBound(buildProblem(idx, s, rules, team, target, question, false, 'other'), deadline).found === true) return true;
+    if (branchAndBound(buildProblem(idx, s, rules, team, target, question, false, 'other'), deadline).found === true) {
+      if (opts.witness) name();
+      return true;
+    }
     const g = pick();
     if (g >= 0) return branch(g, firstTry(g));
     return judge();
@@ -299,30 +348,50 @@ export function exactSearch(
       const resolver: TieResolver = {
         decide(clubs, reason) {
           if (reason === 'open_games') openChoice ??= asked;
-          // The team last when looking for a miss, first when looking for a make.
+          // The team last when looking for a miss, first when looking for a make; the reverse when every way must hold.
           const ordered = [...clubs].sort((x, y) => (x === team ? 1 : 0) - (y === team ? 1 : 0));
-          if (make) ordered.reverse();
+          if (make !== !!opts.allTies) ordered.reverse();
           if (depth === choices.length) choices.push({ pick: 0, arity: ordered.length });
           return ordered[choices[depth++]!.pick]!;
         },
       };
+      let hit = false;
+      let pending: readonly number[] | null = null;
       try {
-        if (teamReaches(s, rules, resolver, team, target, projection) === make) {
-          if (openChoice === null) return true;
-          need ??= openChoice;
-        }
+        hit = teamReaches(s, rules, resolver, team, target, projection) === make;
       } catch (e) {
         // A tied club with games still open: can't happen when every club that can be level is decided.
         if (!(e instanceof NeedGames)) throw e;
-        need ??= e.games;
+        pending = e.games;
+      }
+      if (!opts.allTies) {
+        if (hit && openChoice === null) {
+          capture();
+          return true;
+        }
+        need ??= hit ? openChoice : pending;
+      } else if (!hit) {
+        // One way the unknowable steps go fails: no witness here, unless that way rests on open games.
+        const undecided = pending ?? openChoice;
+        if (undecided === null) return false;
+        need ??= undecided;
       }
       choices.length = depth;
       while (choices.length > 0 && choices.at(-1)!.pick === choices.at(-1)!.arity - 1) choices.pop();
       if (choices.length === 0) break;
       choices.at(-1)!.pick++;
     }
-    if (need === null) return false;
-    if (refined >= refineDepth) return true;
+    if (need === null) {
+      // Every way held (allTies), or none did.
+      if (!opts.allTies) return false;
+      capture();
+      return true;
+    }
+    if (refined >= refineDepth) {
+      unverified = true;
+      capture();
+      return true;
+    }
     needs++;
     refined++;
     try {
@@ -333,7 +402,8 @@ export function exactSearch(
   };
 
   try {
-    return { found: search(), nodes, leaves, needs };
+    const found = search();
+    return { found, nodes, leaves, needs, ...(found ? { witness, unverified } : {}) };
   } catch (e) {
     if (e === TIMEOUT) return { found: null, nodes, leaves, needs };
     throw e;

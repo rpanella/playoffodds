@@ -4,6 +4,7 @@ namespace App\Jobs;
 
 use App\Models\Snapshot;
 use App\Services\Snapshots\ClinchRunner;
+use App\Services\Snapshots\ScenarioRunner;
 use Illuminate\Contracts\Queue\ShouldBeUnique;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
@@ -36,11 +37,13 @@ class ComputeClinch implements ShouldBeUnique, ShouldQueue
         return $this->snapshotId;
     }
 
+    /** Then the clinching scenarios, which skip what the statuses settle. */
     public function handle(ClinchRunner $runner): void
     {
         $snapshot = Snapshot::find($this->snapshotId);
         if ($snapshot !== null) {
             $runner->run($snapshot);
+            ScenarioRunner::queueIfReady($snapshot);
         }
     }
 

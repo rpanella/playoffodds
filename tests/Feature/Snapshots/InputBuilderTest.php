@@ -110,6 +110,28 @@ describe('what standings and clinch statuses depend on', function () {
         }
     });
 
+    it('hashes the scenarios on the standings and the week of each game still to play', function () {
+        $hash = fn (array $input, string $build = 'build-1'): string => InputBuilder::scenariosHash($input, $build);
+        $base = $hash($this->input);
+
+        fakeOdds(pHome: 0.6, matrix: 0.6);
+        $later = app(InputBuilder::class)->build($this->season, $this->asOf->addMinutes(30), 'seed-b', 900);
+        $reordered = $this->input;
+        $reordered['games'] = array_reverse($reordered['games']);
+        expect($hash($later))->toBe($base)
+            ->and($hash($reordered))->toBe($base)
+            ->and($hash(($this->edit)('final', fn (array $g): array => ['week' => 99] + $g)))->toBe($base); // a played game's week
+
+        $changed = [
+            'week' => $hash(($this->edit)('scheduled', fn (array $g): array => ['week' => $g['week'] + 1] + $g)),
+            'build' => $hash($this->input, 'build-2'),
+            'score' => $hash(($this->edit)('final', fn (array $g): array => ['home_score' => $g['home_score'] + 1] + $g)),
+        ];
+        foreach ($changed as $what => $h) {
+            expect($h)->not->toBe($base, $what);
+        }
+    });
+
     it('tells new results from corrections and schedule changes', function () {
         $played = ($this->edit)('scheduled', fn (array $g): array => ['status' => 'final', 'home_score' => 20, 'away_score' => 17] + $g);
         $reordered = $played;
