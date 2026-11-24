@@ -34,7 +34,8 @@ const OUTCOMES: readonly (readonly [number, number])[] = [[2, 0], [0, 2], [1, 1]
  * Depth-first search over the branching games with per-team bounds. A team's final points lie between
  * its points so far and that plus 2 per undecided game. The goal is monotone, so if it fails with every
  * possible flag set as favorably as the bounds allow, the subtree is pruned; if it holds with every flag
- * as unfavorably as they allow, any completion of the subtree is a witness.
+ * as unfavorably as they allow, any completion of the subtree is a witness. Games of a club whose flag is
+ * settled are set at once by dominance, so the search only branches on games between unsettled clubs.
  */
 export function branchAndBound(pr: ClinchProblem, deadline = Infinity): SearchResult {
   // Making the division or the top seed needs every club that can matter to stay below the team: a flow problem.
@@ -55,62 +56,103 @@ export function branchAndBound(pr: ClinchProblem, deadline = Infinity): SearchRe
   // For a `make` search, fewer flags help: optimistic = at min, pessimistic = at max.
   const miss = pr.mode === 'miss';
 
-  const rec = (remaining: number): boolean => {
+  // Games set by dominance (below), with the points given to the home club, undone when the search leaves the node.
+  const fixedGames: number[] = [];
+  const fixedHome: number[] = [];
+  const setGame = (g: number, dh: number) => {
+    const [h, a] = pr.branch[g]!;
+    done[g] = 1;
+    left[h]!--;
+    left[a]!--;
+    p[h]! += dh;
+    p[a]! += 2 - dh;
+    fixedGames.push(g);
+    fixedHome.push(dh);
+  };
+  const undoTo = (mark: number) => {
+    while (fixedGames.length > mark) {
+      const g = fixedGames.pop()!;
+      const dh = fixedHome.pop()!;
+      const [h, a] = pr.branch[g]!;
+      done[g] = 0;
+      left[h]!++;
+      left[a]!++;
+      p[h]! -= dh;
+      p[a]! -= 2 - dh;
+    }
+  };
+
+  const rec = (): boolean => {
     if (gaveUp) return false;
     if ((++nodes & 1023) === 0 && performance.now() > deadline) {
       gaveUp = true;
       return false;
     }
-    let undecided = -1;
-    let undecidedScore = -1;
-    for (let k = 0; k < n; k++) {
-      yLo[k] = counts(pr, k, p[k]!);
-      yHi[k] = counts(pr, k, p[k]! + 2 * left[k]!);
-    }
-    if (!goal(pr, miss ? yHi : yLo)) return false; // even the best case fails
-    if (goal(pr, miss ? yLo : yHi)) return true; // even the worst case works: any completion is a witness
-    if (remaining === 0) return false;
-
-    // Branch on a game with an undecided team, preferring teams with fewer games left (tighter bounds).
-    for (let g = 0; g < pr.branch.length; g++) {
-      if (done[g]) continue;
-      const [h, a] = pr.branch[g]!;
-      const open = (yLo[h] !== yHi[h] ? 1 : 0) + (yLo[a] !== yHi[a] ? 1 : 0);
-      if (open === 0) continue;
-      const score = open * 64 - Math.min(left[h]!, left[a]!);
-      if (score > undecidedScore) {
-        undecidedScore = score;
-        undecided = g;
+    const mark = fixedGames.length;
+    try {
+      // Dominance (D69). A club whose flag is settled (the same at its fewest and most points) keeps it whatever its
+      // games give it, and a club's flag depends only on its own points. So a game between a settled club and one
+      // that isn't gives the unsettled club the result that helps the search (all 2 points in a miss search, none in
+      // a make search): any witness with another result is still one with this, since the goal is monotone. A game
+      // between two settled clubs can't matter. Setting them can settle more clubs, so this repeats.
+      for (let changed = true; changed; ) {
+        for (let k = 0; k < n; k++) {
+          yLo[k] = counts(pr, k, p[k]!);
+          yHi[k] = counts(pr, k, p[k]! + 2 * left[k]!);
+        }
+        if (!goal(pr, miss ? yHi : yLo)) return false; // even the best case fails
+        if (goal(pr, miss ? yLo : yHi)) return true; // even the worst case works: any completion is a witness
+        changed = false;
+        for (let g = 0; g < pr.branch.length; g++) {
+          if (done[g]) continue;
+          const [h, a] = pr.branch[g]!;
+          const hOpen = yLo[h] !== yHi[h];
+          const aOpen = yLo[a] !== yHi[a];
+          if (hOpen && aOpen) continue;
+          setGame(g, hOpen ? (miss ? 2 : 0) : aOpen ? (miss ? 0 : 2) : 2);
+          changed = true;
+        }
       }
-    }
-    if (undecided < 0) {
-      // Every team's flag is settled, but the goal is between the bounds: impossible for monotone goals.
-      return false;
-    }
-    const [h, a] = pr.branch[undecided]!;
-    done[undecided] = 1;
-    left[h]!--;
-    left[a]!--;
-    for (const [dh, da] of OUTCOMES) {
-      p[h]! += dh;
-      p[a]! += da;
-      const hit = rec(remaining - 1);
-      p[h]! -= dh;
-      p[a]! -= da;
-      if (hit) {
+
+      // Branch on a game between two unsettled clubs (every other game is set), preferring clubs with fewer games left
+      // (tighter bounds). One always remains: an unsettled club has a game left, and it isn't set.
+      let undecided = -1;
+      let undecidedScore = -Infinity;
+      for (let g = 0; g < pr.branch.length; g++) {
+        if (done[g]) continue;
+        const [h, a] = pr.branch[g]!;
+        const score = -Math.min(left[h]!, left[a]!);
+        if (score > undecidedScore) {
+          undecidedScore = score;
+          undecided = g;
+        }
+      }
+      if (undecided < 0) return false;
+      const [h, a] = pr.branch[undecided]!;
+      done[undecided] = 1;
+      left[h]!--;
+      left[a]!--;
+      try {
+        for (const [dh, da] of OUTCOMES) {
+          p[h]! += dh;
+          p[a]! += da;
+          const hit = rec();
+          p[h]! -= dh;
+          p[a]! -= da;
+          if (hit) return true;
+        }
+        return false;
+      } finally {
         done[undecided] = 0;
         left[h]!++;
         left[a]!++;
-        return true;
       }
+    } finally {
+      undoTo(mark);
     }
-    done[undecided] = 0;
-    left[h]!++;
-    left[a]!++;
-    return false;
   };
 
-  const found = rec(pr.branch.length);
+  const found = rec();
   return { found: gaveUp ? null : found, nodes };
 }
 

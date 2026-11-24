@@ -258,6 +258,47 @@ describe('clinch searches', () => {
     expect([...answers].sort()).toEqual([false, true]);
   });
 
+  it('answers every mode and target with games set by dominance, as brute force does', () => {
+    // Random problems over several divisions (a division question's contenders are the team's rivals only). Giving a
+    // settled club's opponent the wrong result, the one that hurts the search, fails here (D69).
+    const r = rng(91);
+    const int = (lo: number, hi: number) => lo + Math.floor(r() * (hi - lo + 1));
+    const answers = new Set<string>();
+    for (let trial = 0; trial < 3000; trial++) {
+      const n = int(2, 9);
+      const target = (['playoffs', 'division', 'top_seed'] as const)[int(0, 2)];
+      const mode = r() < 0.5 ? 'miss' : 'make';
+      const divisions = target === 'division' ? 1 : int(1, 4);
+      const division = Array.from({ length: n }, () => int(0, divisions - 1));
+      const branch: [number, number][] = [];
+      for (let g = int(0, 9); g > 0; g--) {
+        const h = int(0, n - 1);
+        branch.push([h, (h + int(1, n - 1)) % n]);
+      }
+      const teamGames = int(14, 17);
+      const pr: ClinchProblem = {
+        target,
+        mode,
+        levelCounts: r() < 0.5,
+        ...(r() < 0.3 ? { level: Array.from({ length: n }, () => r() < 0.5) } : {}),
+        wildCards: int(1, 3),
+        teamPoints: int(10, 24),
+        teamGames,
+        points: Array.from({ length: n }, () => int(4, 22)),
+        games: Array.from({ length: n }, () => int(teamGames - 1, 17)),
+        division,
+        rival: division.map((d) => d === 0),
+        divisions,
+        branch,
+        teams: Array.from({ length: n }, (_, k) => k),
+      };
+      const expected = bruteForce(pr).found;
+      answers.add(`${mode} ${target} ${expected}`);
+      expect(branchAndBound(pr).found, JSON.stringify(pr)).toBe(expected);
+    }
+    expect(answers.size).toBe(12);
+  });
+
   it('never contradicts the real tiebreakers', () => {
     for (const { seed, perTeam, unplayed } of SEASONS) {
       const input = randomSeason(seed, perTeam, unplayed);
