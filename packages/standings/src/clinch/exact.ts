@@ -175,12 +175,73 @@ export function exactSearch(
     const num = 2 * s.dw[c]! + s.dt[c]!;
     return [num, num + 2 * open, 2 * (s.dw[c]! + s.dl[c]! + s.dt[c]! + open)];
   };
+  // Each club's scheduled opponents, game by game. A judged tie's clubs have all their games decided, so the common
+  // games step then counts games against the opponents every club in the tie is scheduled to play.
+  const opponents = idx.teamGames.map((gs, c) => gs.map((g) => (idx.home[g] === c ? idx.away[g]! : idx.home[g]!)));
+  const opponentCount = new Int32Array(n);
+  const commonRanges = (set: readonly number[]): [number, number, number][] => {
+    opponentCount.fill(0);
+    for (const z of set) for (const o of new Set(opponents[z])) opponentCount[o]!++;
+    return set.map((c) => {
+      let num = 0, den = 0, open = 0;
+      idx.teamGames[c]!.forEach((g, k) => {
+        if (opponentCount[opponents[c]![k]!] !== set.length) return;
+        den += 2;
+        if (s.result[g] === UNPLAYED) {
+          open++;
+          return;
+        }
+        const r = s.gameResultFor(g, c);
+        num += r > 0 ? 2 : r === 0 ? 1 : 0;
+      });
+      return [num, num + 2 * open, den];
+    });
+  };
+  const confGames = (i: number) => {
+    let open = 0, all = 0;
+    for (const g of idx.teamGames[i]!) {
+      if (!idx.conferenceGame[g]) continue;
+      all++;
+      if (s.result[g] === UNPLAYED) open++;
+    }
+    return { open, all };
+  };
+  const conferenceRange = (c: number): [number, number, number] => {
+    const { open, all } = confGames(c);
+    const num = 2 * s.cw[c]! + s.ct[c]!;
+    return [num, num + 2 * open, 2 * all];
+  };
+  // The steps the division order starts with, as every club's percentage range, in the rules' order: those of
+  // head-to-head among the set, division record, common games and conference record that both its two-club and its
+  // multi-club order start with, up to the first other step (rules/nfl/2020.md has all four).
+  const rangesOf: Record<string, (set: readonly number[]) => [number, number, number][]> = {
+    head_to_head: (set) => set.map((z) => h2hRange(z, set)),
+    division_record: (set) => set.map(divisionRange),
+    common_games: commonRanges,
+    conference_record: (set) => set.map(conferenceRange),
+  };
+  const { twoClub, multiClub } = rules.division;
+  const divisionSteps: ((set: readonly number[]) => [number, number, number][])[] = [];
+  for (let k = 0; k < twoClub.length && twoClub[k]!.id === multiClub[k]?.id && rangesOf[twoClub[k]!.id]; k++) {
+    divisionSteps.push(rangesOf[twoClub[k]!.id]!);
+  }
+  // Settling against division rivals for a playoff spot, and against other divisions' clubs, relies on a wild-card
+  // order like the NFL's: each division's highest-ranked club only, then head-to-head (two clubs) or a sweep (more),
+  // then conference record. Under rules that order it otherwise, only ties with division rivals are settled, and only
+  // for the division title and the top seed.
+  const wildCard = rules.wildCard;
+  const nflWildCard =
+    wildCard.pruneToDivisionLeaders &&
+    wildCard.twoClub[0]?.id === 'head_to_head' &&
+    wildCard.twoClub[1]?.id === 'conference_record' &&
+    wildCard.multiClub[0]?.id === 'head_to_head_sweep' &&
+    wildCard.multiClub[1]?.id === 'conference_record';
   // Whether club c surely isn't the one the division tiebreaker picks first from `set` (clubs of one division at the
-  // same percentage): some club surely beats it at head-to-head in games among the set, or every club's head-to-head
-  // is decided and equal and some club surely has the better division record. Percentages as [lowest, highest, den].
+  // same percentage): at one of those steps some club surely beats it, and at every step before that every club's
+  // percentage is decided and equal, so no club drops out before it (D66). Percentages as [lowest, highest, den].
   const notPickedFirst = (c: number, set: readonly number[]): boolean => {
-    for (const range of [(z: number) => h2hRange(z, set), divisionRange]) {
-      const r = set.map(range);
+    for (const step of divisionSteps) {
+      const r = step(set);
       if (r.some(([, , den]) => den === 0)) return false;
       const [cLo, cHi, cDen] = r[set.indexOf(c)]!;
       if (set.some((z, k) => z !== c && r[k]![0] * cDen > cHi * r[k]![2])) return true;
@@ -200,15 +261,6 @@ export function exactSearch(
       }
       return true;
     });
-  const confGames = (i: number) => {
-    let open = 0, all = 0;
-    for (const g of idx.teamGames[i]!) {
-      if (!idx.conferenceGame[g]) continue;
-      all++;
-      if (s.result[g] === UNPLAYED) open++;
-    }
-    return { open, all };
-  };
   const teamConf = { num: 2 * s.cw[team]! + s.ct[team]!, den: 2 * confGames(team).all };
   const ownDivision = idx.divOf[team]!;
   const levelSettled = new Int8Array(n); // per team: +1 counts against the team when level, -1 doesn't, 0 unknown
@@ -227,7 +279,9 @@ export function exactSearch(
     blocking.fill(0);
     let any = false;
     const own = idx.divTeams[ownDivision]!.filter((i) => i !== team && canBeLevel(i));
+    const ownSettles = target !== 'playoffs' || nflWildCard;
     for (const x of own) {
+      if (!ownSettles) break;
       // Made: the team is never picked first from a set holding x. Missed: x is never picked first from one holding the team.
       if (make ? !allBehind([team], [x], [team, ...own]) : !allBehind([x], [team], [team, ...own])) {
         blocking[x] = 1;
@@ -237,7 +291,7 @@ export function exactSearch(
       any = true;
     }
     const done = any ? settled : undefined;
-    if (target === 'division' || teamConf.den === 0) return done;
+    if (target === 'division' || teamConf.den === 0 || !nflWildCard) return done;
     if (!make && own.some((i) => levelSettled[i] !== -1)) return done;
     // Conference record applies to a tie only if every club in it has conference games, so one that can be level
     // with the team and has none could skip the step in any tie, and nothing more is settled.

@@ -12,7 +12,7 @@ import { buildProblem, CLINCH_TARGETS, type ClinchTarget } from '../src/clinch/p
 import { branchAndBound } from '../src/clinch/solvers';
 import { NeedGames, type Projection, type TieContext, type TieResolver } from '../src/core/context';
 import { computeSeeding } from '../src/core/seeding';
-import { strengthOfVictory } from '../src/core/steps';
+import { strengthOfVictory, type Step } from '../src/core/steps';
 import { AWAY_WIN, HOME_WIN, TIE, type Outcome } from '../src/types';
 import { divisionalSeason, randomSeason, scenario } from './helpers';
 
@@ -113,10 +113,14 @@ const SEASONS = [
 // - division record compared before head-to-head is decided and equal: 18, 23, 99, 185, 200;
 // - another division's sure clubs settled without its other level clubs ranking behind them (make side): 34, 99;
 // - ... or ranking ahead of them (miss side): 61, 200, 221.
+// Three more for the division order's common games and conference record (D66), from a second sweep of 3000:
+// - common games skipped, compared after conference record, or passed before they're decided and equal: 1124, 1646,
+//   2610 (each on both the make and the miss side);
+// - common opponents taken from games already played rather than the schedule: 1124, 2610.
 // Four more have 40% of division games taken out, so some rivals meet once or never, and one has none, so no club
 // has a division record (sweeps of 1000 and 300 such found no mismatch).
 const DIVISIONAL = [
-  ...[3, 8, 18, 23, 34, 61, 99, 185, 200, 221].map((seed) => ({ seed, dropped: 0 })),
+  ...[3, 8, 18, 23, 34, 61, 99, 185, 200, 221, 1124, 1646, 2610].map((seed) => ({ seed, dropped: 0 })),
   ...[1, 2, 5, 7].map((seed) => ({ seed, dropped: 0.4 })),
   { seed: 9, dropped: 1 },
 ].map(({ seed, dropped }) => ({
@@ -259,6 +263,24 @@ describe('exact clinch search', () => {
     const a0 = idx.teamIndex.get('a0')!;
     expect(exactSearch(idx, baseline, rules, a0, 'division', 'clinched').found).toBe(true);
     expect(exactSearch(idx, baseline, rules, a0, 'division', 'eliminated').found).toBe(true);
+  });
+
+  it('settles division ties in the order the rules give', () => {
+    // Found in a review (D66): e1 and e2 split and have the same division record; e1 beat their one common opponent and
+    // e2 has the better conference record. The NFL's order (common games first) gives e1 the division. With conference
+    // record first e2 wins it, which a settlement in the NFL's order rather than the rules' got wrong.
+    const input = scenario(['e1>e2', 'e2>e1', 'e1>xe1', 'xe1>e2', 'n1>e1', 'e2>s1']);
+    const { idx, baseline, rules } = prepareSeason(input);
+    const swap = (steps: Step[]) => {
+      const common = steps.find((step) => step.id === 'common_games')!;
+      const conference = steps.find((step) => step.id === 'conference_record')!;
+      return steps.map((step) => (step === common ? conference : step === conference ? common : step));
+    };
+    const conferenceFirst: RulesModule = { ...rules, division: { ...rules.division, twoClub: swap(rules.division.twoClub), multiClub: swap(rules.division.multiClub) } };
+    const e2 = idx.teamIndex.get('e2')!;
+    // Every game is played, so a completion in which e2 wins the division is the season as it stands.
+    expect(exactSearch(idx, baseline, rules, e2, 'division', 'eliminated').found).toBe(false);
+    expect(exactSearch(idx, baseline, conferenceFirst, e2, 'division', 'eliminated').found).toBe(true);
   });
 
   it('decides every team and target once the season is over', () => {
