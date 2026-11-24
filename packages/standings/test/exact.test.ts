@@ -117,10 +117,12 @@ const SEASONS = [
 // - common games skipped, compared after conference record, or passed before they're decided and equal: 1124, 1646,
 //   2610 (each on both the make and the miss side);
 // - common opponents taken from games already played rather than the schedule: 1124, 2610.
+// Forced losses (D67), from a third sweep of 1000: forcing them for a playoff spot or in a miss search is caught by
+// every seed above; forcing them one point early by 185 (division) and 27 (top seed).
 // Four more have 40% of division games taken out, so some rivals meet once or never, and one has none, so no club
 // has a division record (sweeps of 1000 and 300 such found no mismatch).
 const DIVISIONAL = [
-  ...[3, 8, 18, 23, 34, 61, 99, 185, 200, 221, 1124, 1646, 2610].map((seed) => ({ seed, dropped: 0 })),
+  ...[3, 8, 18, 23, 27, 34, 61, 99, 185, 200, 221, 1124, 1646, 2610].map((seed) => ({ seed, dropped: 0 })),
   ...[1, 2, 5, 7].map((seed) => ({ seed, dropped: 0.4 })),
   { seed: 9, dropped: 1 },
 ].map(({ seed, dropped }) => ({
@@ -281,6 +283,14 @@ describe('exact clinch search', () => {
     // Every game is played, so a completion in which e2 wins the division is the season as it stands.
     expect(exactSearch(idx, baseline, rules, e2, 'division', 'eliminated').found).toBe(false);
     expect(exactSearch(idx, baseline, conferenceFirst, e2, 'division', 'eliminated').found).toBe(true);
+  });
+
+  it('keeps the restarts within their share of a node budget', () => {
+    // Found in a review (D67): the last restart took its whole Luby length past the restarts' third of the budget, so
+    // the search in its own order ran out before its proof (found null). Capped, it proves it in 2,641 nodes.
+    const { idx, baseline, rules } = prepareSeason(divisionalSeason(200169, 6, 12, 0.02, 0));
+    const n1 = idx.teamIndex.get('n1')!;
+    expect(exactSearch(idx, baseline, rules, n1, 'playoffs', 'eliminated', { maxNodes: 3024 }).found).toBe(false);
   });
 
   it('decides every team and target once the season is over', () => {

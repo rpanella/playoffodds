@@ -322,6 +322,38 @@ export function exactSearch(
     return any ? settled : undefined;
   };
 
+  // Forced losses (D67). In a make search for the division or the top seed, every rival must finish below the team, or
+  // level without being settled ahead of it: one above it, or settled ahead when level, is ahead of it in the division
+  // or is (or trails) a division winner ahead of it. A rival with no room left, one more point from that, loses every
+  // open game in every witness, so those games are played as losses at once; their opponents may then run out of room
+  // in turn. A rival already past it, or two without room meeting, leaves no witness. Returns null for that, else
+  // whether it forced any game (pushed on `forced`).
+  const forcesLosses = make && target !== 'playoffs' && games(team) > 0;
+  const noRoom = new Uint8Array(n);
+  const forceLosses = (forced: number[]): boolean | null => {
+    const tNum = s.pctNum(team);
+    const tG = games(team);
+    noRoom.fill(0);
+    for (const i of rivals) {
+      const limit = tNum * games(i);
+      const most = levelSettled[i] === 1 ? Math.ceil(limit / tG) - 1 : Math.floor(limit / tG);
+      if (s.pctNum(i) > most) return null;
+      if (s.pctNum(i) === most && left[i]! > 0) noRoom[i] = 1;
+    }
+    let progressed = false;
+    for (const i of rivals) {
+      if (!noRoom[i]) continue;
+      for (const g of idx.teamGames[i]!) {
+        if (s.result[g] !== UNPLAYED) continue;
+        if (noRoom[idx.home[g] === i ? idx.away[g]! : idx.home[g]!]) return null;
+        play(g, idx.home[g] === i ? AWAY_WIN : HOME_WIN);
+        forced.push(g);
+        progressed = true;
+      }
+    }
+    return progressed;
+  };
+
   let nodes = 0;
   let leaves = 0;
   let needs = 0;
@@ -329,13 +361,49 @@ export function exactSearch(
   // that, an undecided one is the search's choice. Each level can triple the work.
   const refineDepth = opts.refineDepth ?? 3;
   let refined = 0;
+  // A restart's node limit (below): past it the attempt gives up and the next begins.
+  const RESTART = Symbol('restart');
+  let attemptLimit = Infinity;
   const check = () => {
     if (++nodes > maxNodes || ((nodes & 63) === 0 && performance.now() > deadline)) throw TIMEOUT;
+    if (nodes > attemptLimit) throw RESTART;
   };
 
   // Ties last: they rarely produce a witness the other two results don't.
   const HOME_FIRST: readonly Outcome[] = [HOME_WIN, AWAY_WIN, TIE];
   const AWAY_FIRST: readonly Outcome[] = [AWAY_WIN, HOME_WIN, TIE];
+  const TIE_HOME_FIRST: readonly Outcome[] = [TIE, HOME_WIN, AWAY_WIN];
+  const TIE_AWAY_FIRST: readonly Outcome[] = [TIE, AWAY_WIN, HOME_WIN];
+
+  // A restart's perturbed order (D67): noise added to each club's and game's branching score, clubs whose first
+  // result is flipped, and whether games between two level clubs try a tie first. All zero in the search's own order.
+  const clubNoise = new Int32Array(n);
+  const gameNoise = new Int32Array(idx.gameIds.length);
+  const flipped = new Uint8Array(n);
+  let tiesFirst = false;
+  // Deterministic per question (mulberry32), so a node budget gives the same answer on any machine.
+  let seed = (Math.imul(team + 1, 2654435761) ^ Math.imul(open + 1, 2246822519) ^ (make ? 0x9e3779b9 : 0x85ebca6b)) >>> 0;
+  const random = () => {
+    seed = (seed + 0x6d2b79f5) >>> 0;
+    let z = seed;
+    z = Math.imul(z ^ (z >>> 15), z | 1);
+    z ^= z + Math.imul(z ^ (z >>> 7), z | 61);
+    return ((z ^ (z >>> 14)) >>> 0) / 4294967296;
+  };
+  const perturb = (attempt: number) => {
+    for (let i = 0; i < n; i++) {
+      clubNoise[i] = Math.floor((random() - 0.5) * 4000);
+      flipped[i] = random() < 0.45 ? 1 : 0;
+    }
+    for (let g = 0; g < gameNoise.length; g++) gameNoise[g] = Math.floor((random() - 0.5) * 200);
+    tiesFirst = attempt % 4 === 3;
+  };
+  const ownOrder = () => {
+    clubNoise.fill(0);
+    gameNoise.fill(0);
+    flipped.fill(0);
+    tiesFirst = false;
+  };
 
   // The next game to branch on: games of clubs that can still finish level with the team, two such clubs first, then
   // the clubs with the fewest games left (on hard 2020–2023 proofs this took ~10% fewer nodes than the alternatives).
@@ -354,15 +422,17 @@ export function exactSearch(
       // Some final record of i is level with some final record of the team.
       if (left[i]! > 0 && hi * tG >= tLo * games(i) && lo * tG <= tHi * games(i)) weight[i] = 1;
     }
+    // Any open game of a level club is picked before judging, whatever a restart's noise does to its score.
     let best = -1;
-    let bestScore = 0;
+    let bestScore = -Infinity;
     for (let i = 0; i < s.n; i++) {
       if (!weight[i]) continue;
       for (const g of idx.teamGames[i]!) {
         if (s.result[g] !== UNPLAYED) continue;
         const h = idx.home[g]!;
         const a = idx.away[g]!;
-        const score = (blocking[h]! + blocking[a]!) * 4096 + (weight[h]! + weight[a]!) * 64 - left[h]! - left[a]!;
+        const score =
+          (blocking[h]! + blocking[a]!) * 4096 + (weight[h]! + weight[a]!) * 64 - left[h]! - left[a]! + clubNoise[h]! + clubNoise[a]! + gameNoise[g]!;
         if (score > bestScore) {
           bestScore = score;
           best = g;
@@ -380,16 +450,22 @@ export function exactSearch(
   // it. Against a club that can't: the one that can loses for a make and wins for a miss. On every 2020–2025
   // search from week 9 on, this took about 20% less time than home team first, with no answer changed.
   const concentrate = make === (target === 'playoffs');
+  // A restart flips the choice for some clubs, and may try a tie first between two level clubs.
   const firstTry = (g: number): readonly Outcome[] => {
     const h = idx.home[g]!;
     const a = idx.away[g]!;
+    let homeFirst: boolean;
     if (weight[h] && weight[a]) {
       const ph = s.pctNum(h) * games(a);
       const pa = s.pctNum(a) * games(h);
-      return (concentrate ? ph >= pa : ph <= pa) ? HOME_FIRST : AWAY_FIRST;
+      homeFirst = (concentrate ? ph >= pa : ph <= pa) !== !!(flipped[h]! ^ flipped[a]!);
+      if (tiesFirst) return homeFirst ? TIE_HOME_FIRST : TIE_AWAY_FIRST;
+    } else if (!weight[h] && !weight[a]) {
+      homeFirst = true;
+    } else {
+      homeFirst = (!!weight[h] !== make) !== !!flipped[weight[h] ? h : a];
     }
-    if (!weight[h] && !weight[a]) return HOME_FIRST;
-    return !!weight[h] !== make ? HOME_FIRST : AWAY_FIRST;
+    return homeFirst ? HOME_FIRST : AWAY_FIRST;
   };
   // For a game of a club blocking a settlement, the results that settle the fewest ties against a witness first (in a
   // make search, clubs settled ahead of the team; in a miss search, behind it), keeping `firstTry`'s order otherwise.
@@ -450,14 +526,26 @@ export function exactSearch(
 
   const search = (): boolean => {
     check();
-    if (branchAndBound(buildProblem(idx, s, rules, team, target, question, false, 'search', settleTies()), deadline).found === false) return false;
-    if (branchAndBound(buildProblem(idx, s, rules, team, target, question, false, 'other'), deadline).found === true) {
-      if (opts.witness) name();
-      return true;
+    const forced: number[] = [];
+    try {
+      let ties = settleTies();
+      for (let progressed = forcesLosses; progressed; ) {
+        const r = forceLosses(forced);
+        if (r === null) return false;
+        progressed = r;
+        if (r) ties = settleTies();
+      }
+      if (branchAndBound(buildProblem(idx, s, rules, team, target, question, false, 'search', ties), deadline).found === false) return false;
+      if (branchAndBound(buildProblem(idx, s, rules, team, target, question, false, 'other'), deadline).found === true) {
+        if (opts.witness) name();
+        return true;
+      }
+      const g = pick();
+      if (g >= 0) return branch(g, tryOrder(g));
+      return judge();
+    } finally {
+      for (let k = forced.length - 1; k >= 0; k--) undo(forced[k]!);
     }
-    const g = pick();
-    if (g >= 0) return branch(g, tryOrder(g));
-    return judge();
   };
 
   const branch = (g: number, outcomes: readonly Outcome[] = HOME_FIRST): boolean => {
@@ -557,8 +645,33 @@ export function exactSearch(
     }
   };
 
+  // Restarts (D67). A fixed branching order can spend minutes in a subtree without a witness that another order
+  // leaves at once. So the search runs 200 nodes in its own order, then up to 16 attempts in perturbed orders with
+  // node limits in the Luby pattern (4,000 nodes in all, a third of a node budget at most), then in its own order to
+  // the end. An attempt that ends within its limit is the answer, witness or proof: every order tries every result of
+  // every game it branches on. Tiny node budgets skip the restarts.
+  const LUBY = [100, 100, 200, 100, 100, 200, 400, 100, 100, 200, 100, 100, 200, 400, 800, 800];
+  const attempt = (limit: number): boolean | undefined => {
+    attemptLimit = limit;
+    try {
+      return search();
+    } catch (e) {
+      if (e === RESTART) return undefined;
+      throw e;
+    }
+  };
   try {
-    const found = search();
+    let found: boolean | undefined;
+    if (maxNodes > 1000) {
+      found = attempt(200);
+      const restartNodes = Math.min(4000, Math.floor(maxNodes / 3));
+      for (let k = 0; found === undefined && k < LUBY.length && nodes < restartNodes; k++) {
+        perturb(k);
+        found = attempt(Math.min(nodes + LUBY[k]!, restartNodes));
+      }
+      ownOrder();
+    }
+    found ??= attempt(Infinity)!;
     return { found, nodes, leaves, needs, ...(found ? { witness, unverified } : {}) };
   } catch (e) {
     if (e === TIMEOUT) return { found: null, nodes, leaves, needs };
