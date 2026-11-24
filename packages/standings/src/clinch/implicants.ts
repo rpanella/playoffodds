@@ -52,3 +52,49 @@ export function primeImplicants(cubes: readonly Cube[], limit = 2000, deadline =
   }
   return list;
 }
+
+/** Whether some result combination is in both `a` and `b`. */
+export function meets(a: Cube, b: Cube): boolean {
+  for (let v = 0; v < a.length; v++) if ((a[v]! & b[v]!) === 0) return false;
+  return true;
+}
+
+/**
+ * Whether every combination in `c` is in some cube of `cubes`, splitting `c` game by game where no single cube holds
+ * it. Past `budget.steps` splits it answers false, which only ever keeps a cube that could have gone.
+ */
+function coveredBy(c: Cube, cubes: readonly Cube[], budget: { steps: number }): boolean {
+  const meeting = cubes.filter((x) => meets(x, c));
+  if (meeting.length === 0) return false;
+  if (meeting.some((x) => covers(x, c))) return true;
+  if (--budget.steps < 0) return false;
+  // Split on a game where the first cube meeting `c` allows fewer results than `c` does.
+  const x = meeting[0]!;
+  let v = 0;
+  while ((c[v]! & ~x[v]!) === 0) v++;
+  for (const bit of [1, 2, 4]) {
+    if ((c[v]! & bit) === 0) continue;
+    const part = Uint8Array.from(c);
+    part[v] = bit;
+    if (!coveredBy(part, meeting, budget)) return false;
+  }
+  return true;
+}
+
+/**
+ * The cubes less those the others cover between them, so every combination stays covered and no cube left can go
+ * (D70). Cubes with more games set go first, then those holding fewer combinations, so the list keeps the shorter
+ * ways. That is a minimal list, though not always the smallest: a different choice could occasionally drop one
+ * more. Returns the cubes kept in their original order.
+ */
+export function irredundant(cubes: readonly Cube[], steps = 100_000): Cube[] {
+  const set = (c: Cube) => c.reduce((n, m) => n + (m === ANY ? 0 : 1), 0);
+  const combos = (c: Cube) => c.reduce((n, m) => n * ((m & 1) + ((m >> 1) & 1) + ((m >> 2) & 1)), 1);
+  const kept = new Set(cubes);
+  const budget = { steps };
+  for (const c of [...cubes].sort((a, b) => set(b) - set(a) || combos(a) - combos(b))) {
+    const rest = [...kept].filter((x) => x !== c);
+    if (coveredBy(c, rest, budget)) kept.delete(c);
+  }
+  return cubes.filter((c) => kept.has(c));
+}

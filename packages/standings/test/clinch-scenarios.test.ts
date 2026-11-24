@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { computeClinch, computeScenarios, InputError, prepareSeason, SeasonState, weekOf, type Scenario, type StandingsInput } from '../src';
-import { ANY, covers, primeImplicants, type Cube } from '../src/clinch/implicants';
+import { ANY, covers, irredundant, primeImplicants, type Cube } from '../src/clinch/implicants';
 import { CLINCH_TARGETS, type ClinchTarget } from '../src/clinch/problem';
 import type { TieResolver } from '../src/core/context';
 import { computeSeeding } from '../src/core/seeding';
@@ -155,6 +155,11 @@ describe('clinching scenarios', () => {
       }
       for (let combo = 0; combo < o.combos; combo++) {
         if (decides(combo)) expect(cubes.some((c) => inCube(c, combo)), `${label}: combination ${combo} not covered`).toBe(true);
+      }
+      // Minimal (D70): each alternative holds a combination no other one does.
+      for (const [k, c] of cubes.entries()) {
+        const own = [...Array(o.combos).keys()].some((combo) => inCube(c, combo) && !cubes.some((d, j) => j !== k && inCube(d, combo)));
+        expect(own, `${label}: alternative ${k} is covered by the others`).toBe(true);
       }
       // Each condition's wording matches its results.
       for (const cond of sc.alternatives.flat()) {
@@ -316,5 +321,34 @@ describe('prime implicants', () => {
       const key = (c: Cube) => c.join(',');
       expect(new Set(primeImplicants(minterms)!.map(key)), `trial ${trial}`).toEqual(new Set(primes.map(key)));
     }
+  });
+
+  it('leave out the ones the others cover, keeping every combination covered', () => {
+    // D70: the overlap of two ways (the 2026 Cardinals' third prime implicant) goes; a way only it covers stays.
+    let r = 7;
+    const rand = () => ((r = (Math.imul(r, 1103515245) + 12345) >>> 0) / 2 ** 32);
+    let dropped = 0;
+    for (let trial = 0; trial < 300; trial++) {
+      const n = 1 + (trial % 4);
+      const size = 3 ** n;
+      const p = rand();
+      const f = Array.from({ length: size }, () => rand() < p);
+      const minterms: Cube[] = [];
+      for (let k = 0; k < size; k++) if (f[k]) minterms.push(Uint8Array.from({ length: n }, (_, v) => 1 << (Math.floor(k / 3 ** v) % 3)));
+      const primes = primeImplicants(minterms)!;
+      const kept = irredundant(primes);
+      dropped += primes.length - kept.length;
+      for (let k = 0; k < size; k++) expect(kept.some((c) => inCube(c, k)), `trial ${trial}: combination ${k}`).toBe(f[k]);
+      for (const [i, c] of kept.entries()) {
+        const own = [...Array(size).keys()].some((k) => inCube(c, k) && !kept.some((d, j) => j !== i && inCube(d, k)));
+        expect(own, `trial ${trial}: cube ${i} covered by the others`).toBe(true);
+      }
+    }
+    expect(dropped).toBeGreaterThan(50);
+    // The Cardinals' three ways over (SEA–SF, LAR–GB, DET–CHI), from the first club's side: 1 win, 2 loss, 4 tie.
+    const way1 = Uint8Array.from([1 | 4, 1, 4]);
+    const way2 = Uint8Array.from([1, 4, 1 | 4]);
+    const overlap = Uint8Array.from([1, 1 | 4, 4]);
+    expect(irredundant([way1, way2, overlap])).toEqual([way1, way2]);
   });
 });

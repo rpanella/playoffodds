@@ -4,21 +4,27 @@
 // clinches the target (or is eliminated from it) whatever happens afterwards: a list of alternatives, each a set of
 // game results that together decide it, whatever the week's other games and every later game do. Each alternative
 // is minimal (widening or dropping any of its conditions would no longer decide it), and together they cover every
-// way it can happen this week. The list says when it isn't complete (time ran out, or it would be too long); every
-// alternative listed still decides it. Once a week is down to its last game or two, "this week" is the next one,
-// with those games among its conditions.
+// way it can happen this week, none of them covered by the others (D70). The list says when it isn't complete (time
+// ran out, or it would be too long); every alternative listed still decides it. Once a week is down to its last game
+// or two, "this week" is the next one, with those games among its conditions.
 //
 // The week's results are split into cubes: some games' results set, the rest open. A cube is kept when the exact
 // search (exact.ts) finds no completion of everything still open in which the team misses the target (makes it,
-// for elimination): every result combination in it clinches. A cube is dropped when no combination in it can: a
-// witness, some completion of the later games in which the team misses, is shown to beat every combination of the
-// cube's open games (the opposite search finds none in which the team is sure to make it). Witnesses found in one
-// cube are tried first in the next; most cubes are settled that way, without a search of their own. Any other
-// cube splits on one of its open games: the team's own first, then games of clubs that can still finish level with
-// it. Cubes are taken fewest games first, so if time runs out the simplest alternatives are already found. A cube
-// kept is widened first: each condition it can do without, as an exact search on the wider cube shows, is dropped
-// (D65), and a cube inside one kept needs no search. The kept cubes are then merged into their prime implicants
-// (implicants.ts): the alternatives.
+// for elimination): every result combination in it clinches. A cube is dropped when no combination in it can: on
+// points alone, or because a witness, some completion of the later games in which the team misses, is shown to beat
+// every combination of the cube's open games (the opposite search finds none in which the team is sure to make it).
+// Witnesses found in one cube are tried first in the next. Any other cube splits on one of its open games: the
+// team's own first, then games of clubs that can still finish level with it. A cube kept is widened first: each
+// condition it can do without, as an exact search on the wider cube shows, is dropped (D65), and a cube inside one
+// kept needs no search.
+//
+// Regions learned (D70). Every cube dropped, and every witness found, is widened the same way into a region of this
+// week's results where nothing decides it (each game a set of results, or any), checked by the same searches. A cube
+// inside a region is dropped without a search; one that a region covers but for one game with one result outside it
+// is narrowed to that result; one that meets a region splits on a game of it, the results outside it first. So the
+// search learns which games matter from the witnesses it finds, and cubes are taken depth first, so what it learns in
+// one cube prunes the cubes next to it before they're split. The kept cubes are then merged into their prime
+// implicants (implicants.ts), and those the others cover are left out: the alternatives.
 //
 // A team's lists share what they find, since the targets nest (as in compute.ts): a division title clinches a
 // playoff spot, and a playoff elimination is a division and top-seed elimination. So a cube kept for a stronger
@@ -39,7 +45,7 @@ import { AWAY_WIN, HOME_WIN, TIE, UNPLAYED, type Outcome, type StandingsInput } 
 import { STANDINGS_VERSION } from '../version';
 import type { ClinchState } from './compute';
 import { exactSearch, type ExactResult } from './exact';
-import { ANY, primeImplicants, type Cube } from './implicants';
+import { ANY, covers, irredundant, meets, primeImplicants, type Cube } from './implicants';
 import { buildProblem, type ClinchQuestion, type ClinchTarget } from './problem';
 import { branchAndBound } from './solvers';
 
@@ -106,8 +112,11 @@ export interface ScenariosOutput {
   runtime_ms: number;
 }
 
-/** The searches behind a list: points-only rule-outs, exact searches on a cube, witnesses reused, and kept cubes widened. */
-type SearchKind = 'out_of_reach' | 'decide' | 'rule_out' | 'transfer' | 'widen';
+/**
+ * The searches behind a list: points-only rule-outs, exact searches on a cube, witnesses reused, kept cubes widened,
+ * and regions learned (D70).
+ */
+type SearchKind = 'out_of_reach' | 'decide' | 'rule_out' | 'transfer' | 'widen' | 'learn';
 
 export interface ScenarioOptions {
   /**
@@ -172,8 +181,8 @@ const CARRY_GAMES = 2;
  * otherwise the result.
  */
 class Explorer {
-  private queue: Int8Array[] = [];
-  private head = 0;
+  /** Cubes to examine, the last pushed first (depth first, D70). */
+  private stack: Int8Array[] = [];
   /** Cubes whose search ran out of time, for a longer one. */
   private later: Int8Array[] = [];
   private laterMs = 0;
@@ -188,7 +197,9 @@ class Explorer {
    * witness found here is one for them (see the header).
    */
   stronger: Explorer[] = [];
-  readonly searches: Record<SearchKind, [number, number]> = { out_of_reach: [0, 0], decide: [0, 0], rule_out: [0, 0], transfer: [0, 0], widen: [0, 0] };
+  readonly searches: Record<SearchKind, [number, number]> = { out_of_reach: [0, 0], decide: [0, 0], rule_out: [0, 0], transfer: [0, 0], widen: [0, 0], learn: [0, 0] };
+  /** Regions of this week's results where nothing decides it (each game a mask of results, `ANY` for any), learned. */
+  private readonly regions: Cube[] = [];
   private readonly witnesses: Int8Array[] = [];
   /** This week's results of verified witnesses: combinations known not to decide it. */
   private readonly points: Int8Array[] = [];
@@ -204,7 +215,7 @@ class Explorer {
     readonly target: ClinchTarget,
     readonly outcome: ScenarioOutcome,
   ) {
-    this.queue.push(new Int8Array(ctx.week.length));
+    this.stack.push(new Int8Array(ctx.week.length));
     this.question = outcome === 'clinch' ? 'clinched' : 'eliminated';
     this.opposite = outcome === 'clinch' ? 'eliminated' : 'clinched';
     this.s = new SeasonState(ctx.idx);
@@ -220,7 +231,7 @@ class Explorer {
 
   /** Cubes left to examine. */
   get pending(): boolean {
-    return this.head < this.queue.length || this.later.length > 0;
+    return this.stack.length > 0 || this.later.length > 0;
   }
 
   /**
@@ -239,23 +250,18 @@ class Explorer {
 
   private runUntil(end: number, searchMs: number, opts: { retryLater?: boolean; maxCubes?: number }): void {
     if (this.later.length > 0 && searchMs > this.laterMs) {
-      this.queue = [...this.later, ...this.queue.slice(this.head)];
-      this.head = 0;
+      // Their turn next, the first to run out first.
+      this.stack.push(...this.later.reverse());
       this.later = [];
     }
-    while (this.head < this.queue.length && this.cubes < (opts.maxCubes ?? Infinity) && performance.now() < end) {
-      const cube = this.queue[this.head++]!;
-      if (this.head > 4096 && this.head * 2 > this.queue.length) {
-        this.queue = this.queue.slice(this.head);
-        this.head = 0;
-      }
+    while (this.stack.length > 0 && this.cubes < (opts.maxCubes ?? Infinity) && performance.now() < end) {
+      const cube = this.stack.pop()!;
       this.cubes++;
       this.examine(cube, end, searchMs, opts.retryLater ?? false);
-      if (this.queue.length - this.head > MAX_QUEUE) {
+      if (this.stack.length > MAX_QUEUE) {
         // Too many ways to list: keep what was found.
         this.unknown = true;
-        this.queue = [];
-        this.head = 0;
+        this.stack = [];
         this.later = [];
         return;
       }
@@ -263,61 +269,298 @@ class Explorer {
   }
 
   private examine(cube: Int8Array, end: number, searchMs: number, retryLater: boolean): void {
-    // Inside a cube this list keeps already: widened, a kept cube reaches across cubes split off elsewhere.
-    if (this.kept.some((k) => within(cube, k))) return;
-    // Inside a cube a stronger list kept: every combination in it decides this one too, so that cube is kept here,
-    // widened for this list.
-    const wider = this.stronger.flatMap((e) => e.kept).find((k) => within(cube, k));
-    if (wider !== undefined) {
-      this.borrowed++;
-      this.kept.push(this.widen(wider, end, searchMs));
-      return;
-    }
-
     const deadline = Math.min(end, performance.now() + searchMs);
     const { week } = this.ctx;
     const s = this.s;
-    s.copyFrom(this.ctx.baseline);
-    cube.forEach((o, v) => {
-      if (o !== 0) s.apply(week[v]!, o as Outcome);
-    });
-
-    if (this.outOfReach(cube, deadline)) return;
-    // A combination known not to decide it rules the cube out of being kept, so it needs no search of its own.
-    let inside = this.points.some((p) => cube.every((o, v) => o === 0 || o === p[v]));
-    if (this.ruledOut(deadline, searchMs)) return;
-    if (!inside) inside = this.transfer(deadline, searchMs);
-    if (!inside) {
-      const r = this.decide(deadline);
-      if (r.found === false) {
-        this.kept.push(this.widen(cube, end, searchMs));
+    // A region learned on the way may narrow the cube, or drop it, so this repeats until the cube is settled or split.
+    for (;;) {
+      const region = this.narrow(cube);
+      if (region === 'inside') return;
+      // Inside a cube this list keeps already: widened, a kept cube reaches across cubes split off elsewhere.
+      if (this.kept.some((k) => within(cube, k))) return;
+      // Inside a cube a stronger list kept: every combination in it decides this one too, so that cube is kept here,
+      // widened for this list.
+      const wider = this.stronger.flatMap((e) => e.kept).find((k) => within(cube, k));
+      if (wider !== undefined) {
+        this.borrowed++;
+        this.kept.push(this.widen(wider, end, searchMs));
         return;
       }
-      if (r.found === null) {
-        if (retryLater) {
-          this.laterMs = searchMs;
-          this.later.push(cube);
+
+      s.copyFrom(this.ctx.baseline);
+      cube.forEach((o, v) => {
+        if (o !== 0) s.apply(week[v]!, o as Outcome);
+      });
+
+      if (this.outOfReach(cube, deadline)) {
+        this.learn(this.widenOutOfReach(cube, deadline));
+        return;
+      }
+      // A region it meets: the games that matter, so it splits on one of them without a search.
+      if (region !== null) {
+        this.splitOn(cube, region);
+        return;
+      }
+      const ruler = this.ruledOut(deadline, searchMs);
+      if (ruler !== null) {
+        this.learn(this.widenRuledOut(cube, ruler, deadline, searchMs));
+        return;
+      }
+      // A combination known not to decide it rules the cube out of being kept, so it needs no search of its own.
+      const inside = this.points.some((p) => cube.every((o, v) => o === 0 || o === p[v]));
+      let witness = inside ? null : this.transfer(deadline, searchMs);
+      if (!inside && witness === null) {
+        const r = this.decide(deadline);
+        if (r.found === false) {
+          this.kept.push(this.widen(cube, end, searchMs));
           return;
         }
-      } else {
+        if (r.found === null) {
+          if (retryLater) {
+            this.laterMs = searchMs;
+            this.later.push(cube);
+            return;
+          }
+          this.split(cube, false);
+          return;
+        }
         this.remember(r.witness!, !r.unverified);
-        inside = !r.unverified;
-        if (this.ruledOutBy(r.witness!, deadline, searchMs)) return;
+        if (r.unverified) {
+          if (this.ruledOutBy(r.witness!, deadline, searchMs)) return;
+          this.split(cube, false);
+          return;
+        }
+        witness = r.witness!;
       }
+      if (witness !== null) {
+        // The combination it found doesn't decide it: widened into a region, which narrows or splits the cube.
+        const learned = this.regionOf(witness, deadline, searchMs);
+        if (learned !== null) {
+          this.learn(learned);
+          continue;
+        }
+        if (this.ruledOutBy(witness, deadline, searchMs)) return;
+      }
+      this.split(cube, true);
+      return;
     }
+  }
 
-    // Split on the next game.
+  /** Splits the cube on the next game, its results examined in `order`. */
+  private split(cube: Int8Array, inside: boolean): void {
     const v = this.next(cube);
     if (v < 0) {
       // Every game set and not decided, unless only an unverified witness says so.
       if (!inside) this.unknown = true;
       return;
     }
-    for (const o of this.order(week[v]!)) {
+    // Pushed in reverse, so the first to examine is on top.
+    for (const o of this.order(this.ctx.week[v]!).reverse()) {
       const child = Int8Array.from(cube);
       child[v] = o;
-      this.queue.push(child);
+      this.stack.push(child);
     }
+  }
+
+  /**
+   * Narrows the cube by the regions learned (D70): a region covering all of it drops it ('inside'); one covering it
+   * but for one open game, where a single result lies outside the region, sets that game to that result, since the
+   * others hold nothing that decides it. Returns the region meeting the cube on the fewest open games, if any.
+   */
+  private narrow(cube: Int8Array): 'inside' | Cube | null {
+    for (;;) {
+      let best: Cube | null = null;
+      let bestOpen = Infinity;
+      let narrowed = false;
+      for (const m of this.regions) {
+        let open = 0;
+        let last = -1;
+        let meets = true;
+        for (let v = 0; v < m.length && meets; v++) {
+          if (m[v] === ANY) continue;
+          if (cube[v] === 0) {
+            open++;
+            last = v;
+          } else if ((m[v]! & (1 << (cube[v]! - 1))) === 0) meets = false;
+        }
+        if (!meets) continue;
+        if (open === 0) return 'inside';
+        const outside = ANY & ~m[last]!;
+        if (open === 1 && (outside & (outside - 1)) === 0) {
+          cube[last] = outside === 1 ? HOME_WIN : outside === 2 ? AWAY_WIN : TIE;
+          narrowed = true;
+          break;
+        }
+        if (open < bestOpen) {
+          bestOpen = open;
+          best = m;
+        }
+      }
+      if (!narrowed) return best;
+    }
+  }
+
+  /**
+   * Splits the cube on the open game of `region` that matters most, the results outside the region examined first:
+   * the cubes inside it on that game still meet it, and are narrowed or split on its other games in turn.
+   */
+  private splitOn(cube: Int8Array, region: Cube): void {
+    let v = -1;
+    let best = -1;
+    for (let u = 0; u < region.length; u++) {
+      if (cube[u] !== 0 || region[u] === ANY) continue;
+      const w = this.weight(u);
+      if (w > best) {
+        best = w;
+        v = u;
+      }
+    }
+    const order = this.order(this.ctx.week[v]!);
+    const inRegion = (o: Outcome) => (region[v]! & (1 << (o - 1))) !== 0;
+    // Pushed in reverse, so the first to examine is on top.
+    for (const o of [...order.filter((o) => !inRegion(o)), ...order.filter(inRegion)].reverse()) {
+      const child = Int8Array.from(cube);
+      child[v] = o;
+      this.stack.push(child);
+    }
+  }
+
+  /** Keeps a region here and in the stronger lists: what decides none of this list decides none of theirs. */
+  private learn(region: Cube): void {
+    this.keepRegion(region);
+    for (const e of this.stronger) e.keepRegion(region);
+  }
+
+  private keepRegion(region: Cube): void {
+    if (this.regions.some((m) => covers(m, region))) return;
+    for (let i = this.regions.length - 1; i >= 0; i--) if (covers(region, this.regions[i]!)) this.regions.splice(i, 1);
+    this.regions.push(region);
+  }
+
+  /**
+   * A region around `witness`'s results this week where nothing decides it, with its later games: each game it can
+   * do without dropped (out-of-conference games, then other games of clubs that can't be level, together, then one at
+   * a time, the least important first), and then up to two games widened to a second result, ties tried first. Each
+   * step is checked with `witness`'s later games: the opposite search, over the region's open games, finds none where
+   * the team is sure of it (as for `ruledOutBy`), and a game with two results is checked once for each. Null if even
+   * the witness's own results can't be checked in time.
+   */
+  private regionOf(witness: Int8Array, deadline: number, searchMs: number): Cube | null {
+    const { week, inWeek, baseline } = this.ctx;
+    const region = Uint8Array.from(week, (g) => 1 << (witness[g]! - 1));
+    const end = Math.min(deadline, performance.now() + searchMs / 2);
+    const holds = (m: Cube): boolean => {
+      const two = [...m.keys()].filter((v) => m[v] !== ANY && (m[v]! & (m[v]! - 1)) !== 0);
+      for (let pick = 0; pick < 1 << two.length; pick++) {
+        const k = this.k;
+        k.copyFrom(baseline);
+        for (let g = 0; g < witness.length; g++) if (k.result[g] === UNPLAYED && !inWeek[g]) k.apply(g, witness[g] as Outcome);
+        m.forEach((bits, v) => {
+          if (bits === ANY) return;
+          // A game with two results: the lower one, or the higher one where `pick` says so.
+          const j = two.indexOf(v);
+          const low = bits & -bits;
+          const bit = j >= 0 && (pick >> j) & 1 ? bits & ~low : low;
+          k.apply(week[v]!, (bit === 1 ? HOME_WIN : bit === 2 ? AWAY_WIN : TIE) as Outcome);
+        });
+        const dl = Math.min(end, performance.now() + searchMs / 10);
+        if (this.search('learn', k, this.opposite, { deadline: dl, allTies: true }).found !== false) return false;
+      }
+      return true;
+    };
+    const weights = week.map((_, v) => this.weight(v));
+    let checked = false;
+    for (const most of [0, 1]) {
+      const fewer = Uint8Array.from(region, (bits, v) => (weights[v]! <= most ? ANY : bits));
+      if (fewer.some((bits, v) => bits !== region[v]) && performance.now() < end && holds(fewer)) {
+        region.set(fewer);
+        checked = true;
+      }
+    }
+    const order = [...region.keys()].filter((v) => region[v] !== ANY).sort((x, y) => weights[x]! - weights[y]! || y - x);
+    for (const v of order) {
+      if (performance.now() >= end) break;
+      const bits = region[v]!;
+      region[v] = ANY;
+      if (holds(region)) checked = true;
+      else region[v] = bits;
+    }
+    if (!checked && (performance.now() >= end || !holds(region))) return null;
+    let widened = 0;
+    for (const v of [...region.keys()].filter((v) => region[v] !== ANY).sort((x, y) => weights[y]! - weights[x]! || x - y)) {
+      if (widened === 2 || performance.now() >= end) break;
+      for (const bit of [4, 1, 2]) {
+        if ((region[v]! & bit) !== 0) continue;
+        // Only the new result needs checking: the rest of the region already holds.
+        const slice = Uint8Array.from(region);
+        slice[v] = bit;
+        if (holds(slice)) {
+          region[v] = region[v]! | bit;
+          widened++;
+          break;
+        }
+      }
+    }
+    return region;
+  }
+
+  /**
+   * The cube, out of reach on points (`outOfReach`), widened into a region: each game it sets dropped where it stays
+   * out of reach, the least important first, and a last single game widened to a second result if it can be.
+   */
+  private widenOutOfReach(cube: Int8Array, deadline: number): Cube {
+    const { week } = this.ctx;
+    const wide = Int8Array.from(cube);
+    const weights = new Map([...cube.keys()].filter((v) => cube[v] !== 0).map((v) => [v, this.weight(v)]));
+    const outOfReach = (c: Int8Array) => {
+      this.s.copyFrom(this.ctx.baseline);
+      c.forEach((o, v) => {
+        if (o !== 0) this.s.apply(week[v]!, o as Outcome);
+      });
+      return this.outOfReach(c, deadline);
+    };
+    for (const v of [...weights.keys()].sort((x, y) => weights.get(x)! - weights.get(y)! || y - x)) {
+      if (performance.now() >= deadline) break;
+      const result = wide[v]!;
+      wide[v] = 0;
+      if (!outOfReach(wide)) wide[v] = result;
+    }
+    const region = toMask(wide);
+    const set = [...wide.keys()].filter((v) => wide[v] !== 0);
+    if (set.length === 1 && performance.now() < deadline) {
+      const v = set[0]!;
+      for (const o of [TIE, HOME_WIN, AWAY_WIN] as const) {
+        if ((region[v]! & (1 << (o - 1))) !== 0) continue;
+        wide[v] = o;
+        if (outOfReach(wide)) {
+          region[v] = region[v]! | (1 << (o - 1));
+          break;
+        }
+      }
+    }
+    return region;
+  }
+
+  /** The cube, ruled out by `witness` (`ruledOutBy`), widened into a region: each game it sets dropped where it stays ruled out. */
+  private widenRuledOut(cube: Int8Array, witness: Int8Array, deadline: number, searchMs: number): Cube {
+    const { week, inWeek } = this.ctx;
+    const wide = Int8Array.from(cube);
+    const weights = new Map([...cube.keys()].filter((v) => cube[v] !== 0).map((v) => [v, this.weight(v)]));
+    const end = Math.min(deadline, performance.now() + searchMs / 4);
+    for (const v of [...weights.keys()].sort((x, y) => weights.get(x)! - weights.get(y)! || y - x)) {
+      if (performance.now() >= end) break;
+      const result = wide[v]!;
+      wide[v] = 0;
+      const k = this.k;
+      k.copyFrom(this.ctx.baseline);
+      for (let g = 0; g < witness.length; g++) if (k.result[g] === UNPLAYED && !inWeek[g]) k.apply(g, witness[g] as Outcome);
+      wide.forEach((o, u) => {
+        if (o !== 0) k.apply(week[u]!, o as Outcome);
+      });
+      const dl = Math.min(end, performance.now() + searchMs / 10);
+      if (this.search('learn', k, this.opposite, { deadline: dl, allTies: true }).found !== false) wide[v] = result;
+    }
+    return toMask(wide);
   }
 
   private search(kind: Exclude<SearchKind, 'out_of_reach'>, s: SeasonState, question: ClinchQuestion, opts: Parameters<typeof exactSearch>[6]): ExactResult {
@@ -386,8 +629,9 @@ class Explorer {
       if (performance.now() >= deadline) break;
       const result = wide[v]!;
       wide[v] = 0;
-      // A combination known not to decide it rules the wider cube out without a search.
-      if (this.points.some((p) => within(p, wide)) || !this.decidesAll(wide, deadline, searchMs)) wide[v] = result;
+      // A combination known not to decide it, or a region learned, rules the wider cube out without a search.
+      const blocked = this.points.some((p) => within(p, wide)) || this.regions.some((m) => meets(m, toMask(wide)));
+      if (blocked || !this.decidesAll(wide, deadline, searchMs)) wide[v] = result;
     }
     return wide;
   }
@@ -428,15 +672,16 @@ class Explorer {
     return k;
   }
 
-  /** Whether some kept witness beats every combination of the cube's open games (moved to the front if so). */
-  private ruledOut(deadline: number, searchMs: number): boolean {
+  /** A kept witness that beats every combination of the cube's open games (moved to the front), or null. */
+  private ruledOut(deadline: number, searchMs: number): Int8Array | null {
     for (let i = 0; i < Math.min(WITNESSES_TRIED, this.witnesses.length); i++) {
-      if (this.ruledOutBy(this.witnesses[i]!, deadline, searchMs)) {
+      const witness = this.witnesses[i]!;
+      if (this.ruledOutBy(witness, deadline, searchMs)) {
         this.witnesses.unshift(...this.witnesses.splice(i, 1));
-        return true;
+        return witness;
       }
     }
-    return false;
+    return null;
   }
 
   /**
@@ -450,20 +695,20 @@ class Explorer {
   }
 
   /**
-   * Whether some kept witness's later games, with some combination of the cube's open games, still leave the team
-   * short: a combination in the cube that doesn't decide it, found with a search over this week's games only.
+   * A kept witness's later games with some combination of the cube's open games that still leave the team short: a
+   * combination in the cube that doesn't decide it, found with a search over this week's games only. Null if none.
    */
-  private transfer(deadline: number, searchMs: number): boolean {
+  private transfer(deadline: number, searchMs: number): Int8Array | null {
     for (let i = 0; i < Math.min(WITNESSES_TRIED, this.witnesses.length); i++) {
       const k = this.withLaterGames(this.witnesses[i]!);
       const r = this.search('transfer', k, this.question, { deadline: Math.min(deadline, performance.now() + searchMs / 5), witness: true, refineDepth: DEEP_REFINEMENT });
       if (r.found === true && !r.unverified) {
         this.remember(r.witness!, true);
         this.witnesses.splice(i + 1, 1); // the same later games as the one tried, now one place down
-        return true;
+        return r.witness!;
       }
     }
-    return false;
+    return null;
   }
 
   /**
@@ -528,6 +773,11 @@ class Explorer {
     }
     return [HOME_WIN, AWAY_WIN, TIE];
   }
+}
+
+/** A cube as masks of results (implicants.ts): an open game allows any result. */
+function toMask(cube: Int8Array): Cube {
+  return Uint8Array.from(cube, (o) => (o === 0 ? ANY : 1 << (o - 1)));
 }
 
 /** Whether every combination in cube (or point) `a` is in cube `b`: `b` sets no game `a` leaves open or sets otherwise. */
@@ -690,19 +940,21 @@ export function computeScenarios(input: StandingsInput, opts: ScenarioOptions = 
     // How far a club's winning percentage so far is above the team's.
     const pct = (i: number) => (baseline.pctDen(i) === 0 ? 0.5 : baseline.pctNum(i) / baseline.pctDen(i));
     const distance = (i: number) => pct(i) - pct(e.team);
-    const masks = e.kept.map((c) => Uint8Array.from(c, (o) => (o === 0 ? ANY : 1 << (o - 1))));
+    const masks = e.kept.map(toMask);
     let complete = e.complete;
     // Merging is quick for lists of a readable length; one of hundreds of cubes gets a few seconds, and none past
     // the run's end by more than a little (the CLI's caller has its own limit).
     const merging = performance.now();
     const deadline = onePass || masks.length <= MERGE_ALWAYS ? Infinity : Math.min(merging + MERGE_MS, end + MERGE_GRACE_MS);
     let cubes: Cube[] | null = primeImplicants(masks, 2000, deadline);
-    e.ms += performance.now() - merging;
     if (cubes === null) {
       cubes = masks; // too many to merge: the cubes found, each still deciding it
       complete = false;
     }
-    const size = (c: Cube) => c.reduce((n, m) => n + (m === ANY ? 0 : 1), 0);
+    // A minimal list (D70): ways the others cover between them are left out, the longest first.
+    cubes = irredundant(cubes);
+    e.ms += performance.now() - merging;
+    const size =(c: Cube) => c.reduce((n, m) => n + (m === ANY ? 0 : 1), 0);
     const ownGame = games.findIndex((g) => idx.home[g] === e.team || idx.away[g] === e.team);
     const key = (c: Cube) => Array.from(c, (m) => m).join(',');
     cubes.sort((x, y) => size(x) - size(y) || (ownGame >= 0 ? (x[ownGame] === ANY ? 1 : 0) - (y[ownGame] === ANY ? 1 : 0) : 0) || key(x).localeCompare(key(y)));

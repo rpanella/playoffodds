@@ -66,8 +66,9 @@ defineProps<{
             combination of that week's results: a combination is listed when it
             decides the clinch (or elimination) however every later game turns
             out. Each line is one way, and each is as short as it can be:
-            leaving out any of its results would no longer guarantee it. Once a
-            week is down to its last game or two (Sunday and Monday night), the
+            leaving out any of its results would no longer guarantee it. A way
+            the others already cover between them isn't listed. Once a week is
+            down to its last game or two (Sunday and Monday night), the
             scenarios are next week's, with those games among the results. When
             a race is close five or six weeks out, or strength of victory
             decides it, the ways can take too long to work out; such a list says
