@@ -114,15 +114,17 @@ const SEASONS = [
 // - another division's sure clubs settled without its other level clubs ranking behind them (make side): 34, 99;
 // - ... or ranking ahead of them (miss side): 61, 200, 221.
 // Three more for the division order's common games and conference record (D66), from a second sweep of 3000:
-// - common games skipped, compared after conference record, or passed before they're decided and equal: 1124, 1646,
-//   2610 (each on both the make and the miss side);
+// - common games skipped or compared after conference record: 1124, 1646, 2610;
 // - common opponents taken from games already played rather than the schedule: 1124, 2610.
 // Forced losses (D67), from a third sweep of 1000: forcing them for a playoff spot or in a miss search is caught by
 // every seed above; forcing them one point early by 185 (division) and 27 (top seed).
+// Passing a step when a club that must stay ahead is surely as good there (D68), from a sweep of 1000: passing it
+// whenever no club surely beats the club checked is caught by most seeds above; passing it for any club as good,
+// not one that must stay ahead, by 607 and 838 (make side).
 // Four more have 40% of division games taken out, so some rivals meet once or never, and one has none, so no club
 // has a division record (sweeps of 1000 and 300 such found no mismatch).
 const DIVISIONAL = [
-  ...[3, 8, 18, 23, 27, 34, 61, 99, 185, 200, 221, 1124, 1646, 2610].map((seed) => ({ seed, dropped: 0 })),
+  ...[3, 8, 18, 23, 27, 34, 61, 99, 185, 200, 221, 607, 838, 1124, 1646, 2610].map((seed) => ({ seed, dropped: 0 })),
   ...[1, 2, 5, 7].map((seed) => ({ seed, dropped: 0.4 })),
   { seed: 9, dropped: 1 },
 ].map(({ seed, dropped }) => ({

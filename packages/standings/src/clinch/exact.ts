@@ -237,15 +237,19 @@ export function exactSearch(
     wildCard.multiClub[0]?.id === 'head_to_head_sweep' &&
     wildCard.multiClub[1]?.id === 'conference_record';
   // Whether club c surely isn't the one the division tiebreaker picks first from `set` (clubs of one division at the
-  // same percentage): at one of those steps some club surely beats it, and at every step before that every club's
-  // percentage is decided and equal, so no club drops out before it (D66). Percentages as [lowest, highest, den].
-  const notPickedFirst = (c: number, set: readonly number[]): boolean => {
+  // same percentage, at least one of them in `ahead`), given that it isn't from any smaller such set: `allBehind`
+  // checks them all. At each of those steps, either some club surely beats c there, and c drops out; or some club of
+  // `ahead` is surely at least as good as c there, so if c survives the step so does that club, and the next step
+  // decides (nobody dropped out) or the procedure restarts with a smaller set holding both (D68: the division
+  // procedure restarts whenever a club drops out, rules/nfl/2020.md, and a division has at most four clubs).
+  // Otherwise c might come out first. Percentages as [lowest, highest, den].
+  const notPickedFirst = (c: number, set: readonly number[], ahead: readonly number[]): boolean => {
     for (const step of divisionSteps) {
       const r = step(set);
       if (r.some(([, , den]) => den === 0)) return false;
-      const [cLo, cHi, cDen] = r[set.indexOf(c)]!;
+      const [, cHi, cDen] = r[set.indexOf(c)]!;
       if (set.some((z, k) => z !== c && r[k]![0] * cDen > cHi * r[k]![2])) return true;
-      if (!r.every(([lo, hi, den]) => lo === hi && lo * cDen === cLo * den)) return false;
+      if (!set.some((z, k) => ahead.includes(z) && r[k]![0] * cDen >= cHi * r[k]![2])) return false;
     }
     return false;
   };
@@ -257,7 +261,7 @@ export function exactSearch(
       const others = level.filter((i) => i !== c);
       for (let mask = 1; mask < 1 << others.length; mask++) {
         const set = [c, ...others.filter((_, k) => (mask & (1 << k)) !== 0)];
-        if (set.some((i) => ahead.includes(i)) && !notPickedFirst(c, set)) return false;
+        if (set.some((i) => ahead.includes(i)) && !notPickedFirst(c, set, ahead)) return false;
       }
       return true;
     });
