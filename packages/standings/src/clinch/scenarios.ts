@@ -15,8 +15,10 @@
 // cube's open games (the opposite search finds none in which the team is sure to make it). Witnesses found in one
 // cube are tried first in the next; most cubes are settled that way, without a search of their own. Any other
 // cube splits on one of its open games: the team's own first, then games of clubs that can still finish level with
-// it. Cubes are taken fewest games first, so if time runs out the simplest alternatives are already found. The
-// kept cubes are then merged into their prime implicants (implicants.ts): the alternatives.
+// it. Cubes are taken fewest games first, so if time runs out the simplest alternatives are already found. A cube
+// kept is widened first: each condition it can do without, as an exact search on the wider cube shows, is dropped
+// (D65), and a cube inside one kept needs no search. The kept cubes are then merged into their prime implicants
+// (implicants.ts): the alternatives.
 //
 // A team's lists share what they find, since the targets nest (as in compute.ts): a division title clinches a
 // playoff spot, and a playoff elimination is a division and top-seed elimination. So a cube kept for a stronger
@@ -76,7 +78,7 @@ export interface Scenario {
   cubes: number;
   runtime_ms: number;
   /** With `opts.diagnostics`: exact searches by kind, as [count, ms]. */
-  searches?: Record<'out_of_reach' | 'decide' | 'rule_out' | 'transfer', [number, number]>;
+  searches?: Record<SearchKind, [number, number]>;
   /** With `opts.diagnostics`: cubes kept without a search, because a stronger list for the team had kept them. */
   borrowed?: number;
 }
@@ -103,6 +105,9 @@ export interface ScenariosOutput {
   scenarios: Scenario[];
   runtime_ms: number;
 }
+
+/** The searches behind a list: points-only rule-outs, exact searches on a cube, witnesses reused, and kept cubes widened. */
+type SearchKind = 'out_of_reach' | 'decide' | 'rule_out' | 'transfer' | 'widen';
 
 export interface ScenarioOptions {
   /**
@@ -183,7 +188,7 @@ class Explorer {
    * witness found here is one for them (see the header).
    */
   stronger: Explorer[] = [];
-  readonly searches: Record<'out_of_reach' | 'decide' | 'rule_out' | 'transfer', [number, number]> = { out_of_reach: [0, 0], decide: [0, 0], rule_out: [0, 0], transfer: [0, 0] };
+  readonly searches: Record<SearchKind, [number, number]> = { out_of_reach: [0, 0], decide: [0, 0], rule_out: [0, 0], transfer: [0, 0], widen: [0, 0] };
   private readonly witnesses: Int8Array[] = [];
   /** This week's results of verified witnesses: combinations known not to decide it. */
   private readonly points: Int8Array[] = [];
@@ -245,7 +250,7 @@ class Explorer {
         this.head = 0;
       }
       this.cubes++;
-      this.examine(cube, Math.min(end, performance.now() + searchMs), searchMs, opts.retryLater ?? false);
+      this.examine(cube, end, searchMs, opts.retryLater ?? false);
       if (this.queue.length - this.head > MAX_QUEUE) {
         // Too many ways to list: keep what was found.
         this.unknown = true;
@@ -257,14 +262,19 @@ class Explorer {
     }
   }
 
-  private examine(cube: Int8Array, deadline: number, searchMs: number, retryLater: boolean): void {
-    // Inside a cube a stronger list kept: every combination in it decides this one too.
-    if (this.stronger.some((e) => e.kept.some((k) => k.every((o, v) => o === 0 || o === cube[v])))) {
+  private examine(cube: Int8Array, end: number, searchMs: number, retryLater: boolean): void {
+    // Inside a cube this list keeps already: widened, a kept cube reaches across cubes split off elsewhere.
+    if (this.kept.some((k) => within(cube, k))) return;
+    // Inside a cube a stronger list kept: every combination in it decides this one too, so that cube is kept here,
+    // widened for this list.
+    const wider = this.stronger.flatMap((e) => e.kept).find((k) => within(cube, k));
+    if (wider !== undefined) {
       this.borrowed++;
-      this.kept.push(cube);
+      this.kept.push(this.widen(wider, end, searchMs));
       return;
     }
 
+    const deadline = Math.min(end, performance.now() + searchMs);
     const { week } = this.ctx;
     const s = this.s;
     s.copyFrom(this.ctx.baseline);
@@ -280,7 +290,7 @@ class Explorer {
     if (!inside) {
       const r = this.decide(deadline);
       if (r.found === false) {
-        this.kept.push(cube);
+        this.kept.push(this.widen(cube, end, searchMs));
         return;
       }
       if (r.found === null) {
@@ -310,7 +320,7 @@ class Explorer {
     }
   }
 
-  private search(kind: 'decide' | 'rule_out' | 'transfer', s: SeasonState, question: ClinchQuestion, opts: Parameters<typeof exactSearch>[6]): ExactResult {
+  private search(kind: Exclude<SearchKind, 'out_of_reach'>, s: SeasonState, question: ClinchQuestion, opts: Parameters<typeof exactSearch>[6]): ExactResult {
     const { idx, rules } = this.ctx;
     const started = performance.now();
     const r = exactSearch(idx, s, rules, this.team, this.target, question, { ...opts, maxNodes: this.ctx.maxNodes });
@@ -352,6 +362,47 @@ class Explorer {
     // A witness resting on an unrefined strength-of-victory choice may not be real; refine all the way.
     const deep = this.search('decide', this.s, this.question, { deadline, witness: true, refineDepth: DEEP_REFINEMENT });
     return deep.found === null ? r : deep;
+  }
+
+  /**
+   * A kept cube without the conditions it can do without. The split order sets games that matter less before those
+   * that matter more, so a kept cube often carries conditions a wider cube inside the list doesn't need, and merging
+   * only removes one once every result of that game is kept too, which can take longer than the run. Each condition
+   * is dropped in turn, the games that matter least first (`weight`, the latest kickoff among equals), and the wider
+   * cube checked by a short exact search; one that's hard to prove keeps its condition. Every cube kept stays one
+   * whose combinations all decide it, so merging is unaffected; and a cube inside one kept needs no search.
+   */
+  private widen(cube: Int8Array, end: number, searchMs: number): Int8Array {
+    const { week } = this.ctx;
+    this.s.copyFrom(this.ctx.baseline);
+    cube.forEach((o, v) => {
+      if (o !== 0) this.s.apply(week[v]!, o as Outcome);
+    });
+    const wide = Int8Array.from(cube);
+    const weights = new Map([...cube.keys()].filter((v) => cube[v] !== 0).map((v) => [v, this.weight(v)]));
+    const order = [...weights.keys()].sort((x, y) => weights.get(x)! - weights.get(y)! || y - x);
+    const deadline = Math.min(end, performance.now() + searchMs);
+    for (const v of order) {
+      if (performance.now() >= deadline) break;
+      const result = wide[v]!;
+      wide[v] = 0;
+      // A combination known not to decide it rules the wider cube out without a search.
+      if (this.points.some((p) => within(p, wide)) || !this.decidesAll(wide, deadline, searchMs)) wide[v] = result;
+    }
+    return wide;
+  }
+
+  /** Whether every combination in `cube` decides it, by an exact search (a witness found is remembered). */
+  private decidesAll(cube: Int8Array, deadline: number, searchMs: number): boolean {
+    const { week } = this.ctx;
+    const k = this.k;
+    k.copyFrom(this.ctx.baseline);
+    cube.forEach((o, v) => {
+      if (o !== 0) k.apply(week[v]!, o as Outcome);
+    });
+    const r = this.search('widen', k, this.question, { deadline: Math.min(deadline, performance.now() + searchMs / 5), witness: true });
+    if (r.found === true && !r.unverified) this.remember(r.witness!, true);
+    return r.found === false;
   }
 
   private remember(witness: Int8Array, verified: boolean): void {
@@ -415,8 +466,11 @@ class Explorer {
     return false;
   }
 
-  /** The cube's next game to split on: the team's own, then games of clubs that can still finish level with it. */
-  private next(cube: Int8Array): number {
+  /**
+   * How much the cube's game v matters to the team, in the cube's state (`this.s`): its own game most, then games
+   * of clubs that can still finish level with it, then conference games.
+   */
+  private weight(v: number): number {
     const { idx, week } = this.ctx;
     const s = this.s;
     const left = (i: number) => {
@@ -433,14 +487,19 @@ class Explorer {
       const g = idx.teamGames[i]!.length;
       return (lo + 2 * left(i)) * tG >= tLo * g && lo * tG <= tHi * g;
     };
+    const h = idx.home[week[v]!]!;
+    const a = idx.away[week[v]!]!;
     const conference = idx.confOf[this.team]!;
+    return (h === this.team || a === this.team ? 1000 : 0) + (level(h) ? 10 : 0) + (level(a) ? 10 : 0) + (idx.confOf[h] === conference || idx.confOf[a] === conference ? 1 : 0);
+  }
+
+  /** The cube's next game to split on: the one that matters most (`weight`), the earliest kickoff among equals. */
+  private next(cube: Int8Array): number {
     let best = -1;
     let bestScore = -1;
     cube.forEach((o, v) => {
       if (o !== 0) return;
-      const h = idx.home[week[v]!]!;
-      const a = idx.away[week[v]!]!;
-      const score = (h === this.team || a === this.team ? 1000 : 0) + (level(h) ? 10 : 0) + (level(a) ? 10 : 0) + (idx.confOf[h] === conference || idx.confOf[a] === conference ? 1 : 0);
+      const score = this.weight(v);
       if (score > bestScore) {
         bestScore = score;
         best = v;
@@ -469,6 +528,12 @@ class Explorer {
     }
     return [HOME_WIN, AWAY_WIN, TIE];
   }
+}
+
+/** Whether every combination in cube (or point) `a` is in cube `b`: `b` sets no game `a` leaves open or sets otherwise. */
+function within(a: Int8Array, b: Int8Array): boolean {
+  for (let v = 0; v < b.length; v++) if (b[v] !== 0 && b[v] !== a[v]) return false;
+  return true;
 }
 
 const RESULT_BITS: readonly [GameResult, number][] = [['home', 1], ['away', 2], ['tie', 4]];

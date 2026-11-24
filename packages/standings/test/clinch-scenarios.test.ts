@@ -174,10 +174,39 @@ describe('clinching scenarios', () => {
     expect(totals.borrowed).toBeGreaterThan(0);
   });
 
+  it('drops every condition an alternative can do without, even when the list runs out first', () => {
+    // A list cut short can't merge its cubes into the shortest alternatives, so each kept cube is widened as it's
+    // kept. Twenty cubes per list leaves many lists incomplete, and without widening some alternatives would keep a
+    // condition they can do without.
+    let incomplete = 0;
+    let conditions = 0;
+    for (const { seed, perTeam, unplayed, nfc, same, now } of SEASONS.slice(0, 8)) {
+      const input = season(seed, perTeam, unplayed, nfc, same, now);
+      const out = computeScenarios(input, { maxNodes: 1_000_000, maxCubes: 20 });
+      const o = oracle(input, out.games);
+      for (const sc of out.scenarios) {
+        if (!sc.complete) incomplete++;
+        const team = o.idx.teamIndex.get(sc.team)!;
+        for (const [k, c] of cubesOf(sc, out.games).entries()) {
+          for (let v = 0; v < c.length; v++) {
+            if (c[v] === ANY) continue;
+            const wider = Uint8Array.from(c);
+            wider[v] = ANY;
+            conditions++;
+            const label = `${sc.team} ${sc.target} ${sc.outcome} (seed ${seed}): alternative ${k} without game ${v}`;
+            expect([...Array(o.combos).keys()].some((combo) => inCube(wider, combo) && !o.decides(team, sc.target, sc.outcome, combo)), label).toBe(true);
+          }
+        }
+      }
+    }
+    expect(incomplete).toBeGreaterThan(10);
+    expect(conditions).toBeGreaterThan(50);
+  });
+
   it('marks a list cut short incomplete, keeping only alternatives that hold', () => {
     const input = season(7001, 10, 7, 0, 0.75, 4);
     const full = computeScenarios(input, { maxNodes: 1_000_000 });
-    const cut = computeScenarios(input, { maxNodes: 1_000_000, maxCubes: 2 });
+    const cut = computeScenarios(input, { maxNodes: 1_000_000, maxCubes: 20 });
     const o = oracle(input, full.games);
     let incomplete = 0;
     for (const sc of cut.scenarios) {
