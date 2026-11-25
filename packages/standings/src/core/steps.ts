@@ -1,4 +1,4 @@
-import { NeedGames, type TieContext } from './context';
+import { NeedGames, type OpenStep, type TieContext } from './context';
 import type { SeasonState } from './season';
 
 /**
@@ -184,26 +184,42 @@ function opponentsPct(id: string, counted: (s: SeasonState, g: number, c: number
       });
       if (anyEmpty && !emptyIsZero) return clubs;
 
-      // den_j·value_i − den_i·value_j has the sign of value_i − value_j and is linear in each open game's result,
-      // so its exact range over every completion adds up game by game. `spread` collects how much each game moves it.
-      const range = (i: number, j: number, spread?: Map<number, number>): [number, number] => {
+      // den_j·value_i − den_i·value_j has the sign of value_i − value_j and is linear in each open game's result x, the
+      // home club's points (0, 1 or 2): a constant plus weight·x per game that moves it.
+      const linear = (i: number, j: number) => {
         const w = (o: number) => (coef[i]!.get(o) ?? 0) * den[j]! - (coef[j]!.get(o) ?? 0) * den[i]!;
-        let lo = base[i]! * den[j]! - base[j]! * den[i]!;
-        let hi = lo;
+        let constant = base[i]! * den[j]! - base[j]! * den[i]!;
+        const games: number[] = [];
+        const weights: number[] = [];
         const seen = new Set<number>();
         for (const m of [coef[i]!, coef[j]!]) {
           for (const o of m.keys()) {
             for (const g of idx.teamGames[o]!) {
               if (s.result[g] !== 0 || seen.has(g)) continue;
               seen.add(g);
-              const hw = 2 * w(idx.home[g]!);
-              const aw = 2 * w(idx.away[g]!); // a tie gives the average of the two
-              lo += Math.min(hw, aw);
-              hi += Math.max(hw, aw);
-              if (spread && hw !== aw) spread.set(g, (spread.get(g) ?? 0) + Math.abs(hw - aw));
+              const hw = w(idx.home[g]!);
+              const aw = w(idx.away[g]!);
+              constant += 2 * aw;
+              if (hw !== aw) {
+                games.push(g);
+                weights.push(hw - aw);
+              }
             }
           }
         }
+        return { constant, games, weights };
+      };
+      // Its exact range over every completion adds up game by game. `spread` collects how much each game moves it.
+      const range = (i: number, j: number, spread?: Map<number, number>): [number, number] => {
+        const { constant, games, weights } = linear(i, j);
+        let lo = constant;
+        let hi = constant;
+        games.forEach((g, k) => {
+          const swing = 2 * weights[k]!;
+          lo += Math.min(0, swing);
+          hi += Math.max(0, swing);
+          if (spread) spread.set(g, (spread.get(g) ?? 0) + Math.abs(swing));
+        });
         return [lo, hi];
       };
       const k = clubs.length;
@@ -220,7 +236,18 @@ function opponentsPct(id: string, counted: (s: SeasonState, g: number, c: number
         }
       }
       const games = [...spread.entries()].sort((x, y) => y[1] - x[1]).map(([g]) => g);
-      if (projection.refine(games)) throw new NeedGames(games);
+      // The resolver's pick, as conditions on the open games: at least level with each club it isn't surely level with.
+      const step: OpenStep = {
+        conditionsFor(winner) {
+          const i = clubs.indexOf(winner);
+          return clubs.flatMap((_, j) => {
+            if (i < 0 || j === i || ranges[i]![j]![0] >= 0) return [];
+            const form = linear(i, j);
+            return [{ games: form.games, coef: form.weights, rhs: -form.constant }];
+          });
+        },
+      };
+      if (projection.refine(games, step)) throw new NeedGames(games);
       return [ctx.resolver.decide(clubs.filter((_, i) => !surelyNot[i]), 'open_games', ctx)];
     },
   };

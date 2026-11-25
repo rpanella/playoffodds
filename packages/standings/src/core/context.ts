@@ -22,9 +22,26 @@ export interface Projection {
   irrelevant(clubs: readonly number[]): boolean;
   /**
    * A step's answer depends on open `games`: true to have the search branch on them (the step throws `NeedGames`),
-   * false to leave them open and let the resolver pick among the clubs that could come out best.
+   * false to leave them open and let the resolver pick among the clubs that could come out best. `step` gives what
+   * the resolver's pick asks of those games.
    */
-  refine(games: readonly number[]): boolean;
+  refine(games: readonly number[], step?: OpenStep): boolean;
+}
+
+/**
+ * A condition on open games' results: the sum over `games` of `coef` times the home club's points in that game
+ * (0, 1 or 2; the away club gets the rest of 2) is at least `rhs`.
+ */
+export interface LinearCondition {
+  games: number[];
+  coef: number[];
+  rhs: number;
+}
+
+/** A step left undecided by open games (strength of victory or schedule), as conditions on their results. */
+export interface OpenStep {
+  /** What `winner` coming out of the step best needs: at least level there with every other club in the tie. */
+  conditionsFor(winner: number): LinearCondition[];
 }
 
 /** Thrown by a step under a `Projection` when its answer depends on undecided games; the search branches on one. */

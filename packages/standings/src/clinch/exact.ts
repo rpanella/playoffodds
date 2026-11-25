@@ -16,12 +16,13 @@
 // winners above it doesn't depend on which of them wins a division), so those games matter only to strength of
 // victory and schedule, which ask for them when they do.
 
-import { NeedGames, type Projection, type TieResolver } from '../core/context';
+import { NeedGames, type LinearCondition, type OpenStep, type Projection, type TieResolver } from '../core/context';
 import { LazyOrder } from '../core/procedure';
 import type { RulesModule } from '../core/rules';
 import { SeasonState, type SeasonIndex } from '../core/season';
 import { seedingContext } from '../core/seeding';
 import { AWAY_WIN, HOME_WIN, TIE, UNPLAYED, type Outcome } from '../types';
+import { meetConditions } from './linear';
 import { buildProblem, type ClinchQuestion, type ClinchTarget } from './problem';
 import { branchAndBound } from './solvers';
 
@@ -66,6 +67,11 @@ export interface ExactResult {
   leaves: number;
   needs: number;
   /**
+   * Ways of the unknowable steps resting on strength of victory or schedule that its conditions settled (D71): proved
+   * impossible (dropped), or played out to a witness.
+   */
+  conditions: { impossible: number; realized: number };
+  /**
    * With `opts.witness`, when one was found: a result for every game (decided ones as they are) under which the team
    * misses the target (or makes it, for "eliminated"), for some way the unknowable steps go (every way, with `allTies`).
    */
@@ -85,6 +91,8 @@ const MAX_SETTLED_LEVEL = 8;
  * @param opts.witness   Return the witness found (clinching scenarios reuse them, scenarios.ts).
  * @param opts.allTies   A witness must hold however the unknowable steps go, not just one way: "eliminated" then
  *                       asks whether the team can still be sure to make it.
+ * @param opts.conditions  Settle strength of victory and schedule by their conditions on open games before branching
+ *                       on those games (default true; false for tests of the branching).
  */
 export function exactSearch(
   idx: SeasonIndex,
@@ -93,7 +101,7 @@ export function exactSearch(
   team: number,
   target: ClinchTarget,
   question: ClinchQuestion,
-  opts: { winsOut?: boolean; deadline?: number; maxNodes?: number; refineDepth?: number; witness?: boolean; allTies?: boolean } = {},
+  opts: { winsOut?: boolean; deadline?: number; maxNodes?: number; refineDepth?: number; witness?: boolean; allTies?: boolean; conditions?: boolean } = {},
 ): ExactResult {
   const deadline = opts.deadline ?? Infinity;
   const maxNodes = opts.maxNodes ?? Infinity;
@@ -361,6 +369,8 @@ export function exactSearch(
   let nodes = 0;
   let leaves = 0;
   let needs = 0;
+  const conditionsSettled = { impossible: 0, realized: 0 };
+  const useConditions = opts.conditions !== false;
   // How many open games strength of victory or schedule may have the search branch on along one path; beyond
   // that, an undecided one is the search's choice. Each level can triple the work.
   const refineDepth = opts.refineDepth ?? 3;
@@ -552,12 +562,13 @@ export function exactSearch(
     }
   };
 
-  const branch = (g: number, outcomes: readonly Outcome[] = HOME_FIRST): boolean => {
+  // Plays each result of game g in turn and continues with `next` (the search, or judging the completion again).
+  const branch = (g: number, outcomes: readonly Outcome[] = HOME_FIRST, next: () => boolean = search): boolean => {
     for (const outcome of outcomes) {
       play(g, outcome);
       let hit: boolean;
       try {
-        hit = search();
+        hit = next();
       } finally {
         undo(g);
       }
@@ -569,8 +580,12 @@ export function exactSearch(
   // Every club that can finish level with the team has all its games decided: run the procedure, trying every
   // way the unknowable steps could go. Strength of victory or schedule left undecided by open games is first
   // treated as one more choice. That can only add witnesses, so finding none settles it. A witness that needed such
-  // a choice may not be real: the search then branches on the open games that decide it (up to `refineDepth` deep;
-  // past that the witness stands, and the claim waits).
+  // a choice may not be real. Each pick is a set of linear conditions on the open games (D71): if no results meet
+  // all of a way's conditions, with an exact proof, that way can't happen; if results are found that meet them, the
+  // procedure runs again with those results played, and a witness without any choice left is real. Otherwise the
+  // search branches on the open games that decide it (up to `refineDepth` deep; past that the witness stands, and
+  // the claim waits). Those games are of clubs that can't be level, so their results change no bound: each branch
+  // judges the completion again rather than searching.
   const judge = (): boolean => {
     leaves++;
     const tNum = s.pctNum(team);
@@ -579,28 +594,90 @@ export function exactSearch(
     // finish level with the team (all surely above it, or all surely below) don't change its outcome.
     const settled = (c: number) => (s.pctNum(c) + 2 * left[c]!) * tDen < tNum * 2 * games(c) || s.pctNum(c) * tDen > tNum * 2 * games(c);
     let asked: readonly number[] = [];
+    let askedStep: OpenStep | undefined;
     const projection: Projection = {
       open: open > 0,
       irrelevant: (clubs) => clubs.every(settled),
-      refine: (games) => {
+      refine: (games, step) => {
         asked = games;
+        askedStep = step;
         return false;
       },
     };
+    // The team last when looking for a miss, first when looking for a make; the reverse when every way must hold.
+    const orderOf = (clubs: readonly number[]) => {
+      const ordered = [...clubs].sort((x, y) => (x === team ? 1 : 0) - (y === team ? 1 : 0));
+      if (make !== !!opts.allTies) ordered.reverse();
+      return ordered;
+    };
+
+    // Plays results meeting a hit's conditions and runs the procedure again with the same picks, up to 4 times while
+    // it still picks on open games (a later step can ask for others). True when a pick-free hit turns up: a witness.
+    const realize = (first: Map<number, Outcome>, picks: readonly number[]): { found: boolean; lean?: Map<number, number> } => {
+      const played: number[] = [];
+      try {
+        let results = first;
+        for (let round = 1; ; round++) {
+          for (const [g, outcome] of results) {
+            if (s.result[g] !== UNPLAYED) continue;
+            play(g, outcome);
+            played.push(g);
+          }
+          let depth = 0;
+          const next: LinearCondition[] = [];
+          let picked = false;
+          const resolver: TieResolver = {
+            decide(clubs, reason) {
+              const ordered = orderOf(clubs);
+              const winner = ordered[picks[depth] !== undefined && picks[depth]! < ordered.length ? picks[depth]! : 0]!;
+              depth++;
+              if (reason === 'open_games') {
+                picked = true;
+                next.push(...(askedStep?.conditionsFor(winner) ?? []));
+              }
+              return winner;
+            },
+          };
+          let hit: boolean;
+          try {
+            hit = teamReaches(s, rules, resolver, team, target, projection) === make;
+          } catch (e) {
+            if (e instanceof NeedGames) return { found: false };
+            throw e;
+          }
+          if (!picked) {
+            if (hit) capture();
+            return { found: hit };
+          }
+          if (next.length === 0 || round === 4) return { found: false };
+          const answer = meetConditions(next);
+          if (answer.feasible === false) return { found: false };
+          if (answer.feasible === null) return { found: false, lean: answer.lean };
+          results = answer.results;
+        }
+      } finally {
+        for (const g of played.reverse()) undo(g);
+      }
+    };
+
     const choices: { pick: number; arity: number }[] = [];
     let need: readonly number[] | null = null;
+    let lean: Map<number, number> | undefined;
     for (;;) {
       check();
       let depth = 0;
       let openChoice: readonly number[] | null = null;
+      const conditions: LinearCondition[] = [];
       const resolver: TieResolver = {
         decide(clubs, reason) {
-          if (reason === 'open_games') openChoice ??= asked;
-          // The team last when looking for a miss, first when looking for a make; the reverse when every way must hold.
-          const ordered = [...clubs].sort((x, y) => (x === team ? 1 : 0) - (y === team ? 1 : 0));
-          if (make !== !!opts.allTies) ordered.reverse();
+          const ordered = orderOf(clubs);
           if (depth === choices.length) choices.push({ pick: 0, arity: ordered.length });
-          return ordered[choices[depth++]!.pick]!;
+          const winner = ordered[choices[depth++]!.pick]!;
+          if (reason === 'open_games') {
+            openChoice ??= asked;
+            conditions.push(...(askedStep?.conditionsFor(winner) ?? []));
+          }
+          return winner;
         },
       };
       let hit = false;
@@ -612,13 +689,34 @@ export function exactSearch(
         if (!(e instanceof NeedGames)) throw e;
         pending = e.games;
       }
+      // Whether no results of the open games could make this way's picks, proved exactly.
+      const impossible = () => {
+        if (!useConditions || openChoice === null || pending !== null || meetConditions(conditions).feasible !== false) return false;
+        conditionsSettled.impossible++;
+        return true;
+      };
       if (!opts.allTies) {
         if (hit && openChoice === null) {
           capture();
           return true;
         }
-        need ??= hit ? openChoice : pending;
-      } else if (!hit) {
+        if (hit && useConditions) {
+          const answer = meetConditions(conditions);
+          if (answer.feasible === false) {
+            conditionsSettled.impossible++;
+          } else {
+            const tried = answer.feasible ? realize(answer.results, choices.slice(0, depth).map((c) => c.pick)) : { found: false, lean: answer.lean };
+            if (tried.found) {
+              conditionsSettled.realized++;
+              return true;
+            }
+            lean ??= tried.lean;
+            need ??= openChoice;
+          }
+        } else {
+          need ??= hit ? openChoice : pending;
+        }
+      } else if (!hit && !impossible()) {
         // One way the unknowable steps go fails: no witness here, unless that way rests on open games.
         const undecided = pending ?? openChoice;
         if (undecided === null) return false;
@@ -643,7 +741,8 @@ export function exactSearch(
     needs++;
     refined++;
     try {
-      return branch(need.find((g) => s.result[g] === UNPLAYED)!);
+      const g = need.find((x) => s.result[x] === UNPLAYED)!;
+      return branch(g, (lean?.get(g) ?? 0) < -0.1 ? AWAY_FIRST : HOME_FIRST, judge);
     } finally {
       refined--;
     }
@@ -676,9 +775,9 @@ export function exactSearch(
       ownOrder();
     }
     found ??= attempt(Infinity)!;
-    return { found, nodes, leaves, needs, ...(found ? { witness, unverified } : {}) };
+    return { found, nodes, leaves, needs, conditions: conditionsSettled, ...(found ? { witness, unverified } : {}) };
   } catch (e) {
-    if (e === TIMEOUT) return { found: null, nodes, leaves, needs };
+    if (e === TIMEOUT) return { found: null, nodes, leaves, needs, conditions: conditionsSettled };
     throw e;
   }
 }

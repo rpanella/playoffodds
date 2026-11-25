@@ -99,12 +99,15 @@ function oracle(input: StandingsInput): Map<string, Possible> {
 
 // Seeds 3000+ are short seasons of mostly interconference games with NFC games still open, so ties often reach
 // strength of victory while games that move it are pending.
-// The last four are short seasons with many clubs level: seed 5000 is one where a team could be pruned for a level
+// Seeds 5000+ are short seasons with many clubs level: seed 5000 is one where a team could be pruned for a level
 // division rival, which the clinch-side "tiebreaks known in advance" rule must allow for.
 const SEASONS = [
   ...Array.from({ length: 10 }, (_, i) => ({ seed: 2000 + i, perTeam: 9 + (i % 4), unplayed: 5 + (i % 3), nfc: 0, same: 0.75 })),
   ...Array.from({ length: 6 }, (_, i) => ({ seed: 3000 + i, perTeam: 4 + (i % 2), unplayed: 5, nfc: 4, same: 0.15 })),
   ...Array.from({ length: 4 }, (_, i) => ({ seed: 5000 + i, perTeam: 6, unplayed: 6, nfc: 0, same: 0.6 })),
+  // Two where strength of victory's conditions prove a way the steps go impossible (D71), from a sweep of 300: 3115
+  // with one way enough for a witness, 3029 with every way required.
+  ...[3029, 3115].map((seed) => ({ seed, perTeam: 4 + (seed % 2), unplayed: 5, nfc: 4, same: 0.15 })),
 ];
 // Seasons scheduled like the NFL's, with the open games mostly division games, for the ties the bounds settle in
 // advance (D64). Picked from a sweep of 3000 against this oracle, which found no mismatch, for the wrong versions of
@@ -134,8 +137,10 @@ const DIVISIONAL = [
   ties: seed % 5 === 0 ? 0.08 : 0.02,
   dropped,
 }));
-// Across all seasons: claims the points-only check can't make, and branchings asked for by strength of victory or schedule.
-const totals = { tiebreakOnly: 0, refinements: 0 };
+// Across all seasons: claims the points-only check can't make, branchings asked for by strength of victory or schedule
+// (without its conditions), and ways its conditions settled: proved impossible (also with every way required) or
+// played out to a witness.
+const totals = { tiebreakOnly: 0, refinements: 0, impossible: 0, impossibleAllTies: 0, realized: 0 };
 let witnesses = 0;
 
 /** Whether the team reaches the target under `witness`'s results, for each way the unknowable steps could go. */
@@ -171,16 +176,27 @@ function matchesOracle(input: StandingsInput, seed: number): void {
       for (const target of CLINCH_TARGETS) {
         const p = possible.get(`${team}|${target}`)!;
         const label = `${idx.teamIds[team]} ${target} (seed ${seed})`;
-        const search = (question: 'clinched' | 'eliminated', winsOut = false, refineDepth = Infinity) => {
-          const r = exactSearch(idx, baseline, rules, team, target, question, { winsOut, refineDepth });
-          totals.refinements += r.needs;
+        const search = (question: 'clinched' | 'eliminated', winsOut = false, conditions = true) => {
+          const r = exactSearch(idx, baseline, rules, team, target, question, { winsOut, refineDepth: Infinity, conditions });
+          if (conditions) {
+            totals.impossible += r.conditions.impossible;
+            totals.realized += r.conditions.realized;
+          }
+          else totals.refinements += r.needs;
           return r.found;
         };
         expect(search('clinched'), `${label}: a world where it misses`).toBe(p.miss);
         expect(search('eliminated'), `${label}: a world where it makes it`).toBe(p.make);
         expect(search('clinched', true), `${label}: a miss while winning out`).toBe(p.missWinningOut);
+        // Branching on the open games alone, as when the conditions leave a pick undecided.
+        expect(search('clinched', false, false), `${label}: a world where it misses (no conditions)`).toBe(p.miss);
+        expect(search('eliminated', false, false), `${label}: a world where it makes it (no conditions)`).toBe(p.make);
         // Every way the unknowable steps go (clinching scenarios rule cubes out with this).
-        const sure = (question: 'clinched' | 'eliminated') => exactSearch(idx, baseline, rules, team, target, question, { refineDepth: Infinity, allTies: true }).found;
+        const sure = (question: 'clinched' | 'eliminated') => {
+          const r = exactSearch(idx, baseline, rules, team, target, question, { refineDepth: Infinity, allTies: true });
+          totals.impossibleAllTies += r.conditions.impossible;
+          return r.found;
+        };
         expect(sure('eliminated'), `${label}: a world where it surely makes it`).toBe(p.sureMake);
         expect(sure('clinched'), `${label}: a world where it surely misses`).toBe(p.sureMiss);
         // A witness returned is one: under its results the team misses (makes) it some way the steps go, or every way.
@@ -227,9 +243,12 @@ describe('exact clinch search', () => {
     matchesOracle(divisionalSeason(90000 + seed, extra, unplayed, ties, dropped), seed);
   });
 
-  it('exercised claims only tiebreakers can make, and strength-of-victory refinement', () => {
+  it('exercised claims only tiebreakers can make, strength-of-victory refinement and its conditions', () => {
     expect(totals.tiebreakOnly).toBeGreaterThan(10);
     expect(totals.refinements).toBeGreaterThan(0);
+    expect(totals.impossible).toBeGreaterThan(0);
+    expect(totals.impossibleAllTies).toBeGreaterThan(0);
+    expect(totals.realized).toBeGreaterThan(0);
     expect(witnesses).toBeGreaterThan(500);
   });
 
