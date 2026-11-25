@@ -163,6 +163,16 @@ export function branchAndBound(pr: ClinchProblem, deadline = Infinity): SearchRe
  * the answer is no (2024 NYG's top seed after week 10: 48 million nodes); the flow takes microseconds.
  */
 export function allStayBelow(pr: ClinchProblem): boolean {
+  return stayBelowTight(pr) !== null;
+}
+
+/**
+ * `allStayBelow`, and when every club can stay below, the tight ones (D72): per contender, 1 if no point it takes can
+ * move, along the flow's residual paths, to a club with room to spare. By max-flow min-cut, in every way the games can
+ * end with no club counting, the tight clubs end at exactly their most points, all of them from games among
+ * themselves. Null when some club must count.
+ */
+export function stayBelowTight(pr: ClinchProblem): Uint8Array | null {
   const n = pr.points.length;
   const room = new Int32Array(n);
   for (let k = 0; k < n; k++) {
@@ -170,7 +180,7 @@ export function allStayBelow(pr: ClinchProblem): boolean {
     const limit = pr.teamPoints * pr.games[k]!;
     const most = (pr.level?.[k] ?? pr.levelCounts) ? Math.ceil(limit / pr.teamGames) - 1 : Math.floor(limit / pr.teamGames);
     room[k] = most - pr.points[k]!;
-    if (room[k]! < 0) return false;
+    if (room[k]! < 0) return null;
   }
   const m = pr.branch.length;
   const placed = new Int8Array(m); // points of each game handed out so far
@@ -223,8 +233,30 @@ export function allStayBelow(pr: ClinchProblem): boolean {
     }
     return false;
   };
-  for (let g = 0; g < m; g++) if (!place(g) || !place(g)) return false;
-  return true;
+  for (let g = 0; g < m; g++) if (!place(g) || !place(g)) return null;
+
+  // Clubs that could shed a point: those with room to spare, and, backwards along the residual paths, any club holding
+  // a point of a game against one that could. The rest are tight.
+  const sheds = new Uint8Array(n);
+  let head = 0, tail = 0;
+  for (let k = 0; k < n; k++) {
+    if (room[k]! > 0) {
+      sheds[k] = 1;
+      queue[tail++] = k;
+    }
+  }
+  while (head < tail) {
+    const c = queue[head++]!;
+    for (const x of gamesOf[c]!) {
+      const [xh, xa] = pr.branch[x]!;
+      const other = xh === c ? xa : xh;
+      const held = xh === other ? toHome[x]! : placed[x]! - toHome[x]!;
+      if (sheds[other] || held === 0) continue;
+      sheds[other] = 1;
+      queue[tail++] = other;
+    }
+  }
+  return sheds.map((x) => 1 - x);
 }
 
 /** The HiGHS loader's solver, for `integerProgram`. */

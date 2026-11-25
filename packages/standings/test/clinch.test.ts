@@ -7,7 +7,7 @@ import highsLoader from 'highs';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { CLINCH_METHOD, computeClinch, computeStandings, prepareSeason, replayClinches, weekOf, type FirstClinch, type GameInput, type StandingsInput } from '../src';
 import { buildProblem, CLINCH_TARGETS, goal, type ClinchProblem, type ClinchQuestion, type ClinchTarget } from '../src/clinch/problem';
-import { branchAndBound, bruteForce, integerProgram, type LpSolver } from '../src/clinch/solvers';
+import { branchAndBound, bruteForce, integerProgram, stayBelowTight, type LpSolver } from '../src/clinch/solvers';
 import { randomSeason, rng } from './helpers';
 
 let highs: LpSolver;
@@ -256,6 +256,69 @@ describe('clinch searches', () => {
       expect(branchAndBound(pr).found, JSON.stringify(pr)).toBe(expected);
     }
     expect([...answers].sort()).toEqual([false, true]);
+  });
+
+  it('finds the clubs that end at their most in every way no club counts, as brute force does (D72)', () => {
+    // Every way the branching games can end, keeping each club within its room: a club is tight when it ends at
+    // exactly its most points in all of them; with none, some club must count and stayBelowTight returns null.
+    const r = rng(72);
+    const int = (lo: number, hi: number) => lo + Math.floor(r() * (hi - lo + 1));
+    let tightSeen = 0;
+    let looseSeen = 0;
+    for (let trial = 0; trial < 2000; trial++) {
+      const n = int(2, 6);
+      const branch: [number, number][] = [];
+      for (let g = int(1, 8); g > 0; g--) {
+        const h = int(0, n - 1);
+        branch.push([h, (h + int(1, n - 1)) % n]);
+      }
+      // Rooms of 0 to 4 points, so many problems are just feasible.
+      const room = Array.from({ length: n }, () => int(0, 4));
+      const pr: ClinchProblem = {
+        target: 'top_seed',
+        mode: 'make',
+        levelCounts: false,
+        wildCards: 3,
+        teamPoints: 16,
+        teamGames: 16,
+        points: room.map((x) => 16 - x),
+        games: Array.from({ length: n }, () => 16),
+        division: Array.from({ length: n }, () => 0),
+        rival: Array.from({ length: n }, () => true),
+        divisions: 1,
+        branch,
+        teams: Array.from({ length: n }, (_, k) => k),
+      };
+      const always = Array.from({ length: n }, () => true);
+      let feasible = false;
+      const taken = new Int32Array(n);
+      const rec = (g: number) => {
+        if (g === branch.length) {
+          feasible = true;
+          for (let k = 0; k < n; k++) if (taken[k] !== room[k]) always[k] = false;
+          return;
+        }
+        const [h, a] = branch[g]!;
+        for (const [dh, da] of [[2, 0], [0, 2], [1, 1]] as const) {
+          if (taken[h]! + dh > room[h]! || taken[a]! + da > room[a]!) continue;
+          taken[h]! += dh;
+          taken[a]! += da;
+          rec(g + 1);
+          taken[h]! -= dh;
+          taken[a]! -= da;
+        }
+      };
+      rec(0);
+      const tight = stayBelowTight(pr);
+      const label = JSON.stringify({ room, branch });
+      expect(tight !== null, label).toBe(feasible);
+      if (!tight) continue;
+      expect([...tight].map((x) => x === 1), label).toEqual(always);
+      tightSeen += tight.filter((x) => x === 1).length;
+      looseSeen += tight.filter((x) => x === 0).length;
+    }
+    expect(tightSeen).toBeGreaterThan(500);
+    expect(looseSeen).toBeGreaterThan(500);
   });
 
   it('answers every mode and target with games set by dominance, as brute force does', () => {

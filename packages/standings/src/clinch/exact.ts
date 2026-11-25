@@ -24,7 +24,7 @@ import { seedingContext } from '../core/seeding';
 import { AWAY_WIN, HOME_WIN, TIE, UNPLAYED, type Outcome } from '../types';
 import { meetConditions } from './linear';
 import { buildProblem, type ClinchQuestion, type ClinchTarget } from './problem';
-import { branchAndBound } from './solvers';
+import { branchAndBound, stayBelowTight } from './solvers';
 
 /**
  * Whether `team` reaches `target` in state `s`, computing only the ties that can decide it. With a projection,
@@ -158,11 +158,12 @@ export function exactSearch(
   // record: the team can't win a head-to-head step or sweep against x, x can't be swept, and at conference record x
   // is ahead. Symmetrically, when x never beat the team and the team is sure of the better conference record, x
   // can't come out first while the team is in the tie, so x never counts in a miss search; that needs the team to be
-  // its division's highest-ranked club in every tie, so every rival that can finish level must rank below it. Either
-  // way the bound also takes the most-counting club of each division as its winner, so the division's other level
-  // clubs must rank below such clubs (make) or above them (miss) in its order: then a make search's settled clubs
-  // always include the division's highest-ranked club in the tie, and a level winner counts exactly when the bound
-  // counts it.
+  // its division's highest-ranked club in every wild-card tie it is in (for the top seed, seeding ties are among
+  // division winners), which `settleTies` checks (D72). Level at conference record, the two-club steps can decide it
+  // too (D72, there). Either way the bound also takes the most-counting club of each division as its winner, so the
+  // division's other level clubs must rank below such clubs (make) or above them (miss) in its order: then a make
+  // search's settled clubs always include the division's highest-ranked club in the tie, and a level winner counts
+  // exactly when the bound counts it.
   const n = s.n;
   const h2hRange = (c: number, set: readonly number[]): [number, number, number] => {
     let num = 0, den = 0, open = 0;
@@ -304,20 +305,58 @@ export function exactSearch(
     }
     const done = any ? settled : undefined;
     if (target === 'division' || teamConf.den === 0 || !nflWildCard) return done;
-    if (!make && own.some((i) => levelSettled[i] !== -1)) return done;
+    // A miss search settles clubs of other divisions behind the team only if the team is its division's highest-ranked
+    // club in every wild-card tie it is in (D72). That holds when at most one rival can finish above it, or level
+    // without being settled behind it: if that rival ends up ahead, every other rival is behind the team, so it wins the
+    // division and leaves the wild-card pool. (D64 asked every rival that can be level to be settled behind.) Seeding
+    // ties for the top seed are among division winners, where the team, if it is one, is its division's only club.
+    if (!make && target === 'playoffs') {
+      const canBeAhead = (i: number) => (s.pctNum(i) + 2 * left[i]!) * tG > tNum * games(i) || (canBeLevel(i) && levelSettled[i] !== -1);
+      if (idx.divTeams[ownDivision]!.filter((i) => i !== team && canBeAhead(i)).length > 1) return done;
+    }
     // Conference record applies to a tie only if every club in it has conference games, so one that can be level
     // with the team and has none could skip the step in any tie, and nothing more is settled.
     if (rivals.some((i) => canBeLevel(i) && confGames(i).all === 0)) return done;
-    for (const d of idx.divsOfConf[idx.confOf[team]!]!) {
-      if (d === ownDivision) continue;
-      const level = idx.divTeams[d]!.filter(canBeLevel);
+    const otherDivisions = idx.divsOfConf[idx.confOf[team]!]!.filter((d) => d !== ownDivision);
+    const levelIn = new Map(otherDivisions.map((d) => [d, idx.divTeams[d]!.filter(canBeLevel)]));
+    // Whether some club of division d that can be level with the team can also finish with its conference percentage.
+    const canTieConference = new Map(
+      otherDivisions.map((d) => [
+        d,
+        levelIn.get(d)!.some((z) => {
+          const { open, all } = confGames(z);
+          const num = 2 * s.cw[z]! + s.ct[z]!;
+          return num * teamConf.den <= teamConf.num * 2 * all && (num + 2 * open) * teamConf.den >= teamConf.num * 2 * all;
+        }),
+      ]),
+    );
+    const commonGamesNext = wildCard.twoClub[2]?.id === 'common_games_min_4';
+    for (const d of otherDivisions) {
+      const level = levelIn.get(d)!;
+      // With no third division's club able to tie the team at conference record, a tie holding the team and a club x of
+      // division d (its highest-ranked) comes down to the two of them whenever both pass that step, and the procedure
+      // restarts there with the two-club steps: head-to-head, conference record again, then common games (D72).
+      const alone = !otherDivisions.some((d2) => d2 !== d && canTieConference.get(d2));
       // Conference percentages over full schedules, cross-multiplied: the club's worst against the team's, or its best.
-      const sure = level.filter((i) => {
-        const { open, all } = confGames(i);
-        const num = 2 * s.cw[i]! + s.ct[i]!;
-        return make
-          ? s.h2hW[team * n + i] === 0 && num * teamConf.den > teamConf.num * 2 * all
-          : s.h2hW[i * n + team] === 0 && (num + 2 * open) * teamConf.den < teamConf.num * 2 * all;
+      // Ahead (make): the team never beat x, and x is sure of the better conference record; or, alone, sure of at
+      // least as good a one and then sure to win the two-club steps: it beat the team (and they never tied), or they
+      // never met and x is sure of the better record in at least four common games. Behind (miss): the reverse.
+      const sure = level.filter((x) => {
+        const { open, all } = confGames(x);
+        const num = 2 * s.cw[x]! + s.ct[x]!;
+        const teamWon = s.h2hW[team * n + x]!;
+        const xWon = s.h2hW[x * n + team]!;
+        const tied = s.h2hT[team * n + x]!;
+        const [worst, best] = [num * teamConf.den, (num + 2 * open) * teamConf.den];
+        const teamPct = teamConf.num * 2 * all;
+        const [ahead, behind] = make ? [x, team] : [team, x];
+        if (make ? teamWon > 0 : xWon > 0) return false;
+        if (make ? worst > teamPct : best < teamPct) return true;
+        if (!alone || (make ? worst < teamPct : best > teamPct)) return false;
+        if ((make ? xWon : teamWon) > 0 && tied === 0) return true;
+        if (!commonGamesNext || xWon + teamWon + tied > 0) return false;
+        const [[aheadLo, , aheadDen], [, behindHi, behindDen]] = commonRanges([ahead, behind]) as [[number, number, number], [number, number, number]];
+        return aheadDen >= 8 && behindDen >= 8 && aheadLo * behindDen > behindHi * aheadDen;
       });
       if (sure.length === 0) continue;
       // The division's winner, when level, must be a club that counts exactly when the bound counts it: a sure club in
@@ -334,36 +373,136 @@ export function exactSearch(
     return any ? settled : undefined;
   };
 
-  // Forced losses (D67). In a make search for the division or the top seed, every rival must finish below the team, or
-  // level without being settled ahead of it: one above it, or settled ahead when level, is ahead of it in the division
-  // or is (or trails) a division winner ahead of it. A rival with no room left, one more point from that, loses every
-  // open game in every witness, so those games are played as losses at once; their opponents may then run out of room
-  // in turn. A rival already past it, or two without room meeting, leaves no witness. Returns null for that, else
-  // whether it forced any game (pushed on `forced`).
-  const forcesLosses = make && target !== 'playoffs' && games(team) > 0;
-  const noRoom = new Uint8Array(n);
-  const forceLosses = (forced: number[]): boolean | null => {
-    const tNum = s.pctNum(team);
-    const tG = games(team);
-    noRoom.fill(0);
-    for (const i of rivals) {
-      const limit = tNum * games(i);
-      const most = levelSettled[i] === 1 ? Math.ceil(limit / tG) - 1 : Math.floor(limit / tG);
-      if (s.pctNum(i) > most) return null;
-      if (s.pctNum(i) === most && left[i]! > 0) noRoom[i] = 1;
-    }
+  // Forced results (D67, D72): results every witness has, played at once. Each comes from the state at the start of a
+  // pass, and every witness of that state has all of them, so a pass plays them together; where a move depends on the
+  // room a club has left, the room is read from the current state (a forced game gives the other club points).
+  // - Make, division or top seed: every rival must finish below the team, or level without being settled ahead of it
+  //   (one above it, or settled ahead when level, is ahead of it in the division or is, or trails, a division winner
+  //   ahead of it), so it has a most it may finish with. The max flow that checks every rival can stay there also
+  //   finds the tight ones, which finish at exactly their most in every witness with all of it from games among
+  //   themselves (`stayBelowTight`). A tight rival loses every other game, and one with a single such game left takes
+  //   exactly the points it has room for from it. A rival with no room is tight on its own (D67). (A rival with one
+  //   point of room can't win either: the search drops that result when it branches.)
+  // - Make, playoff spot: when a club of the team's division is surely ahead of it, and the clubs surely ahead fill all
+  //   but one wild card even without each division's best (a division winner), a club with no room in a division that
+  //   already has a club surely ahead loses every open game: a point would put it ahead too, filling the last one.
+  // - Miss: a rival the team can't miss without (no set of clubs that can get ahead of it makes it miss when this one
+  //   doesn't), and that needs every open game to get ahead, wins them all.
+  // Returns whether a witness can remain, whether a result was played (pushed on `forced`), and whether the flow
+  // already checked the points-only bound at this state.
+  const propagates = games(team) > 0;
+  const isRival = new Uint8Array(n);
+  for (const i of rivals) isRival[i] = 1;
+  // A rival's room: the points it may still take without counting against the team in a make search.
+  const roomOf = (i: number): number => {
+    if (!isRival[i]) return Infinity;
+    const limit = s.pctNum(team) * games(i);
+    const most = levelSettled[i] === 1 ? Math.ceil(limit / games(team)) - 1 : Math.floor(limit / games(team));
+    return most - s.pctNum(i);
+  };
+  // The fewest points with which rival i can count against the team in a miss search.
+  const fewestToCount = (i: number): number => {
+    const limit = s.pctNum(team) * games(i);
+    return levelSettled[i] === -1 ? Math.floor(limit / games(team)) + 1 : Math.ceil(limit / games(team));
+  };
+  const tight = new Uint8Array(n);
+  const forcedClub = new Uint8Array(n);
+  const perDivision = new Int32Array(idx.divTeams.length);
+  const propagate = (forced: number[], ties: ((i: number) => boolean | undefined) | undefined): { ok: boolean; progressed: boolean; flowChecked: boolean } => {
+    if (!propagates) return { ok: true, progressed: false, flowChecked: false };
     let progressed = false;
-    for (const i of rivals) {
-      if (!noRoom[i]) continue;
-      for (const g of idx.teamGames[i]!) {
-        if (s.result[g] !== UNPLAYED) continue;
-        if (noRoom[idx.home[g] === i ? idx.away[g]! : idx.home[g]!]) return null;
-        play(g, idx.home[g] === i ? AWAY_WIN : HOME_WIN);
-        forced.push(g);
-        progressed = true;
+    const force = (g: number, outcome: Outcome) => {
+      play(g, outcome);
+      forced.push(g);
+      progressed = true;
+    };
+    // Plays every open game of the marked clubs as a win (or a loss) for them; false if two marked clubs meet.
+    const forceAll = (win: boolean): boolean => {
+      for (const i of rivals) {
+        if (!forcedClub[i]) continue;
+        for (const g of idx.teamGames[i]!) {
+          if (s.result[g] !== UNPLAYED) continue;
+          if (forcedClub[idx.home[g] === i ? idx.away[g]! : idx.home[g]!]) return false;
+          force(g, (idx.home[g] === i) === win ? HOME_WIN : AWAY_WIN);
+        }
       }
+      return true;
+    };
+
+    if (make && target !== 'playoffs') {
+      const pr = buildProblem(idx, s, rules, team, target, question, false, 'search', ties);
+      const flowTight = stayBelowTight(pr);
+      if (!flowTight) return { ok: false, progressed, flowChecked: true };
+      tight.fill(0);
+      for (const i of rivals) {
+        if (roomOf(i) < 0) return { ok: false, progressed, flowChecked: true };
+        if (roomOf(i) === 0 && left[i]! > 0) tight[i] = 1;
+      }
+      pr.teams.forEach((c, k) => {
+        if (flowTight[k]) tight[c] = 1;
+      });
+      for (const i of rivals) {
+        if (!tight[i] || left[i] === 0) continue;
+        let inside = -1;
+        let insideOpen = 0;
+        for (const g of idx.teamGames[i]!) {
+          if (s.result[g] !== UNPLAYED) continue;
+          if (!tight[idx.home[g] === i ? idx.away[g]! : idx.home[g]!]) {
+            force(g, idx.home[g] === i ? AWAY_WIN : HOME_WIN);
+          } else {
+            insideOpen++;
+            inside = g;
+          }
+        }
+        if (insideOpen !== 1) continue;
+        const room = roomOf(i);
+        if (room < 0 || room > 2) return { ok: false, progressed, flowChecked: true };
+        force(inside, room === 1 ? TIE : (room === 2) === (idx.home[inside] === i) ? HOME_WIN : AWAY_WIN);
+      }
+      return { ok: true, progressed, flowChecked: true };
     }
-    return progressed;
+
+    forcedClub.fill(0);
+    perDivision.fill(0);
+    const wildCards = rules.format.wildCards;
+    if (make) {
+      let ahead = 0;
+      let ownAhead = 0;
+      for (const i of rivals) {
+        if (roomOf(i) >= 0) continue;
+        ahead++;
+        perDivision[idx.divOf[i]!]!++;
+        if (idx.divOf[i] === ownDivision) ownAhead++;
+      }
+      let aheadAsWildCards = ahead;
+      for (const k of perDivision) if (k > 0) aheadAsWildCards--;
+      if (ownAhead > 0 && aheadAsWildCards >= wildCards) return { ok: false, progressed, flowChecked: false };
+      if (ownAhead === 0 || aheadAsWildCards < wildCards - 1) return { ok: true, progressed, flowChecked: false };
+      for (const i of rivals) if (perDivision[idx.divOf[i]!]! > 0 && roomOf(i) === 0 && left[i]! > 0) forcedClub[i] = 1;
+      return { ok: forceAll(false), progressed, flowChecked: false };
+    }
+
+    // Miss: the clubs that can still get ahead, and whether they can make the team miss.
+    const canCount = (i: number) => s.pctNum(i) + 2 * left[i]! >= fewestToCount(i);
+    let total = 0;
+    let own = 0;
+    for (const i of rivals) {
+      if (!canCount(i)) continue;
+      total++;
+      perDivision[idx.divOf[i]!]!++;
+      if (idx.divOf[i] === ownDivision) own++;
+    }
+    let asWildCards = total;
+    for (const k of perDivision) if (k > 0) asWildCards--;
+    const misses = (count: number, inDivision: number, wild: number) =>
+      target === 'division' ? inDivision > 0 : target === 'top_seed' ? count > 0 : inDivision > 0 && wild >= wildCards;
+    if (!misses(total, own, asWildCards)) return { ok: false, progressed, flowChecked: false };
+    for (const i of rivals) {
+      if (!canCount(i) || left[i] === 0 || s.pctNum(i) + 2 * left[i]! !== fewestToCount(i)) continue;
+      const d = idx.divOf[i]!;
+      if (!misses(total - 1, own - (d === ownDivision ? 1 : 0), asWildCards - (perDivision[d]! > 1 ? 1 : 0))) forcedClub[i] = 1;
+    }
+    return { ok: forceAll(true), progressed, flowChecked: false };
   };
 
   let nodes = 0;
@@ -543,20 +682,24 @@ export function exactSearch(
     const forced: number[] = [];
     try {
       let ties = settleTies();
-      for (let progressed = forcesLosses; progressed; ) {
-        const r = forceLosses(forced);
-        if (r === null) return false;
-        progressed = r;
-        if (r) ties = settleTies();
+      let flowChecked = false;
+      for (;;) {
+        const r = propagate(forced, ties);
+        if (!r.ok) return false;
+        flowChecked = r.flowChecked;
+        if (!r.progressed) break;
+        ties = settleTies();
       }
-      if (branchAndBound(buildProblem(idx, s, rules, team, target, question, false, 'search', ties), deadline).found === false) return false;
+      if (!flowChecked && branchAndBound(buildProblem(idx, s, rules, team, target, question, false, 'search', ties), deadline).found === false) return false;
       if (branchAndBound(buildProblem(idx, s, rules, team, target, question, false, 'other'), deadline).found === true) {
         if (opts.witness) name();
         return true;
       }
       const g = pick();
-      if (g >= 0) return branch(g, tryOrder(g));
-      return judge();
+      if (g < 0) return judge();
+      // A rival with one point of room can't win (D72).
+      const order = make && target !== 'playoffs' && propagates ? tryOrder(g).filter((o) => !(o === HOME_WIN && roomOf(idx.home[g]!) === 1) && !(o === AWAY_WIN && roomOf(idx.away[g]!) === 1)) : tryOrder(g);
+      return branch(g, order);
     } finally {
       for (let k = forced.length - 1; k >= 0; k--) undo(forced[k]!);
     }

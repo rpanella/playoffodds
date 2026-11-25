@@ -14,7 +14,7 @@ import { NeedGames, type Projection, type TieContext, type TieResolver } from '.
 import { computeSeeding } from '../src/core/seeding';
 import { strengthOfVictory, type Step } from '../src/core/steps';
 import { AWAY_WIN, HOME_WIN, TIE, type Outcome } from '../src/types';
-import { divisionalSeason, randomSeason, scenario } from './helpers';
+import { divisionalSeason, fullScenario, randomSeason, scenario } from './helpers';
 
 interface Possible {
   make: boolean;
@@ -312,6 +312,48 @@ describe('exact clinch search', () => {
     const { idx, baseline, rules } = prepareSeason(divisionalSeason(200169, 6, 12, 0.02, 0));
     const n1 = idx.teamIndex.get('n1')!;
     expect(exactSearch(idx, baseline, rules, n1, 'playoffs', 'eliminated', { maxNodes: 3024 }).found).toBe(false);
+  });
+
+  it('reads the room a rival has left after the results forced before it (D72)', () => {
+    // Found by the cross-engine check of 2026 week 12 lists: a version that forced tight rivals' results with the room
+    // they had at the start of the pass proved the Saints and the Bucs out of the top seed after these results in one
+    // node, though a completion gets each of them the top seed.
+    const input = JSON.parse(readFileSync(fileURLToPath(new URL('../fixtures/nfl/2026-week12.input.json', import.meta.url)), 'utf8')) as StandingsInput;
+    const { idx, baseline, rules } = prepareSeason(input);
+    const id = (ab: string) => idx.teamIndex.get(`nfl-${ab}`)!;
+    const cases: [string, string[]][] = [
+      ['no', ['no@cin cin', 'gb@lar lar', 'chi@det chi', 'nyg@ind tie']],
+      ['tb', ['car@tb car', 'gb@lar lar', 'chi@det chi', 'nyg@ind tie']],
+    ];
+    for (const [team, results] of cases) {
+      const s = new SeasonState(idx);
+      s.copyFrom(baseline);
+      for (const result of results) {
+        const [, away, home, winner] = /^(\w+)@(\w+) (\w+)$/.exec(result)!;
+        const g = idx.teamGames[id(home!)]!.find((x) => s.result[x] === 0 && idx.away[x] === id(away!))!;
+        s.apply(g, winner === 'tie' ? TIE : winner === home ? HOME_WIN : AWAY_WIN);
+      }
+      const r = exactSearch(idx, s, rules, id(team), 'top_seed', 'eliminated', { witness: true, maxNodes: 50_000 });
+      expect(r.found, `${team} top seed`).toBe(true);
+      expect(waysUnder(idx, s, rules, r.witness!, id(team), 'top_seed'), `${team} witness`).toContain(true);
+    }
+  });
+
+  it('limits only rivals by the room they have (D72)', () => {
+    // From the D72 review: e2's open game is against xe1, an NFC club. Read as if xe1 also had to stay below e1, both
+    // had one point of room, so the search tried only a tie, and e1, which takes the division when xe1 wins, was
+    // called eliminated.
+    const input = fullScenario([
+      'e1<xe1', 'e1>e3', 'e1<xs1', 'e1=xw1',
+      'e2>xe2', 'e2<xn2', 'e2<xs2', '?e2>xe1',
+      'e3<xe1', 'e3>xn3', 'e3=xs3',
+      'xe1=xw2', 'xe1<xn2', 'xe1<xs2', 'xe1<xe2', 'xe1<xw3',
+    ]);
+    const { idx, baseline, rules } = prepareSeason(input);
+    expect(exactSearch(idx, baseline, rules, idx.teamIndex.get('e1')!, 'division', 'eliminated').found).toBe(true);
+    // xe1 winning: e1 and e3 end 1-2-1, and e1 beat e3.
+    const played: StandingsInput = { ...input, games: input.games.map((g) => (g.status === 'final' ? g : { ...g, status: 'final', home_score: 10, away_score: 20 })) };
+    expect(computeStandings(played).teams.find((t) => t.id === 'e1')!.division_winner).toBe(true);
   });
 
   it('decides every team and target once the season is over', () => {
