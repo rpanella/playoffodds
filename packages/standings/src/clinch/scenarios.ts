@@ -46,6 +46,7 @@ import { STANDINGS_VERSION } from '../version';
 import type { ClinchState } from './compute';
 import { exactSearch, type ExactResult } from './exact';
 import { ANY, covers, irredundant, meets, primeImplicants, type Cube } from './implicants';
+import type { IntegerSolver } from './milp';
 import { buildProblem, type ClinchQuestion, type ClinchTarget } from './problem';
 import { branchAndBound } from './solvers';
 
@@ -87,6 +88,11 @@ export interface Scenario {
   searches?: Record<SearchKind, [number, number]>;
   /** With `opts.diagnostics`: cubes kept without a search, because a stronger list for the team had kept them. */
   borrowed?: number;
+  /**
+   * Some way listed rests on the integer program (D73): an exact search it settled for this list, or for a stronger
+   * one it shares kept cubes with. Re-proved in the background.
+   */
+  by_solver: boolean;
 }
 
 /** `scenarios-output/1`. */
@@ -109,6 +115,8 @@ export interface ScenariosOutput {
   carried: string[];
   /** Each team and target not yet clinched or eliminated, both ways. */
   scenarios: Scenario[];
+  /** Whether an integer-program solver was given (D73). */
+  solver: boolean;
   runtime_ms: number;
 }
 
@@ -142,6 +150,8 @@ export interface ScenarioOptions {
   maxAlternatives?: number;
   /** Report the searches behind each list (`Scenario.searches`). */
   diagnostics?: boolean;
+  /** An integer-program solver (HiGHS) for eliminations from the top seed or the playoffs (D73). */
+  solver?: IntegerSolver;
 }
 
 /** What every question shares. */
@@ -153,6 +163,7 @@ interface Context {
   week: number[];
   inWeek: Uint8Array;
   maxNodes?: number;
+  solver?: IntegerSolver;
 }
 
 /** Refinement depth for a witness the default depth left unverified (exact.ts): deep enough to name a real one. */
@@ -198,6 +209,8 @@ class Explorer {
    */
   stronger: Explorer[] = [];
   readonly searches: Record<SearchKind, [number, number]> = { out_of_reach: [0, 0], decide: [0, 0], rule_out: [0, 0], transfer: [0, 0], widen: [0, 0], learn: [0, 0] };
+  /** Some search here was settled by the integer program (D73). */
+  bySolver = false;
   /** Regions of this week's results where nothing decides it (each game a mask of results, `ANY` for any), learned. */
   private readonly regions: Cube[] = [];
   private readonly witnesses: Int8Array[] = [];
@@ -566,7 +579,8 @@ class Explorer {
   private search(kind: Exclude<SearchKind, 'out_of_reach'>, s: SeasonState, question: ClinchQuestion, opts: Parameters<typeof exactSearch>[6]): ExactResult {
     const { idx, rules } = this.ctx;
     const started = performance.now();
-    const r = exactSearch(idx, s, rules, this.team, this.target, question, { ...opts, maxNodes: this.ctx.maxNodes });
+    const r = exactSearch(idx, s, rules, this.team, this.target, question, { ...opts, maxNodes: this.ctx.maxNodes, ...(this.ctx.solver ? { solver: this.ctx.solver } : {}) });
+    if (r.solver === 'infeasible') this.bySolver = true;
     const tally = this.searches[kind];
     tally[0]++;
     tally[1] += performance.now() - started;
@@ -860,7 +874,7 @@ export function computeScenarios(input: StandingsInput, opts: ScenarioOptions = 
   const { week, games, carried } = thisWeek(input, idx, baseline);
   const inWeek = new Uint8Array(idx.gameIds.length);
   for (const g of games) inWeek[g] = 1;
-  const ctx: Context = { idx, rules, baseline, week: games, inWeek, maxNodes: opts.maxNodes };
+  const ctx: Context = { idx, rules, baseline, week: games, inWeek, maxNodes: opts.maxNodes, ...(opts.solver ? { solver: opts.solver } : {}) };
   const targets: ClinchTarget[] = ['playoffs', 'division', ...(rules.format.byes > 0 ? (['top_seed'] as const) : [])];
   const end = started + (opts.totalTimeLimitMs ?? 240_000);
   const searchMs = opts.searchTimeLimitMs ?? 1000;
@@ -871,7 +885,8 @@ export function computeScenarios(input: StandingsInput, opts: ScenarioOptions = 
   const open = (team: number, target: ClinchTarget): boolean => {
     const st = known.get(`${idx.teamIds[team]}|${target}`);
     if (st !== undefined) return st.status === 'alive';
-    const ask = (q: ClinchQuestion) => exactSearch(idx, baseline, rules, team, target, q, { deadline: performance.now() + searchMs, maxNodes: opts.maxNodes }).found;
+    const ask = (q: ClinchQuestion) =>
+      exactSearch(idx, baseline, rules, team, target, q, { deadline: performance.now() + searchMs, maxNodes: opts.maxNodes, ...(opts.solver ? { solver: opts.solver } : {}) }).found;
     return ask('clinched') !== false && ask('eliminated') !== false;
   };
 
@@ -970,7 +985,8 @@ export function computeScenarios(input: StandingsInput, opts: ScenarioOptions = 
     const searches = opts.diagnostics
       ? { searches: Object.fromEntries(Object.entries(e.searches).map(([k, [n, ms]]) => [k, [n, Math.round(ms)]])) as Scenario['searches'], borrowed: e.borrowed }
       : {};
-    return { team: idx.teamIds[e.team]!, target: e.target, outcome: e.outcome, complete, alternatives, cubes: e.cubes, runtime_ms: Math.round(e.ms), ...searches };
+    const bySolver = e.bySolver || e.stronger.some((x) => x.bySolver);
+    return { team: idx.teamIds[e.team]!, target: e.target, outcome: e.outcome, complete, alternatives, cubes: e.cubes, runtime_ms: Math.round(e.ms), by_solver: bySolver, ...searches };
   });
 
   return {
@@ -985,6 +1001,7 @@ export function computeScenarios(input: StandingsInput, opts: ScenarioOptions = 
     games: games.map((g) => idx.gameIds[g]!),
     carried: carried.map((g) => idx.gameIds[g]!),
     scenarios,
+    solver: opts.solver !== undefined,
     runtime_ms: Math.round(performance.now() - started),
   };
 }

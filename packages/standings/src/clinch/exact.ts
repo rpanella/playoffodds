@@ -23,6 +23,7 @@ import { SeasonState, type SeasonIndex } from '../core/season';
 import { seedingContext } from '../core/seeding';
 import { AWAY_WIN, HOME_WIN, TIE, UNPLAYED, type Outcome } from '../types';
 import { meetConditions } from './linear';
+import { eliminationModel, solveModel, type IntegerSolver } from './milp';
 import { buildProblem, type ClinchQuestion, type ClinchTarget } from './problem';
 import { branchAndBound, stayBelowTight } from './solvers';
 
@@ -78,6 +79,11 @@ export interface ExactResult {
   witness?: Int8Array;
   /** The witness rests on a strength-of-victory or schedule choice the search didn't refine (past `refineDepth`). */
   unverified?: boolean;
+  /**
+   * The answer came from the integer program (D73): it has no solution (no witness, proved by the solver, not the
+   * search), or it gave a candidate the search confirmed as a witness.
+   */
+  solver?: 'infeasible' | 'candidate';
 }
 
 const TIMEOUT = Symbol('timeout');
@@ -93,6 +99,9 @@ const MAX_SETTLED_LEVEL = 8;
  *                       asks whether the team can still be sure to make it.
  * @param opts.conditions  Settle strength of victory and schedule by their conditions on open games before branching
  *                       on those games (default true; false for tests of the branching).
+ * @param opts.solver    An integer-program solver (HiGHS) for eliminations from the top seed or the playoffs that the
+ *                       restarts leave open (D73); without one the search runs to the end on its own.
+ * @param opts.solverFirst  Ask the solver before searching at all, for tests of its model.
  */
 export function exactSearch(
   idx: SeasonIndex,
@@ -101,7 +110,17 @@ export function exactSearch(
   team: number,
   target: ClinchTarget,
   question: ClinchQuestion,
-  opts: { winsOut?: boolean; deadline?: number; maxNodes?: number; refineDepth?: number; witness?: boolean; allTies?: boolean; conditions?: boolean } = {},
+  opts: {
+    winsOut?: boolean;
+    deadline?: number;
+    maxNodes?: number;
+    refineDepth?: number;
+    witness?: boolean;
+    allTies?: boolean;
+    conditions?: boolean;
+    solver?: IntegerSolver;
+    solverFirst?: boolean;
+  } = {},
 ): ExactResult {
   const deadline = opts.deadline ?? Infinity;
   const maxNodes = opts.maxNodes ?? Infinity;
@@ -906,9 +925,39 @@ export function exactSearch(
       throw e;
     }
   };
+  // The integer program (D73): no solution proves the team out; a solution is a candidate, judged by the search
+  // with the open games it sets (a short one, without the solver), and a witness only if that finds one.
+  let solverAnswer: 'infeasible' | 'candidate' | undefined;
+  const solve = (): boolean | undefined => {
+    if (!opts.solver || !make || opts.allTies || (target !== 'top_seed' && target !== 'playoffs')) return undefined;
+    const seconds = Math.min(2, (deadline - performance.now()) / 1000);
+    if (seconds < 0.05) return undefined;
+    const model = eliminationModel(idx, s, rules, team, target);
+    if (!model) return undefined;
+    if (model.kind === 'impossible') return false;
+    const answer = solveModel(opts.solver, model, seconds);
+    if (answer === 'infeasible') {
+      solverAnswer = 'infeasible';
+      return false;
+    }
+    if (!answer) return undefined;
+    const candidate = new SeasonState(idx);
+    candidate.copyFrom(s);
+    model.games.forEach((g, k) => candidate.apply(g, answer[k]!));
+    const judged = exactSearch(idx, candidate, rules, team, target, question, {
+      deadline: Math.min(deadline, performance.now() + 1000),
+      witness: true,
+      ...(opts.refineDepth !== undefined ? { refineDepth: opts.refineDepth } : {}),
+    });
+    nodes += judged.nodes;
+    if (judged.found !== true || judged.unverified) return undefined;
+    if (opts.witness) witness = judged.witness;
+    solverAnswer = 'candidate';
+    return true;
+  };
   try {
-    let found: boolean | undefined;
-    if (maxNodes > 1000) {
+    let found: boolean | undefined = opts.solverFirst ? solve() : undefined;
+    if (found === undefined && maxNodes > 1000) {
       found = attempt(200);
       const restartNodes = Math.min(4000, Math.floor(maxNodes / 3));
       for (let k = 0; found === undefined && k < LUBY.length && nodes < restartNodes; k++) {
@@ -917,8 +966,17 @@ export function exactSearch(
       }
       ownOrder();
     }
+    if (found === undefined && !opts.solverFirst) found = solve();
     found ??= attempt(Infinity)!;
-    return { found, nodes, leaves, needs, conditions: conditionsSettled, ...(found ? { witness, unverified } : {}) };
+    return {
+      found,
+      nodes,
+      leaves,
+      needs,
+      conditions: conditionsSettled,
+      ...(found ? { witness, unverified } : {}),
+      ...(solverAnswer !== undefined && found === (solverAnswer === 'candidate') ? { solver: solverAnswer } : {}),
+    };
   } catch (e) {
     if (e === TIMEOUT) return { found: null, nodes, leaves, needs, conditions: conditionsSettled };
     throw e;

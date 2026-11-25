@@ -67,6 +67,7 @@ class ClinchRunner
                     'status' => $c['status'],
                     'controls_destiny' => $c['controls_destiny'],
                     'timed_out' => $c['timed_out'],
+                    'by_solver' => $c['by_solver'] ?? false,
                     'method_version' => $clinch['method'],
                 ]);
             }
@@ -75,6 +76,9 @@ class ClinchRunner
                 'method' => $clinch['method'],
                 'runtime_ms' => $clinch['runtime_ms'],
                 'timed_out' => count(array_filter($clinch['statuses'], fn (array $c): bool => $c['timed_out'])),
+                // Whether the tool had its integer-program solver, and the eliminations it alone proved (D73).
+                'solver' => $clinch['solver'] ?? false,
+                'by_solver' => count(array_filter($clinch['statuses'], fn (array $c): bool => $c['by_solver'] ?? false)),
             ];
         });
     }

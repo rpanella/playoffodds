@@ -101,6 +101,7 @@ class ScenarioRunner
                     'outcome' => $sc['outcome'],
                     'week' => $output['week'],
                     'complete' => $sc['complete'],
+                    'by_solver' => $sc['by_solver'] ?? false,
                     'alternatives' => array_map(fn (array $alternative): array => array_map(fn (array $c): array => [
                         'game_id' => $gameId($c['game']),
                         'results' => $c['results'],
@@ -119,6 +120,8 @@ class ScenarioRunner
                 'runtime_ms' => $output['runtime_ms'],
                 'lists' => count($output['scenarios']),
                 'incomplete' => count(array_filter($output['scenarios'], fn (array $sc): bool => ! $sc['complete'])),
+                'solver' => $output['solver'] ?? false,
+                'by_solver' => count(array_filter($output['scenarios'], fn (array $sc): bool => $sc['by_solver'] ?? false)),
             ];
         });
     }

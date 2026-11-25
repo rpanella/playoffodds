@@ -40,6 +40,13 @@ return [
     // minutes never holds up the next odds run.
     'clinch_queue' => env('SNAPSHOT_CLINCH_QUEUE', 'clinch'),
 
+    // Eliminations the integer program proved (D73), searched again by the exact search alone after a snapshot's
+    // scenarios: per search, and for the whole run (within the engine's `timeout`).
+    'reproof' => [
+        'search_ms' => (int) env('SNAPSHOT_REPROOF_SEARCH_MS', 30000),
+        'total_ms' => (int) env('SNAPSHOT_REPROOF_TOTAL_MS', 240000),
+    ],
+
     'engine' => [
         'node' => env('NODE_BINARY', 'node'),
         'simulate' => base_path('packages/cli/dist/simulate.mjs'),

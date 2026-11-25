@@ -53,6 +53,18 @@ class EngineCli
         return $this->run('scenarios', [config()->string('snapshots.engine.standings'), 'scenarios'], $input);
     }
 
+    /**
+     * Eliminations the integer program proved, searched again without it (D73): per claim `confirmed`,
+     * `contradicted` (a completion gets the team in) or `undecided`.
+     *
+     * @param  array<string, mixed>  $input  The stored input, with `claims` and optional time limits.
+     * @return array<string, mixed>
+     */
+    public function reprove(array $input): array
+    {
+        return $this->run('reprove', [config()->string('snapshots.engine.standings'), 'reprove'], $input);
+    }
+
     /** A hash of both bundles, so any change to the engine or the standings package changes it. */
     public function build(): string
     {

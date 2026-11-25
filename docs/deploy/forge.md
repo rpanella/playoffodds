@@ -121,8 +121,10 @@ Set these up after the first deploy, once the site's `current` directory exists.
 - **Queue workers:** add two workers (Forge daemons), each with connection `redis`, sleep `3` and 1 process:
   - queue `default`, timeout `600`: the after-finals checks queued by webhooks and polls, which publish odds and standings.
   - queue `clinch`, timeout `420`: the clinch searches queued after a publish with new results (02 §3 step 8), and
-    then that snapshot's clinching scenarios (step 9). Each takes up to about 3–4 minutes, so they have their own
-    worker and never hold up an odds run. On the t3.small the two workers can run at once, one vCPU each; watch the
+    then that snapshot's clinching scenarios (step 9), then, when any of its eliminations rest on the HiGHS solver,
+    a search of those again without it (D73; a contradiction is logged as an error). Each takes up to about 3–4
+    minutes, so they have their own worker and never hold up an odds run. HiGHS comes from `npm ci` (a pinned
+    dependency, loaded at run time); the clinch diagnostics record `solver: false` if it failed to load. On the t3.small the two workers can run at once, one vCPU each; watch the
     CPU credit balance on game days. A job that failed twice shows in `php artisan queue:failed`;
     `php artisan queue:retry all` runs it again.
 - **After a deploy that adds or changes the scenarios:** snapshots published before it have none, and pages say

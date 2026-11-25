@@ -5,9 +5,11 @@
 // status computeClinch reports.
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import highsLoader from 'highs';
+import { beforeAll, describe, expect, it } from 'vitest';
 import { computeClinch, computeStandings, prepareSeason, SeasonState, type RulesModule, type SeasonIndex, type StandingsInput } from '../src';
 import { exactSearch } from '../src/clinch/exact';
+import type { IntegerSolver } from '../src/clinch/milp';
 import { buildProblem, CLINCH_TARGETS, type ClinchTarget } from '../src/clinch/problem';
 import { branchAndBound } from '../src/clinch/solvers';
 import { NeedGames, type Projection, type TieContext, type TieResolver } from '../src/core/context';
@@ -142,6 +144,13 @@ const DIVISIONAL = [
 // played out to a witness.
 const totals = { tiebreakOnly: 0, refinements: 0, impossible: 0, impossibleAllTies: 0, realized: 0 };
 let witnesses = 0;
+// Eliminations from the top seed or the playoffs the integer program answered first (D73): with no solution, or with
+// a candidate the search confirmed.
+const solverAnswers = { infeasible: 0, candidate: 0 };
+let highs: IntegerSolver;
+beforeAll(async () => {
+  highs = (await highsLoader()) as unknown as IntegerSolver;
+});
 
 /** Whether the team reaches the target under `witness`'s results, for each way the unknowable steps could go. */
 function waysUnder(idx: SeasonIndex, baseline: SeasonState, rules: RulesModule, witness: Int8Array, team: number, target: ClinchTarget): boolean[] {
@@ -169,7 +178,7 @@ function waysUnder(idx: SeasonIndex, baseline: SeasonState, rules: RulesModule, 
 }
 
 /** Every AFC team and target against the oracle, then every status computeClinch reports. */
-function matchesOracle(input: StandingsInput, seed: number): void {
+function matchesOracle(input: StandingsInput, seed: number | string): void {
     const { idx, baseline, rules } = prepareSeason(input);
     const possible = oracle(input);
     for (const team of idx.confTeams[idx.conferenceNames.indexOf('AFC')]!) {
@@ -191,6 +200,13 @@ function matchesOracle(input: StandingsInput, seed: number): void {
         // Branching on the open games alone, as when the conditions leave a pick undecided.
         expect(search('clinched', false, false), `${label}: a world where it misses (no conditions)`).toBe(p.miss);
         expect(search('eliminated', false, false), `${label}: a world where it makes it (no conditions)`).toBe(p.make);
+        // The integer program first (D73): its "no solution" must be right, and so must the witness from its candidate.
+        if (target !== 'division') {
+          const r = exactSearch(idx, baseline, rules, team, target, 'eliminated', { refineDepth: Infinity, solver: highs, solverFirst: true, witness: true });
+          expect(r.found, `${label}: a world where it makes it (solver first)`).toBe(p.make);
+          if (r.solver) solverAnswers[r.solver]++;
+          if (r.found) expect(waysUnder(idx, baseline, rules, r.witness!, team, target), `${label}: solver witness`).toContain(true);
+        }
         // Every way the unknowable steps go (clinching scenarios rule cubes out with this).
         const sure = (question: 'clinched' | 'eliminated') => {
           const r = exactSearch(idx, baseline, rules, team, target, question, { refineDepth: Infinity, allTies: true });
@@ -243,12 +259,28 @@ describe('exact clinch search', () => {
     matchesOracle(divisionalSeason(90000 + seed, extra, unplayed, ties, dropped), seed);
   });
 
-  it('exercised claims only tiebreakers can make, strength-of-victory refinement and its conditions', () => {
+  // Two holes in the research prototype's integer program (D73), from sweeps with it asked first, each a false
+  // playoff elimination: head-to-head required of the team's division though a club in the tie had no games among
+  // them (random schedules: 3220, 3557, 3606); and a third club that keeps a wild-card tie from coming down to two
+  // allowed only if it was its division's first representative, though one named in an earlier round passes that
+  // place on (a season with many ties, 70730).
+  it.each([
+    { name: 'random 3220', input: () => randomSeason(3220, 4, 5, 4, 0.15) },
+    { name: 'random 3557', input: () => randomSeason(3557, 5, 5, 4, 0.15) },
+    { name: 'random 3606', input: () => randomSeason(3606, 4, 5, 4, 0.15) },
+    { name: 'divisional 70730', input: () => divisionalSeason(70730, 8, 7, 0.15, 0) },
+  ])('matches the unreduced oracle with the integer program first ($name)', ({ name, input }) => {
+    matchesOracle(input(), name);
+  });
+
+  it('exercised claims only tiebreakers can make, strength-of-victory refinement and its conditions, and the solver', () => {
     expect(totals.tiebreakOnly).toBeGreaterThan(10);
     expect(totals.refinements).toBeGreaterThan(0);
     expect(totals.impossible).toBeGreaterThan(0);
     expect(totals.impossibleAllTies).toBeGreaterThan(0);
     expect(totals.realized).toBeGreaterThan(0);
+    expect(solverAnswers.infeasible).toBeGreaterThan(20);
+    expect(solverAnswers.candidate).toBeGreaterThan(20);
     expect(witnesses).toBeGreaterThan(500);
   });
 

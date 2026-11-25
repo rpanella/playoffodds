@@ -2,6 +2,7 @@ import { prepareSeason } from '../standings';
 import type { StandingsInput } from '../types';
 import { STANDINGS_VERSION } from '../version';
 import { exactSearch } from './exact';
+import type { IntegerSolver } from './milp';
 import type { ClinchQuestion, ClinchTarget } from './problem';
 
 /** Bump when the clinch method changes; snapshots record it with each status (features/14 §3). */
@@ -20,6 +21,8 @@ export interface ClinchStatus {
   controls_destiny: boolean | null;
   /** A search hit its time limit: the `alive` status makes no claim, or `controls_destiny` is undecided (null). */
   timed_out: boolean;
+  /** Eliminated as proved by the integer program (D73), not the search; re-proved in the background. */
+  by_solver: boolean;
 }
 
 /** `clinch-output/1`. */
@@ -33,6 +36,8 @@ export interface ClinchOutput {
   as_of: string | null;
   targets: ClinchTarget[];
   statuses: ClinchStatus[];
+  /** Whether an integer-program solver was given (D73). */
+  solver: boolean;
   runtime_ms: number;
 }
 
@@ -59,6 +64,8 @@ export interface ClinchOptions {
   destiny?: boolean;
   /** A node budget per search instead of time, so tests get the same answer on any machine (one pass, at `timeLimitMs`). */
   maxNodes?: number;
+  /** An integer-program solver (HiGHS) for eliminations from the top seed or the playoffs the search can't settle (D73). */
+  solver?: IntegerSolver;
 }
 
 /**
@@ -81,16 +88,23 @@ export function computeClinch(input: StandingsInput, opts: ClinchOptions = {}): 
 
   // Answers (is there a witness?) per team, target, question and wins-out, kept across passes with the time each
   // search had: one that ran out is asked again only with more time.
-  const known = new Map<string, { found: boolean | null; ms: number }>();
+  const known = new Map<string, { found: boolean | null; ms: number; bySolver: boolean }>();
   const ask = (team: number, target: ClinchTarget, question: ClinchQuestion, winsOut: boolean, ms: number): boolean | null => {
     const key = `${team}|${target}|${question}|${winsOut}`;
     const before = known.get(key);
     if (before && (before.found !== null || before.ms >= ms)) return before.found;
     if (performance.now() >= end) return null;
-    const found = exactSearch(idx, baseline, rules, team, target, question, { winsOut, deadline: Math.min(performance.now() + ms, end), maxNodes: opts.maxNodes }).found;
-    known.set(key, { found, ms });
-    return found;
+    const r = exactSearch(idx, baseline, rules, team, target, question, {
+      winsOut,
+      deadline: Math.min(performance.now() + ms, end),
+      maxNodes: opts.maxNodes,
+      ...(opts.solver ? { solver: opts.solver } : {}),
+    });
+    known.set(key, { found: r.found, ms, bySolver: r.solver === 'infeasible' });
+    return r.found;
   };
+  // Whether the team's elimination from a target, as last asked, was proved by the solver.
+  const solved = (team: number, target: ClinchTarget) => known.get(`${team}|${target}|eliminated|false`)?.bySolver === true;
 
   // A witness (true), none (false) or unknown (null), per target. "Miss" asks for a completion in which the team
   // misses the target (none: clinched); "make" for one in which it reaches it (none: eliminated).
@@ -110,8 +124,14 @@ export function computeClinch(input: StandingsInput, opts: ClinchOptions = {}): 
     // it's the cheapest search, and a witness for it answers the playoffs too.
     make.division = miss.division === false ? true : ask(team, 'division', 'eliminated', false, limit('division', 'eliminated'));
     make.playoffs = miss.playoffs === false || make.division === true ? true : ask(team, 'playoffs', 'eliminated', false, limit('playoffs', 'eliminated'));
-    if (make.playoffs === false) make.division = false;
+    // Each elimination, and whether it rests on the solver: one taken from another rests on what that one does.
+    const bySolver = { playoffs: make.playoffs === false && solved(team, 'playoffs'), division: false, top_seed: false };
+    if (make.playoffs === false) {
+      if (make.division !== false) bySolver.division = bySolver.playoffs;
+      make.division = false;
+    }
     make.top_seed = !hasTopSeed ? false : miss.top_seed === false ? true : make.division === false ? false : ask(team, 'top_seed', 'eliminated', false, limit('top_seed', 'eliminated'));
+    if (make.top_seed === false) bySolver.top_seed = make.division === false ? bySolver.division : solved(team, 'top_seed');
     if (make.top_seed === true) make.division = make.playoffs = true;
 
     // Controls its own destiny: no completion with the team winning out in which it misses. Winning out to the
@@ -139,6 +159,7 @@ export function computeClinch(input: StandingsInput, opts: ClinchOptions = {}): 
         status,
         controls_destiny: witness === undefined || witness === null ? null : !witness,
         timed_out: undecided(t) || witness === null,
+        by_solver: status === 'eliminated' && bySolver[t],
       };
     });
     return { statuses, open: targets.some(undecided) };
@@ -172,6 +193,7 @@ export function computeClinch(input: StandingsInput, opts: ClinchOptions = {}): 
     as_of: input.as_of ?? null,
     targets,
     statuses,
+    solver: opts.solver !== undefined,
     runtime_ms: Math.round(performance.now() - started),
   };
 }

@@ -7,6 +7,7 @@ use App\Models\CurrentSnapshot;
 use App\Models\Snapshot;
 use App\Services\Snapshots\ClinchRunner;
 use App\Services\Snapshots\ScenarioRunner;
+use App\Services\Snapshots\SolverReproof;
 use Illuminate\Console\Attributes\Description;
 use Illuminate\Console\Attributes\Signature;
 use Illuminate\Console\Command;
@@ -57,6 +58,11 @@ class QueuePendingClinch extends Command
             }
         }
         $this->components->info("{$queued} pending scenario lists queued (once their statuses are in), {$skipped} no longer current skipped");
+
+        // The solver's eliminations not yet searched again without it (D73), should a dispatch have been lost.
+        foreach (Snapshot::whereIn('id', $current->keys())->get() as $snapshot) {
+            SolverReproof::queueIfNeeded($snapshot);
+        }
 
         return self::SUCCESS;
     }

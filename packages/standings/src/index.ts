@@ -15,3 +15,6 @@ export { replayClinches, weekOf } from './clinch/replay';
 export { computeScenarios, SCENARIO_METHOD } from './clinch/scenarios';
 export type { GameResult, Scenario, ScenarioCondition, ScenarioOptions, ScenarioOutcome, ScenariosOutput, TeamResult } from './clinch/scenarios';
 export type { FirstClinch } from './clinch/replay';
+export { reproveEliminations } from './clinch/reprove';
+export type { ReproveClaim, ReproveOptions, ReproveOutput, ReproveResult } from './clinch/reprove';
+export type { IntegerSolver } from './clinch/milp';

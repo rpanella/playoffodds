@@ -21,11 +21,13 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
  * @property string $outcome clinch or eliminate.
  * @property int $week
  * @property bool $complete Every way is listed (an empty list: it can't happen this week).
+ * @property bool $by_solver Some way rests on the integer program, not the exact search (D73).
+ * @property string|null $reproof What searching its ways again without the solver found: confirmed, undecided or contradicted.
  * @property list<list<array{game_id: int, results: list<string>, season_team_id: int, result: string}>> $alternatives
  * @property string $method_version
  */
 #[Table(timestamps: false)]
-#[Fillable(['snapshot_id', 'season_team_id', 'target', 'outcome', 'week', 'complete', 'alternatives', 'method_version'])]
+#[Fillable(['snapshot_id', 'season_team_id', 'target', 'outcome', 'week', 'complete', 'by_solver', 'reproof', 'alternatives', 'method_version'])]
 class ClinchScenario extends Model
 {
     public const CLINCH = 'clinch';
@@ -45,6 +47,7 @@ class ClinchScenario extends Model
     {
         return [
             'complete' => 'boolean',
+            'by_solver' => 'boolean',
             'alternatives' => 'array',
         ];
     }

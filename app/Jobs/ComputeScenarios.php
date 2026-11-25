@@ -4,6 +4,7 @@ namespace App\Jobs;
 
 use App\Models\Snapshot;
 use App\Services\Snapshots\ScenarioRunner;
+use App\Services\Snapshots\SolverReproof;
 use Illuminate\Contracts\Queue\ShouldBeUnique;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
@@ -36,11 +37,13 @@ class ComputeScenarios implements ShouldBeUnique, ShouldQueue
         return $this->snapshotId;
     }
 
+    /** Then the solver's eliminations, searched again without it (D73). */
     public function handle(ScenarioRunner $runner): void
     {
         $snapshot = Snapshot::find($this->snapshotId);
         if ($snapshot !== null) {
             $runner->run($snapshot);
+            SolverReproof::queueIfNeeded($snapshot);
         }
     }
 
