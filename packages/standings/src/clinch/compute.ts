@@ -21,7 +21,7 @@ export interface ClinchStatus {
   controls_destiny: boolean | null;
   /** A search hit its time limit: the `alive` status makes no claim, or `controls_destiny` is undecided (null). */
   timed_out: boolean;
-  /** Eliminated as proved by the integer program (D73), not the search; re-proved in the background. */
+  /** Eliminated or clinched as proved by the integer program (D73, D78), not the search; re-proved in the background. */
   by_solver: boolean;
 }
 
@@ -103,8 +103,8 @@ export function computeClinch(input: StandingsInput, opts: ClinchOptions = {}): 
     known.set(key, { found: r.found, ms, bySolver: r.solver === 'infeasible' });
     return r.found;
   };
-  // Whether the team's elimination from a target, as last asked, was proved by the solver.
-  const solved = (team: number, target: ClinchTarget) => known.get(`${team}|${target}|eliminated|false`)?.bySolver === true;
+  // Whether the team's elimination from a target (its clinch, for `clinched`), as last asked, was proved by the solver.
+  const solved = (team: number, target: ClinchTarget, question: ClinchQuestion = 'eliminated') => known.get(`${team}|${target}|${question}|false`)?.bySolver === true;
 
   // A witness (true), none (false) or unknown (null), per target. "Miss" asks for a completion in which the team
   // misses the target (none: clinched); "make" for one in which it reaches it (none: eliminated).
@@ -114,10 +114,18 @@ export function computeClinch(input: StandingsInput, opts: ClinchOptions = {}): 
     const miss = {} as Answers;
     const make = {} as Answers;
     // Missing the division is missing the top seed; clinching the division clinches a playoff spot.
+    // Each clinch, and whether it rests on the solver (D78): one taken from another rests on what that one does.
     miss.division = ask(team, 'division', 'clinched', false, limit('division', 'clinched'));
+    const clinchBySolver = { division: miss.division === false && solved(team, 'division', 'clinched'), playoffs: false, top_seed: false };
     miss.playoffs = miss.division === false ? false : ask(team, 'playoffs', 'clinched', false, limit('playoffs', 'clinched'));
+    clinchBySolver.playoffs = miss.division === false ? clinchBySolver.division : miss.playoffs === false && solved(team, 'playoffs', 'clinched');
     miss.top_seed = !hasTopSeed ? true : miss.division === true || miss.playoffs === true ? true : ask(team, 'top_seed', 'clinched', false, limit('top_seed', 'clinched'));
-    if (miss.top_seed === false) miss.division = miss.playoffs = false;
+    if (miss.top_seed === false) {
+      clinchBySolver.top_seed = solved(team, 'top_seed', 'clinched');
+      if (miss.division !== false) clinchBySolver.division = clinchBySolver.top_seed;
+      if (miss.playoffs !== false) clinchBySolver.playoffs = clinchBySolver.top_seed;
+      miss.division = miss.playoffs = false;
+    }
 
     // A clinched target can be reached (no search). Winning the division is making the playoffs; being out of the
     // playoffs is being out of the division, and out of the division is out of the top seed. The division first:
@@ -159,7 +167,7 @@ export function computeClinch(input: StandingsInput, opts: ClinchOptions = {}): 
         status,
         controls_destiny: witness === undefined || witness === null ? null : !witness,
         timed_out: undecided(t) || witness === null,
-        by_solver: status === 'eliminated' && bySolver[t],
+        by_solver: status === 'eliminated' ? bySolver[t] : status === 'clinched' && clinchBySolver[t],
       };
     });
     return { statuses, open: targets.some(undecided) };

@@ -144,9 +144,10 @@ const DIVISIONAL = [
 // played out to a witness.
 const totals = { tiebreakOnly: 0, refinements: 0, impossible: 0, impossibleAllTies: 0, realized: 0 };
 let witnesses = 0;
-// Eliminations from the top seed or the playoffs the integer program answered first (D73): with no solution, or with
-// a candidate the search confirmed.
+// Eliminations from the top seed or the playoffs the integer program answered first (D73), and clinches (D78): with no
+// solution, or with a candidate the search confirmed.
 const solverAnswers = { infeasible: 0, candidate: 0 };
+const clinchSolverAnswers = { infeasible: 0, candidate: 0 };
 let highs: IntegerSolver;
 beforeAll(async () => {
   highs = (await highsLoader()) as unknown as IntegerSolver;
@@ -206,6 +207,13 @@ function matchesOracle(input: StandingsInput, seed: number | string): void {
           expect(r.found, `${label}: a world where it makes it (solver first)`).toBe(p.make);
           if (r.solver) solverAnswers[r.solver]++;
           if (r.found) expect(waysUnder(idx, baseline, rules, r.witness!, team, target), `${label}: solver witness`).toContain(true);
+        }
+        // And the clinch question's (D78): its "no solution" must be a clinch, and its candidate's witness a real miss.
+        {
+          const r = exactSearch(idx, baseline, rules, team, target, 'clinched', { refineDepth: Infinity, solver: highs, solverFirst: true, witness: true });
+          expect(r.found, `${label}: a world where it misses (solver first)`).toBe(p.miss);
+          if (r.solver) clinchSolverAnswers[r.solver]++;
+          if (r.found) expect(waysUnder(idx, baseline, rules, r.witness!, team, target), `${label}: clinch solver witness`).toContain(false);
         }
         // Every way the unknowable steps go (clinching scenarios rule cubes out with this).
         const sure = (question: 'clinched' | 'eliminated') => {
@@ -279,6 +287,19 @@ describe('exact clinch search', () => {
     // And one where a version capping the conference record of a club the team beat, in a wild-card tie with a third
     // club, missed that the third club had beaten that club too, so the two could sweep it out first (D75).
     { name: 'divisional 70058', input: () => divisionalSeason(70058, 8, 7, 0.15, 0) },
+    // The clinch question's integer program (D78): a version missing each of these guards proved a false clinch in
+    // one of them. A club in the team's wild-card tie needs at least its conference record only if it never beat the
+    // team (divisional 90014), and likewise a level division winner in the seeding tie (divisional 90030); the sweep
+    // rows hold only for a club the team beat in every game (divisional 70067); strength of victory decides only once
+    // conference record hasn't (random 3056), and only for a club already at the team's percentage (random 3010).
+    // And one that never shielded the team from wild-card ties while a club of its division ranked ahead of it stayed
+    // in the pool proved a false clinch in divisional 90072.
+    { name: 'divisional 90014', input: () => divisionalSeason(90014, 8, 7, 0.02, 0) },
+    { name: 'divisional 90072', input: () => divisionalSeason(90072, 4, 5, 0.02, 0) },
+    { name: 'divisional 90030', input: () => divisionalSeason(90030, 8, 5, 0.08, 0) },
+    { name: 'divisional 70067', input: () => divisionalSeason(70067, 10, 7, 0.15, 0) },
+    { name: 'random 3056', input: () => randomSeason(3056, 4, 5, 4, 0.15) },
+    { name: 'random 3010', input: () => randomSeason(3010, 4, 5, 4, 0.15) },
   ])('matches the unreduced oracle with the integer program first ($name)', ({ name, input }) => {
     matchesOracle(input(), name);
   });
@@ -291,6 +312,8 @@ describe('exact clinch search', () => {
     expect(totals.realized).toBeGreaterThan(0);
     expect(solverAnswers.infeasible).toBeGreaterThan(20);
     expect(solverAnswers.candidate).toBeGreaterThan(20);
+    expect(clinchSolverAnswers.infeasible).toBeGreaterThan(20);
+    expect(clinchSolverAnswers.candidate).toBeGreaterThan(20);
     expect(witnesses).toBeGreaterThan(500);
   });
 

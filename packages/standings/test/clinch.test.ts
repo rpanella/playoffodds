@@ -5,10 +5,10 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import highsLoader from 'highs';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { CLINCH_METHOD, computeClinch, computeStandings, prepareSeason, replayClinches, weekOf, type FirstClinch, type GameInput, type StandingsInput } from '../src';
+import { CLINCH_METHOD, computeClinch, computeStandings, prepareSeason, replayClinches, reproveClaims, weekOf, type FirstClinch, type GameInput, type IntegerSolver, type StandingsInput } from '../src';
 import { buildProblem, CLINCH_TARGETS, goal, type ClinchProblem, type ClinchQuestion, type ClinchTarget } from '../src/clinch/problem';
 import { branchAndBound, bruteForce, integerProgram, stayBelowTight, type LpSolver } from '../src/clinch/solvers';
-import { randomSeason, rng } from './helpers';
+import { divisionalSeason, randomSeason, rng } from './helpers';
 
 let highs: LpSolver;
 beforeAll(async () => {
@@ -184,6 +184,39 @@ describe('clinch searches', () => {
     expect(twoPass.statuses.some((x) => x.timed_out)).toBe(false);
     expect(twoPass.statuses).toEqual(unlimited.statuses);
   }, REPLAY_TIMEOUT);
+
+  it('marks the clinches the integer program proved, which the search alone confirms (D78)', () => {
+    // A season heavy on ties: playoff clinches the search's restarts leave open, proved by the integer program.
+    const input = divisionalSeason(70002, 8, 8, 0.15, 0);
+    const out = computeClinch(input, { destiny: false, solver: highs as unknown as IntegerSolver, maxNodes: 200 });
+    const bySolver = out.statuses.filter((x) => x.by_solver);
+    expect(bySolver.filter((x) => x.status === 'clinched').length).toBeGreaterThan(0);
+    const question = (status: string) => (status === 'clinched' ? ('clinched' as const) : ('eliminated' as const));
+    const checked = reproveClaims(input, bySolver.map((x) => ({ team: x.team, target: x.target, question: question(x.status) })));
+    expect(checked.results.map((r) => r.answer)).toEqual(bySolver.map(() => 'confirmed'));
+  });
+
+  it('carries a solver clinch to the clinches it implies (D78)', () => {
+    // A stand-in solver with no solution only for the top-seed clinch question, and searches of one node: each
+    // top-seed clinch rests on it, and so does each division or playoff clinch it implies that the search alone
+    // doesn't settle (one the search settles rests on the search).
+    const topSeedOnly: IntegerSolver = { solve: (lp) => ({ Status: lp.includes('miss_top') ? 'Infeasible' : 'Time limit reached' }) };
+    const input = divisionalSeason(90003, 10, 5, 0.02, 0);
+    const out = computeClinch(input, { destiny: false, solver: topSeedOnly, maxNodes: 1 });
+    const plain = computeClinch(input, { destiny: false, maxNodes: 1 });
+    const of = (statuses: typeof out.statuses, team: string, target: string) => statuses.find((x) => x.team === team && x.target === target)!;
+    const teams = out.statuses.filter((x) => x.target === 'top_seed' && x.status === 'clinched' && x.by_solver).map((x) => x.team);
+    let carried = 0;
+    for (const team of teams) {
+      for (const target of ['division', 'playoffs']) {
+        const own = of(plain.statuses, team, target).status === 'clinched';
+        if (!own) carried++;
+        expect(of(out.statuses, team, target), `${team} ${target}`).toMatchObject({ status: 'clinched', by_solver: !own });
+      }
+    }
+    expect(carried).toBeGreaterThan(0);
+    expect(carried).toBeLessThan(2 * teams.length);
+  });
 
   it('claims nothing once the run is out of time', () => {
     // Week 14 has plenty of clinched and eliminated teams; a search that never runs must not count as a proof.

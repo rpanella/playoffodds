@@ -23,7 +23,7 @@ import { SeasonState, type SeasonIndex } from '../core/season';
 import { seedingContext } from '../core/seeding';
 import { AWAY_WIN, HOME_WIN, TIE, UNPLAYED, type Outcome } from '../types';
 import { meetConditions } from './linear';
-import { eliminationModel, solveModel, type IntegerSolver } from './milp';
+import { clinchModel, eliminationModel, solveModel, type IntegerSolver } from './milp';
 import { buildProblem, type ClinchQuestion, type ClinchTarget } from './problem';
 import { branchAndBound, stayBelowTight } from './solvers';
 
@@ -925,14 +925,16 @@ export function exactSearch(
       throw e;
     }
   };
-  // The integer program (D73): no solution proves the team out; a solution is a candidate, judged by the search
-  // with the open games it sets (a short one, without the solver), and a witness only if that finds one.
+  // The integer program (D73; for the clinch question D78): no solution proves the team out (or in); a solution is a
+  // candidate, judged by the search with the open games it sets (a short one, without the solver), and a witness only
+  // if that finds one.
   let solverAnswer: 'infeasible' | 'candidate' | undefined;
   const solve = (): boolean | undefined => {
-    if (!opts.solver || !make || opts.allTies || (target !== 'top_seed' && target !== 'playoffs')) return undefined;
+    if (!opts.solver || opts.allTies) return undefined;
+    if (make ? target !== 'top_seed' && target !== 'playoffs' : opts.winsOut) return undefined;
     const seconds = Math.min(2, (deadline - performance.now()) / 1000);
     if (seconds < 0.05) return undefined;
-    const model = eliminationModel(idx, s, rules, team, target);
+    const model = make ? eliminationModel(idx, s, rules, team, target) : clinchModel(idx, s, rules, team, target);
     if (!model) return undefined;
     if (model.kind === 'impossible') return false;
     const answer = solveModel(opts.solver, model, seconds);

@@ -705,6 +705,743 @@ export function eliminationModel(idx: SeasonIndex, base: SeasonState, rules: Rul
 }
 
 /**
+ * The clinch question's integer program (D78), the counterpart of `eliminationModel`: it holds only conditions every
+ * completion in which the team misses the target meets, with the team losing out (as the search has it: a worse
+ * result for the team loses no completion in which it misses). No solution, with presolve on and with it off, proves
+ * the team has clinched; a solution is a candidate, which the exact search judges. From Gemini's round-4 research.
+ *
+ * The team misses the division when a club of its division is above it, or level and first in the division order. It
+ * misses the top seed when it misses the division, a club of another division is above it, or a level division winner
+ * comes out of the seeding tie ahead of it. It misses the playoffs when it misses the division and clubs ahead of it,
+ * outside the division winners, take every wild card.
+ */
+export function clinchModel(idx: SeasonIndex, base: SeasonState, rules: RulesModule, team: number, target: ClinchTarget): EliminationModel {
+  if (target !== 'playoffs' && target !== 'top_seed' && target !== 'division') return null;
+  const s = new SeasonState(idx);
+  s.copyFrom(base);
+  for (const g of idx.teamGames[team]!) {
+    if (s.result[g] === UNPLAYED) s.apply(g, idx.home[g] === team ? AWAY_WIN : HOME_WIN);
+  }
+  const n = s.n;
+  const tPts = s.pctNum(team);
+  const tG = idx.teamGames[team]!.length;
+  if (tG === 0) return null;
+  const conf = idx.confOf[team]!;
+  const ownDiv = idx.divOf[team]!;
+  const confTeams = idx.confTeams[conf]!;
+  const rivals = confTeams.filter((i) => i !== team && (target !== 'division' || idx.divOf[i] === ownDiv));
+  if (rivals.some((i) => idx.teamGames[i]!.length === 0)) return null;
+
+  const { twoClub, multiClub } = rules.division;
+  const divH2h = twoClub[0]?.id === 'head_to_head' && multiClub[0]?.id === 'head_to_head';
+  const divRecordNext = divH2h && twoClub[1]?.id === 'division_record' && multiClub[1]?.id === 'division_record';
+  const divCommonThird = divRecordNext && twoClub[2]?.id === 'common_games' && multiClub[2]?.id === 'common_games';
+  const divConfFourth = divCommonThird && twoClub[3]?.id === 'conference_record' && multiClub[3]?.id === 'conference_record';
+  const wc = rules.wildCard;
+  const wcConfAfterH2h =
+    wc.pruneToDivisionLeaders &&
+    wc.twoClub[0]?.id === 'head_to_head' &&
+    wc.twoClub[1]?.id === 'conference_record' &&
+    wc.multiClub[0]?.id === 'head_to_head_sweep' &&
+    wc.multiClub[1]?.id === 'conference_record';
+  const wcCommonMin4Third = wcConfAfterH2h && wc.twoClub[2]?.id === 'common_games_min_4';
+  const wcSovFourth =
+    wcCommonMin4Third &&
+    wc.twoClub[3]?.id === 'strength_of_victory' &&
+    wc.multiClub[2]?.id === 'common_games_min_4' &&
+    wc.multiClub[3]?.id === 'strength_of_victory';
+
+  const confAll = (c: number) => idx.teamGames[c]!.filter((g) => idx.conferenceGame[g]).length;
+  const divAll = (c: number) => idx.teamGames[c]!.filter((g) => idx.divisionGame[g]).length;
+  const oppSet = (c: number) => new Set(idx.teamGames[c]!.map((g) => (idx.home[g] === c ? idx.away[g]! : idx.home[g]!)));
+  const left = (c: number) => idx.teamGames[c]!.filter((g) => s.result[g] === UNPLAYED).length;
+
+  // Strength of victory is linear where both clubs' wins are settled. The team loses out, and a club of another
+  // division already at the team's final percentage can be level only by losing out too, so each one's defeated
+  // opponents are fixed and only those opponents' open games move it: those games are in the program, even outside
+  // the conference. Only clubs that never beat the team, for whom head-to-head can't decide it against the team.
+  const sovTargets = new Set<number>();
+  if (wcSovFourth && target !== 'division') {
+    for (const i of rivals) {
+      if (idx.divOf[i] === ownDiv) continue;
+      const gI = idx.teamGames[i]!.length;
+      const limit = tPts * gI;
+      if (limit % tG === 0 && s.pctNum(i) === limit / tG && s.h2hW[i * n + team] === 0) sovTargets.add(i);
+    }
+  }
+  const sovOpps = new Set<number>();
+  if (sovTargets.size > 0) {
+    const collectBeaten = (c: number) => {
+      for (const g of idx.teamGames[c]!) {
+        if (s.result[g] === UNPLAYED) continue;
+        if (s.gameResultFor(g, c) === 1) sovOpps.add(idx.home[g] === c ? idx.away[g]! : idx.home[g]!);
+      }
+    };
+    collectBeaten(team);
+    for (const i of sovTargets) collectBeaten(i);
+  }
+
+  const games: number[] = [];
+  const column = new Map<number, number>();
+  for (let g = 0; g < idx.gameIds.length; g++) {
+    if (s.result[g] !== UNPLAYED) continue;
+    const h = idx.home[g]!;
+    const a = idx.away[g]!;
+    if (idx.confOf[h] !== conf && idx.confOf[a] !== conf && !sovOpps.has(h) && !sovOpps.has(a)) continue;
+    column.set(g, games.length);
+    games.push(g);
+  }
+  if (games.length === 0) return null;
+
+  const rows: string[] = [];
+  const binaries = new Set<string>();
+  const binary = (...names: string[]) => names.forEach((v) => binaries.add(v));
+
+  const points = new Map<number, Linear>();
+  for (let i = 0; i < n; i++) points.set(i, new Map());
+  const divPoints = new Map<number, Linear>(confTeams.map((i) => [i, new Map()]));
+  const confPoints = new Map<number, Linear>(confTeams.map((i) => [i, new Map()]));
+  games.forEach((g, k) => {
+    binary(`h${k}`, `a${k}`, `t${k}`);
+    rows.push(row(`g${k}`, sum(term(`h${k}`, 1), term(`a${k}`, 1), term(`t${k}`, 1)), '=', 1));
+    for (const [c, win] of [
+      [idx.home[g]!, `h${k}`],
+      [idx.away[g]!, `a${k}`],
+    ] as const) {
+      const got = sum(term(win, 2), term(`t${k}`, 1));
+      add(points.get(c)!, got);
+      if (divPoints.has(c) && idx.divisionGame[g]) add(divPoints.get(c)!, got);
+      if (confPoints.has(c) && idx.conferenceGame[g]) add(confPoints.get(c)!, got);
+    }
+  });
+
+  // A club's strength of victory with its wins settled, as `steps.ts` counts it: its defeated opponents' points over
+  // their full schedules, one entry per win, tie games not counted, none at all counting as zero.
+  const fixedSov = (c: number) => {
+    let basePts = 0;
+    let den = 0;
+    const open: Linear = new Map();
+    for (const g of idx.teamGames[c]!) {
+      if (s.result[g] === UNPLAYED || s.gameResultFor(g, c) !== 1) continue;
+      const o = idx.home[g] === c ? idx.away[g]! : idx.home[g]!;
+      basePts += s.pctNum(o);
+      den += 2 * idx.teamGames[o]!.length;
+      add(open, points.get(o)!, 1);
+    }
+    return { base: basePts, den: den === 0 ? 1 : den, open };
+  };
+
+  const commonRec = (c: number, commonOps: Set<number>) => {
+    let basePts = 0;
+    let den = 0;
+    const open: Linear = new Map();
+    for (const g of idx.teamGames[c]!) {
+      const o = idx.home[g] === c ? idx.away[g]! : idx.home[g]!;
+      if (!commonOps.has(o)) continue;
+      den += 2;
+      if (s.result[g] === UNPLAYED) {
+        const k = column.get(g)!;
+        add(open, sum(term(idx.home[g] === c ? `h${k}` : `a${k}`, 2), term(`t${k}`, 1)));
+      } else {
+        const r = s.gameResultFor(g, c);
+        if (r > 0) basePts += 2;
+        else if (r === 0) basePts += 1;
+      }
+    }
+    return { base: basePts, den, open };
+  };
+
+  const h2h = (c: number, set: readonly number[]) => {
+    let basePts = 0;
+    let den = 0;
+    const open: Linear = new Map();
+    for (const o of set) {
+      if (o === c) continue;
+      const w = s.h2hW[c * n + o]!;
+      const l = s.h2hW[o * n + c]!;
+      const t = s.h2hT[c * n + o]!;
+      basePts += 2 * w + t;
+      den += 2 * (w + l + t);
+    }
+    for (const g of idx.teamGames[c]!) {
+      if (s.result[g] !== UNPLAYED) continue;
+      const o = idx.home[g] === c ? idx.away[g]! : idx.home[g]!;
+      if (!set.includes(o)) continue;
+      den += 2;
+      const k = column.get(g)!;
+      add(open, sum(term(idx.home[g] === c ? `h${k}` : `a${k}`, 2), term(`t${k}`, 1)));
+    }
+    return { base: basePts, den, open };
+  };
+
+  const beatOnly = (a: number, b: number) => s.h2hW[a * n + b]! > 0 && s.h2hW[b * n + a] === 0 && s.h2hT[a * n + b] === 0;
+  const openBetween = (a: number, b: number) => idx.teamGames[a]!.some((g) => s.result[g] === UNPLAYED && (idx.home[g] === b || idx.away[g] === b));
+  const divisions = idx.divsOfConf[conf]!;
+  const tConfDen = 2 * confAll(team);
+  const tConfNum = 2 * s.cw[team]! + s.ct[team]!;
+
+  // i's conference percentage at least the team's (more than, when `strict`), when `active` reaches `activeCount`
+  // and `relax` is 0.
+  const confAtLeastCond = (name: string, i: number, active: Linear, activeCount: number, relax: Linear, strict: boolean) => {
+    const cDen = 2 * confAll(i);
+    const cBase = 2 * s.cw[i]! + s.ct[i]!;
+    const big = cDen * tConfDen + 10;
+    const lin = sum(add(new Map(), confPoints.get(i)!, tConfDen), add(new Map(), active, -big), add(new Map(), relax, big));
+    rows.push(row(name, lin, '>=', tConfNum * cDen + (strict ? 1 : 0) - big * activeCount - cBase * tConfDen));
+  };
+
+  // i's conference percentage exactly the team's, when `flag` is 1.
+  const confEquals = (name: string, i: number, flag: string) => {
+    const cDen = 2 * confAll(i);
+    const cBase = 2 * s.cw[i]! + s.ct[i]!;
+    const big = cDen * tConfDen + 10;
+    rows.push(row(`${name}_lo`, sum(add(new Map(), confPoints.get(i)!, tConfDen), term(flag, -big)), '>=', tConfNum * cDen - big - cBase * tConfDen));
+    rows.push(row(`${name}_hi`, sum(add(new Map(), confPoints.get(i)!, tConfDen), term(flag, big)), '<=', tConfNum * cDen + big - cBase * tConfDen));
+  };
+
+  // The division order among level clubs, as in `eliminationModel`: the club `winnerFlag` names comes first in its
+  // tie (head-to-head, then division record, common games and conference record for two clubs; division record and
+  // the restart with two for more). `memberFlag` says which clubs are in the tie (the team always is, when it's in
+  // `level`), and `extraActive` adds a condition every row needs.
+  const divisionOrder = (
+    label: string,
+    level: readonly number[],
+    winners: readonly number[],
+    winnerFlag: (w: number) => string,
+    memberFlag: (x: number) => string | null = (x) => (x === team ? null : `eq_${x}`),
+    extraActive: { lin: Linear; count: number } | null = null,
+  ) => {
+    if (!divH2h || level.length > 5) return;
+    for (let mask = 1; mask < 1 << level.length; mask++) {
+      const set = level.filter((_, b) => (mask & (1 << b)) !== 0);
+      if (set.length < 2) continue;
+      if (level.includes(team) && !set.includes(team)) continue;
+      const out = level.filter((_, b) => (mask & (1 << b)) === 0);
+      const records = new Map(set.map((x) => [x, h2h(x, set)]));
+      if (![...records.values()].every((r) => r.den > 0)) continue;
+      for (const w of winners) {
+        if (!set.includes(w)) continue;
+        const rw = records.get(w)!;
+        const active: Linear = new Map();
+        let count = 0;
+        if (extraActive) {
+          add(active, extraActive.lin, 1);
+          count += extraActive.count;
+        }
+        for (const x of set) {
+          const f = memberFlag(x);
+          if (f) {
+            add(active, term(f, 1));
+            count++;
+          }
+        }
+        for (const y of out) {
+          const f = memberFlag(y);
+          if (f) add(active, term(f, -1));
+        }
+        add(active, term(winnerFlag(w), 1));
+        count++;
+        for (const j of set) {
+          if (j === w) continue;
+          const rj = records.get(j)!;
+          const big = rw.den * rj.den + 10;
+          const lin = sum(add(new Map(), rw.open, rj.den), add(new Map(), rj.open, -rw.den), add(new Map(), active, -big));
+          rows.push(row(`${label}h_${mask}_${w}_${j}`, lin, '>=', rj.base * rw.den - rw.base * rj.den - big * count));
+          if (divRecordNext && set.length === 2 && divAll(w) > 0 && divAll(j) > 0) {
+            const th = `${label}th_${mask}_${w}_${j}`;
+            binary(th);
+            const hDiff = sum(add(new Map(), rw.open, rj.den), add(new Map(), rj.open, -rw.den));
+            const hBaseRhs = rj.base * rw.den - rw.base * rj.den;
+            rows.push(row(`${th}_hi`, sum(hDiff, term(th, -big)), '<=', hBaseRhs));
+            rows.push(row(`${th}_lo`, sum(hDiff, term(th, -1), add(new Map(), active, -big)), '>=', hBaseRhs - big * count));
+            const dDenW = 2 * divAll(w);
+            const dDenJ = 2 * divAll(j);
+            const dw = 2 * s.dw[w]! + s.dt[w]!;
+            const dj = 2 * s.dw[j]! + s.dt[j]!;
+            const bigD = dDenW * dDenJ + 10;
+            const dDiff = sum(add(new Map(), divPoints.get(w)!, dDenJ), add(new Map(), divPoints.get(j)!, -dDenW));
+            const dBaseRhs = dj * dDenW - dw * dDenJ;
+            rows.push(row(`${label}d_${mask}_${w}_${j}`, sum(dDiff, term(th, bigD), add(new Map(), active, -bigD)), '>=', dBaseRhs - bigD * count));
+            if (divCommonThird) {
+              const opsW = oppSet(w);
+              const opsJ = oppSet(j);
+              const commonOps = new Set([...opsW].filter((o) => opsJ.has(o)));
+              const cw = commonRec(w, commonOps);
+              const cj = commonRec(j, commonOps);
+              if (cw.den > 0 && cj.den > 0) {
+                const td = `${label}td_${mask}_${w}_${j}`;
+                binary(td);
+                rows.push(row(`${td}_hi`, sum(dDiff, term(td, -bigD)), '<=', dBaseRhs));
+                rows.push(row(`${td}_lo`, sum(dDiff, term(td, -1), term(th, bigD), add(new Map(), active, -bigD)), '>=', dBaseRhs - bigD * count));
+                const bigC = cw.den * cj.den + 10;
+                const cDiff = sum(add(new Map(), cw.open, cj.den), add(new Map(), cj.open, -cw.den));
+                const cBaseRhs = cj.base * cw.den - cw.base * cj.den;
+                rows.push(row(`${label}c_${mask}_${w}_${j}`, sum(cDiff, term(th, bigC), term(td, bigC), add(new Map(), active, -bigC)), '>=', cBaseRhs - bigC * count));
+                if (divConfFourth && confAll(w) > 0 && confAll(j) > 0) {
+                  const tc = `${label}tc_${mask}_${w}_${j}`;
+                  binary(tc);
+                  rows.push(row(`${tc}_hi`, sum(cDiff, term(tc, -bigC)), '<=', cBaseRhs));
+                  rows.push(row(`${tc}_lo`, sum(cDiff, term(tc, -1), term(th, bigC), term(td, bigC), add(new Map(), active, -bigC)), '>=', cBaseRhs - bigC * count));
+                  const kDenW = 2 * confAll(w);
+                  const kDenJ = 2 * confAll(j);
+                  const kw = 2 * s.cw[w]! + s.ct[w]!;
+                  const kj = 2 * s.cw[j]! + s.ct[j]!;
+                  const bigK = kDenW * kDenJ + 10;
+                  const kDiff = sum(add(new Map(), confPoints.get(w)!, kDenJ), add(new Map(), confPoints.get(j)!, -kDenW));
+                  rows.push(
+                    row(
+                      `${label}k_${mask}_${w}_${j}`,
+                      sum(kDiff, term(th, bigK), term(td, bigK), term(tc, bigK), add(new Map(), active, -bigK)),
+                      '>=',
+                      kj * kDenW - kw * kDenJ - bigK * count,
+                    ),
+                  );
+                }
+              }
+            }
+          }
+          if (divRecordNext && set.length >= 3 && set.every((x) => divAll(x) > 0)) {
+            const anyDrop = `${label}ad_${mask}_${w}`;
+            if (!binaries.has(anyDrop)) {
+              binary(anyDrop);
+              let sumMax = 0;
+              let sumRhs = 0;
+              const sumOpen: Linear = new Map();
+              for (const q of set) {
+                if (q === w) continue;
+                const rq = records.get(q)!;
+                sumMax += rw.den * rq.den;
+                add(sumOpen, rw.open, rq.den);
+                add(sumOpen, rq.open, -rw.den);
+                sumRhs += rq.base * rw.den - rw.base * rq.den;
+              }
+              const bigS = sumMax + 10;
+              rows.push(row(`${anyDrop}_hi`, sum(sumOpen, term(anyDrop, -bigS)), '<=', sumRhs));
+              rows.push(row(`${anyDrop}_lo`, sum(sumOpen, term(anyDrop, -1), add(new Map(), active, -bigS)), '>=', sumRhs - bigS * count));
+            }
+            const dDenW = 2 * divAll(w);
+            const dDenJ = 2 * divAll(j);
+            const dw = 2 * s.dw[w]! + s.dt[w]!;
+            const dj = 2 * s.dw[j]! + s.dt[j]!;
+            const bigD = dDenW * dDenJ + 10;
+            rows.push(
+              row(
+                `${label}dm_${mask}_${w}_${j}`,
+                sum(add(new Map(), divPoints.get(w)!, dDenJ), add(new Map(), divPoints.get(j)!, -dDenW), term(anyDrop, bigD), add(new Map(), active, -bigD)),
+                '>=',
+                dj * dDenW - dw * dDenJ - bigD * count,
+              ),
+            );
+          }
+          if (set.length === 3) {
+            const kClub = set.find((x) => x !== w && x !== j)!;
+            const rk = records.get(kClub)!;
+            const r2w = h2h(w, [w, j]);
+            const r2j = h2h(j, [w, j]);
+            if (r2w.den > 0 && r2j.den > 0) {
+              const kStays = `${label}ks_${mask}_${w}_${kClub}`;
+              if (!binaries.has(kStays)) {
+                binary(kStays);
+                const bigK = rw.den * rk.den + 10;
+                const kDiff = sum(add(new Map(), rw.open, rk.den), add(new Map(), rk.open, -rw.den));
+                const kRhs = rk.base * rw.den - rw.base * rk.den;
+                rows.push(row(`${kStays}_hi`, sum(kDiff, term(kStays, bigK)), '>=', 1 + kRhs));
+                rows.push(row(`${kStays}_lo`, sum(kDiff, term(kStays, bigK), add(new Map(), active, bigK)), '<=', kRhs + bigK + bigK * count));
+              }
+              const wBeatsJ = `${label}bj_${mask}_${w}_${j}`;
+              binary(wBeatsJ);
+              const bigJ = rw.den * rj.den + 10;
+              const jDiff = sum(add(new Map(), rw.open, rj.den), add(new Map(), rj.open, -rw.den));
+              const jRhs = rj.base * rw.den - rw.base * rj.den;
+              rows.push(row(`${wBeatsJ}_hi`, sum(jDiff, term(wBeatsJ, -bigJ)), '<=', jRhs));
+              rows.push(row(`${wBeatsJ}_lo`, sum(jDiff, term(wBeatsJ, -1), add(new Map(), active, -bigJ)), '>=', jRhs - bigJ * count));
+              const big2 = r2w.den * r2j.den + 10;
+              const r2Diff = sum(add(new Map(), r2w.open, r2j.den), add(new Map(), r2j.open, -r2w.den));
+              const r2Rhs = r2j.base * r2w.den - r2w.base * r2j.den;
+              rows.push(row(`${label}r2h_${mask}_${w}_${j}`, sum(r2Diff, term(kStays, big2), term(wBeatsJ, big2), add(new Map(), active, -big2)), '>=', r2Rhs - big2 * count));
+              if (divRecordNext && divAll(w) > 0 && divAll(j) > 0) {
+                const wBeatsJ2 = `${label}bj2_${mask}_${w}_${j}`;
+                binary(wBeatsJ2);
+                rows.push(row(`${wBeatsJ2}_hi`, sum(r2Diff, term(wBeatsJ2, -big2)), '<=', r2Rhs));
+                rows.push(row(`${wBeatsJ2}_lo`, sum(r2Diff, term(wBeatsJ2, -1), term(kStays, big2), term(wBeatsJ, big2), add(new Map(), active, -big2)), '>=', r2Rhs - big2 * count));
+                const dDenW = 2 * divAll(w);
+                const dDenJ = 2 * divAll(j);
+                const dw = 2 * s.dw[w]! + s.dt[w]!;
+                const dj = 2 * s.dw[j]! + s.dt[j]!;
+                const bigD = dDenW * dDenJ + 10;
+                rows.push(
+                  row(
+                    `${label}r2d_${mask}_${w}_${j}`,
+                    sum(
+                      add(new Map(), divPoints.get(w)!, dDenJ),
+                      add(new Map(), divPoints.get(j)!, -dDenW),
+                      term(kStays, bigD),
+                      term(wBeatsJ, bigD),
+                      term(wBeatsJ2, bigD),
+                      add(new Map(), active, -bigD),
+                    ),
+                    '>=',
+                    dj * dDenW - dw * dDenJ - bigD * count,
+                  ),
+                );
+              }
+            }
+          }
+        }
+      }
+    }
+  };
+
+  // gt_i: above the team's final percentage; eq_i: exactly level with it.
+  const canCount: number[] = [];
+  const levelCapable: number[] = [];
+  for (const i of rivals) {
+    const gI = idx.teamGames[i]!.length;
+    const p = s.pctNum(i);
+    const limit = tPts * gI;
+    const mostLevel = Math.floor(limit / tG);
+    if (p + 2 * left(i) <= Math.ceil(limit / tG) - 1) continue;
+    canCount.push(i);
+    binary(`gt_${i}`);
+    const big = 2 * gI + 4;
+    const pts = points.get(i)!;
+    rows.push(row(`gthi_${i}`, sum(pts, term(`gt_${i}`, -big)), '<=', mostLevel - p));
+    rows.push(row(`gtlo_${i}`, sum(pts, term(`gt_${i}`, -big)), '>=', mostLevel + 1 - big - p));
+    if (limit % tG === 0 && p <= mostLevel && p + 2 * left(i) >= mostLevel) {
+      levelCapable.push(i);
+      binary(`eq_${i}`);
+      rows.push(row(`eq1_${i}`, sum(pts, term(`eq_${i}`, -1), term(`gt_${i}`, -big)), '<=', mostLevel - 1 - p));
+      rows.push(row(`eq2_${i}`, sum(pts, term(`eq_${i}`, -big)), '>=', mostLevel - big - p));
+      rows.push(row(`eq3_${i}`, sum(term(`eq_${i}`, 1), term(`gt_${i}`, 1)), '<=', 1));
+    }
+  }
+
+  // hgt_own: a club of the team's division above it. odw_r: r, level, first in the division order over the team and
+  // its level rivals; ob: one is (at most one can be).
+  const ownCan = canCount.filter((i) => idx.divOf[i] === ownDiv);
+  const ownLevel = levelCapable.filter((i) => idx.divOf[i] === ownDiv);
+  binary('hgt_own', 'ob');
+  if (ownCan.length > 0) {
+    rows.push(row('hgtown_lo', sum(term('hgt_own', 1), ...ownCan.map((i) => term(`gt_${i}`, -1))), '<=', 0));
+    for (const i of ownCan) rows.push(row(`hgtown_hi_${i}`, sum(term('hgt_own', 1), term(`gt_${i}`, -1)), '>=', 0));
+  } else {
+    rows.push(row('hgtown_z', term('hgt_own', 1), '=', 0));
+  }
+  for (const r of ownLevel) {
+    binary(`odw_${r}`);
+    rows.push(row(`odwle_${r}`, sum(term(`odw_${r}`, 1), term(`eq_${r}`, -1)), '<=', 0));
+  }
+  rows.push(row('ob_def', sum(term('ob', 1), ...ownLevel.map((r) => term(`odw_${r}`, -1))), '=', 0));
+  if (ownLevel.length > 0) divisionOrder(`do`, [team, ...ownLevel], ownLevel, (w) => `odw_${w}`);
+
+  // A club i that never beat the team, ahead of it in a tie that comes down to the two (activeFlag): head-to-head
+  // can't put i ahead, so it does by conference record (cgt), common games of at least four each (comgt), or else
+  // strength of victory, where it needs at least the team's. Unless a third club at exactly the team's conference
+  // record, with four common games among the three, keeps the tie to more than two, or the team is shielded.
+  const addSovRow = (prefix: string, i: number, activeFlag: string, shieldTerm: Linear | null, pooled: number[], d: number) => {
+    if (!wcSovFourth || !sovTargets.has(i)) return;
+    const sovT = fixedSov(team);
+    const sovI = fixedSov(i);
+    const opsT = oppSet(team);
+    const opsI = oppSet(i);
+    const commonOps2 = new Set([...opsT].filter((o) => opsI.has(o)));
+    const ct = commonRec(team, commonOps2);
+    const ci = commonRec(i, commonOps2);
+    const cgtName = `cgt_${i}`;
+    if (!binaries.has(cgtName)) {
+      binary(cgtName);
+      confAtLeastCond(`cgtlo_${i}`, i, term(cgtName, 1), 1, new Map(), true);
+    }
+    const relax: Linear = new Map();
+    add(relax, term(cgtName, 1));
+    if (shieldTerm) add(relax, shieldTerm, 1);
+    if (ct.den >= 8 && ci.den >= 8) {
+      const comgt = `${prefix}comgt_${i}`;
+      binary(comgt);
+      const bigCom = ci.den * ct.den + 10;
+      const comDiff = sum(add(new Map(), ci.open, ct.den), add(new Map(), ct.open, -ci.den));
+      rows.push(row(`${comgt}_lo`, sum(comDiff, term(comgt, -bigCom)), '>=', ct.base * ci.den - ci.base * ct.den + 1 - bigCom));
+      add(relax, term(comgt, 1));
+      for (const z of pooled) {
+        if (idx.divOf[z] === d) continue;
+        const opsZ = oppSet(z);
+        const common3 = new Set([...commonOps2].filter((o) => opsZ.has(o)));
+        if (commonRec(team, common3).den >= 8 && commonRec(i, common3).den >= 8 && commonRec(z, common3).den >= 8) {
+          add(relax, term(`cexeq_${z}`, 1));
+        }
+      }
+    }
+    const bigSov = sovI.den * sovT.den + 10;
+    const sovDiff = sum(add(new Map(), sovI.open, sovT.den), add(new Map(), sovT.open, -sovI.den));
+    rows.push(
+      row(`${prefix}sov_${i}`, sum(sovDiff, term(activeFlag, -bigSov), add(new Map(), relax, bigSov)), '>=', sovT.base * sovI.den - sovI.base * sovT.den - bigSov),
+    );
+  };
+
+  if (target === 'division') {
+    // Missing the division: a club of the team's division above it, or level and first.
+    if (ownCan.length === 0) return { kind: 'impossible' };
+    rows.push(row('miss_div', sum(term('hgt_own', 1), term('ob', 1)), '>=', 1));
+  } else if (target === 'top_seed') {
+    // Missing the top seed: the division, a club of another division above the team, or a level division winner of
+    // another division (dw_i, when none of d is above) that comes out of the seeding tie first (sw_i).
+    if (canCount.length === 0) return { kind: 'impossible' };
+    const withConf = wcConfAfterH2h && tConfDen > 0 && levelCapable.every((i) => confAll(i) > 0);
+    const otherDivs = divisions.filter((d) => d !== ownDiv);
+    const otherCan = canCount.filter((i) => idx.divOf[i] !== ownDiv);
+    const seedWinVars: string[] = [];
+    const pooled: number[] = [];
+    for (const d of otherDivs) {
+      const level = levelCapable.filter((i) => idx.divOf[i] === d);
+      const inD = canCount.filter((i) => idx.divOf[i] === d);
+      if (level.length === 0) continue;
+      binary(`hgt_${d}`);
+      rows.push(row(`hgtlo_${d}`, sum(term(`hgt_${d}`, 1), ...inD.map((i) => term(`gt_${i}`, -1))), '<=', 0));
+      for (const j of inD) rows.push(row(`hgthi_${d}_${j}`, sum(term(`hgt_${d}`, 1), term(`gt_${j}`, -1)), '>=', 0));
+      for (const i of level) {
+        binary(`dw_${i}`, `sw_${i}`);
+        rows.push(row(`dwle_${i}`, sum(term(`dw_${i}`, 1), term(`eq_${i}`, -1)), '<=', 0));
+        rows.push(row(`dwnogt_${i}`, sum(term(`dw_${i}`, 1), term(`hgt_${d}`, 1)), '<=', 1));
+        rows.push(row(`swle_${i}`, sum(term(`sw_${i}`, 1), term(`dw_${i}`, -1)), '<=', 0));
+        seedWinVars.push(`sw_${i}`);
+        if (withConf) {
+          binary(`cexeq_${i}`);
+          rows.push(row(`cexeqdw_${i}`, sum(term(`cexeq_${i}`, 1), term(`dw_${i}`, -1)), '<=', 0));
+          confEquals(`cexeq_${i}`, i, `cexeq_${i}`);
+          pooled.push(i);
+          // A winner that never beat the team can't sweep or sweep it out, so the tie reaches conference record with
+          // both, and the winner has at least the team's.
+          if (s.h2hW[i * n + team] === 0) confAtLeastCond(`swconf_${i}`, i, term(`sw_${i}`, 1), 1, new Map(), false);
+        }
+      }
+      const dws = sum(...level.map((i) => term(`dw_${i}`, 1)));
+      rows.push(row(`dwsum_${d}`, dws, '<=', 1));
+      for (const j of level) rows.push(row(`dwcov_${d}_${j}`, sum(dws, term(`hgt_${d}`, 1), term(`eq_${j}`, -1)), '>=', 0));
+      divisionOrder(`d${d}`, level, level, (w) => `dw_${w}`);
+    }
+    if (withConf) {
+      for (const i of pooled) {
+        const d = idx.divOf[i]!;
+        if (beatOnly(team, i)) {
+          // The team beat i in every game: i comes out first only if a third club is in the tie that the team didn't
+          // beat in every game (so the team doesn't sweep) and one that didn't beat i in every game (so i isn't swept
+          // out), and i has more than the team's conference record, or that club exactly the team's (with more, it
+          // would knock i out; with less, it drops and the two-club restart goes to the team at head-to-head).
+          const notBeatingPool = pooled.filter((z) => idx.divOf[z] !== d && !beatOnly(team, z));
+          const notSweepingPool = pooled.filter((z) => idx.divOf[z] !== d && !(beatOnly(z, i) && !openBetween(z, i)));
+          rows.push(row(`swp1p_${i}`, sum(term(`sw_${i}`, 1), ...notBeatingPool.map((z) => term(`dw_${z}`, -1))), '<=', 0));
+          rows.push(row(`swp2p_${i}`, sum(term(`sw_${i}`, 1), ...notSweepingPool.map((z) => term(`dw_${z}`, -1))), '<=', 0));
+          confAtLeastCond(`swp1c_${i}`, i, term(`sw_${i}`, 1), 1, sum(...notBeatingPool.map((z) => term(`cexeq_${z}`, 1))), true);
+          confAtLeastCond(`swp2c_${i}`, i, term(`sw_${i}`, 1), 1, sum(...notSweepingPool.map((z) => term(`cexeq_${z}`, 1))), true);
+        } else if (wcCommonMin4Third && s.h2hW[i * n + team] === 0) {
+          // i never beat the team (nor did it beat i in every game): with at least four common games each, i comes out
+          // first with more than the team's conference record (cgt), or with at least its common-games percentage,
+          // unless a third club at exactly the team's conference record keeps the tie to more than two; past that,
+          // strength of victory where it's linear (`addSovRow`).
+          const opsT = oppSet(team);
+          const opsI = oppSet(i);
+          const commonOps = new Set([...opsT].filter((o) => opsI.has(o)));
+          const ct = commonRec(team, commonOps);
+          const ci = commonRec(i, commonOps);
+          if (ct.den >= 8 && ci.den >= 8) {
+            binary(`cgt_${i}`);
+            confAtLeastCond(`cgtlo_${i}`, i, term(`cgt_${i}`, 1), 1, new Map(), true);
+            const others = pooled.filter((z) => idx.divOf[z] !== d);
+            const bigCom = ci.den * ct.den + 10;
+            rows.push(
+              row(
+                `swcom2_${i}`,
+                sum(
+                  add(new Map(), ci.open, ct.den),
+                  add(new Map(), ct.open, -ci.den),
+                  term(`sw_${i}`, -bigCom),
+                  term(`cgt_${i}`, bigCom),
+                  ...others.map((z) => term(`cexeq_${z}`, bigCom)),
+                ),
+                '>=',
+                ct.base * ci.den - ci.base * ct.den - bigCom,
+              ),
+            );
+          }
+          addSovRow('sw', i, `sw_${i}`, null, pooled, d);
+        }
+      }
+    }
+    rows.push(row('miss_top', sum(term('hgt_own', 1), term('ob', 1), ...otherCan.map((i) => term(`gt_${i}`, 1)), ...seedWinVars.map((v) => term(v, 1))), '>=', 1));
+  } else {
+    // Missing the playoffs: the division, and every wild card to clubs ahead of the team.
+    if (ownCan.length === 0) return { kind: 'impossible' };
+    rows.push(row('miss_own', sum(term('hgt_own', 1), term('ob', 1)), '>=', 1));
+
+    // shld: the team is shielded from wild-card ties, because a club of its own division is ranked ahead of it in the
+    // division order and stays in the wild-card pool, so the team is never its division's club in a wild-card tie.
+    // With a club of the division above the team (it wins the division), the level club first in the order (ob)
+    // shields it. With none above, that club wins the division and leaves the pool, so the next one does: own2_x, a
+    // level rival still in the pool (ownwc_x) first in the order over the team and the others in the pool.
+
+    binary('shld');
+    for (const r of ownLevel) {
+      binary(`ownwc_${r}`, `own2_${r}`);
+      rows.push(row(`ownwc_def_${r}`, sum(term(`ownwc_${r}`, 1), term(`odw_${r}`, 1), term(`eq_${r}`, -1)), '=', 0));
+      rows.push(row(`own2_le_${r}`, sum(term(`own2_${r}`, 1), term(`ownwc_${r}`, -1)), '<=', 0));
+      rows.push(row(`own2_ng_${r}`, sum(term(`own2_${r}`, 1), term('hgt_own', 1)), '<=', 1));
+    }
+    const sumOwn2 = sum(...ownLevel.map((r) => term(`own2_${r}`, 1)));
+    rows.push(row('own2_sum', sumOwn2, '<=', 1));
+    if (ownLevel.length >= 2) {
+      divisionOrder(`do2`, [team, ...ownLevel], ownLevel, (w) => `own2_${w}`, (x) => (x === team ? null : `ownwc_${x}`), {
+        lin: term('hgt_own', -1),
+        count: 0,
+      });
+    }
+    rows.push(row('shld_1a', sum(term('shld', 1), term('ob', -1), term('hgt_own', -1)), '>=', -1));
+    rows.push(row('shld_1b', sum(term('shld', 1), term('ob', -1), term('hgt_own', 1)), '<=', 1));
+    rows.push(row('shld_0a', sum(term('shld', 1), add(new Map(), sumOwn2, -1), term('hgt_own', 1)), '>=', 0));
+    rows.push(row('shld_0b', sum(term('shld', 1), add(new Map(), sumOwn2, -1), term('hgt_own', -1)), '<=', 0));
+
+    // cnt_i: i ranked ahead of the team: always when above, never when below; a level rival of its own division only
+    // when first in the division order or shielding it.
+    for (const i of canCount) {
+      binary(`cnt_${i}`);
+      rows.push(row(`cgt_${i}`, sum(term(`cnt_${i}`, 1), term(`gt_${i}`, -1)), '>=', 0));
+      if (!levelCapable.includes(i)) {
+        rows.push(row(`cle_${i}`, sum(term(`cnt_${i}`, 1), term(`gt_${i}`, -1)), '<=', 0));
+      } else if (idx.divOf[i] === ownDiv) {
+        rows.push(row(`cown_eq_${i}`, sum(term(`cnt_${i}`, 1), term(`gt_${i}`, -1), term(`eq_${i}`, -1)), '<=', 0));
+        rows.push(row(`cown_sh_${i}`, sum(term(`cnt_${i}`, 1), term(`gt_${i}`, -1), term(`odw_${i}`, -1), term('shld', -1)), '<=', 0));
+      }
+    }
+
+    // Every wild card goes to a club ahead: those counted, less one division winner per division with one counted
+    // (w_d, at least each club counted, so a smaller w_d never relaxes it).
+    const wVars: Linear = new Map();
+    for (const d of divisions) {
+      const inD = canCount.filter((i) => idx.divOf[i] === d);
+      if (inD.length === 0) continue;
+      binary(`w_${d}`);
+      add(wVars, term(`w_${d}`, 1));
+      for (const i of inD) rows.push(row(`wd_${d}_${i}`, sum(term(`w_${d}`, 1), term(`cnt_${i}`, -1)), '>=', 0));
+    }
+    rows.push(row('miss_wc', sum(...canCount.map((i) => term(`cnt_${i}`, 1)), add(new Map(), wVars, -1)), '>=', rules.format.wildCards));
+
+    const withConf = wcConfAfterH2h && tConfDen > 0 && levelCapable.every((i) => confAll(i) > 0);
+    const pooled: number[] = [];
+    for (const d of divisions) {
+      if (d === ownDiv) continue;
+      const level = levelCapable.filter((i) => idx.divOf[i] === d);
+      if (level.length === 0) continue;
+      const inD = canCount.filter((i) => idx.divOf[i] === d);
+      binary(`hgt_${d}`);
+      rows.push(row(`hgtlo_${d}`, sum(term(`hgt_${d}`, 1), ...inD.map((i) => term(`gt_${i}`, -1))), '<=', 0));
+      for (const j of inD) rows.push(row(`hgthi_${d}_${j}`, sum(term(`hgt_${d}`, 1), term(`gt_${j}`, -1)), '>=', 0));
+      // dw_i: d's level division winner, when none of d is above; pool_i: a level club of d left for the wild cards;
+      // wc_i: one of them counted ahead of the team (a level club counts only as a winner or as a wild card).
+      for (const i of level) {
+        binary(`dw_${i}`, `pool_${i}`, `wc_${i}`);
+        rows.push(row(`dwle_${i}`, sum(term(`dw_${i}`, 1), term(`eq_${i}`, -1)), '<=', 0));
+        rows.push(row(`dwnogt_${i}`, sum(term(`dw_${i}`, 1), term(`hgt_${d}`, 1)), '<=', 1));
+        rows.push(row(`pool_def_${i}`, sum(term(`pool_${i}`, 1), term(`dw_${i}`, 1), term(`eq_${i}`, -1)), '=', 0));
+        rows.push(row(`wcle_${i}`, sum(term(`wc_${i}`, 1), term(`pool_${i}`, -1)), '<=', 0));
+        rows.push(row(`cntcap_${i}`, sum(term(`cnt_${i}`, 1), term(`gt_${i}`, -1), term(`dw_${i}`, -1), term(`wc_${i}`, -1)), '<=', 0));
+        rows.push(row(`cntdw_${i}`, sum(term(`cnt_${i}`, 1), term(`dw_${i}`, -1)), '>=', 0));
+        if (!withConf) continue;
+        binary(`cexeq_${i}`);
+        rows.push(row(`cexeqpl_${i}`, sum(term(`cexeq_${i}`, 1), term(`pool_${i}`, -1)), '<=', 0));
+        confEquals(`cexeq_${i}`, i, `cexeq_${i}`);
+        pooled.push(i);
+        // As for the top seed: a club that never beat the team and takes a wild card ahead of it in a tie with it has
+        // at least its conference record, unless the team is shielded.
+        if (s.h2hW[i * n + team] === 0) confAtLeastCond(`wcconf_${i}`, i, term(`wc_${i}`, 1), 1, term('shld', 1), false);
+      }
+      const dws = sum(...level.map((i) => term(`dw_${i}`, 1)));
+      rows.push(row(`dwsum_${d}`, dws, '<=', 1));
+      for (const j of level) rows.push(row(`dwcov_${d}_${j}`, sum(dws, term(`hgt_${d}`, 1), term(`eq_${j}`, -1)), '>=', 0));
+      divisionOrder(`d${d}`, level, level, (w) => `dw_${w}`);
+    }
+
+    // Wild cards are named one round at a time. last_i: the last club counted ahead to be named; when it's named, the
+    // others counted are gone, so only clubs left unnamed (unp_z, and ucexeq_z at exactly the team's conference
+    // record) can keep its tie with the team from coming down to the two. The rows that follow hold for every club
+    // counted (with any third club of the pool) and for the last one (with an unnamed third club).
+    if (withConf) {
+      for (const i of pooled) {
+        binary(`last_${i}`, `unp_${i}`, `ucexeq_${i}`);
+        rows.push(row(`lastle_${i}`, sum(term(`last_${i}`, 1), term(`wc_${i}`, -1)), '<=', 0));
+        rows.push(row(`unpdef_${i}`, sum(term(`unp_${i}`, 1), term(`wc_${i}`, 1), term(`pool_${i}`, -1)), '=', 0));
+        rows.push(row(`ucexeq1_${i}`, sum(term(`ucexeq_${i}`, 1), term(`unp_${i}`, -1)), '<=', 0));
+        rows.push(row(`ucexeq2_${i}`, sum(term(`ucexeq_${i}`, 1), term(`cexeq_${i}`, -1)), '<=', 0));
+      }
+      if (pooled.length > 0) {
+        const lasts = sum(...pooled.map((i) => term(`last_${i}`, 1)));
+        rows.push(row('last_sum', lasts, '<=', 1));
+        for (const i of pooled) rows.push(row(`last_cov_${i}`, sum(lasts, term(`wc_${i}`, -1)), '>=', 0));
+      }
+      for (const i of pooled) {
+        const d = idx.divOf[i]!;
+        if (beatOnly(team, i)) {
+          const notBeating = pooled.filter((z) => idx.divOf[z] !== d && !beatOnly(team, z));
+          const notSweeping = pooled.filter((z) => idx.divOf[z] !== d && !(beatOnly(z, i) && !openBetween(z, i)));
+          rows.push(row(`swp1p_${i}`, sum(term(`wc_${i}`, 1), term('shld', -1), ...notBeating.map((z) => term(`pool_${z}`, -1))), '<=', 0));
+          rows.push(row(`swp2p_${i}`, sum(term(`wc_${i}`, 1), term('shld', -1), ...notSweeping.map((z) => term(`pool_${z}`, -1))), '<=', 0));
+          confAtLeastCond(`swp1c_${i}`, i, term(`wc_${i}`, 1), 1, sum(term('shld', 1), ...notBeating.map((z) => term(`cexeq_${z}`, 1))), true);
+          confAtLeastCond(`swp2c_${i}`, i, term(`wc_${i}`, 1), 1, sum(term('shld', 1), ...notSweeping.map((z) => term(`cexeq_${z}`, 1))), true);
+          rows.push(row(`lswp1p_${i}`, sum(term(`last_${i}`, 1), term('shld', -1), ...notBeating.map((z) => term(`unp_${z}`, -1))), '<=', 0));
+          rows.push(row(`lswp2p_${i}`, sum(term(`last_${i}`, 1), term('shld', -1), ...notSweeping.map((z) => term(`unp_${z}`, -1))), '<=', 0));
+          confAtLeastCond(`lswp1c_${i}`, i, term(`last_${i}`, 1), 1, sum(term('shld', 1), ...notBeating.map((z) => term(`ucexeq_${z}`, 1))), true);
+          confAtLeastCond(`lswp2c_${i}`, i, term(`last_${i}`, 1), 1, sum(term('shld', 1), ...notSweeping.map((z) => term(`ucexeq_${z}`, 1))), true);
+        } else if (wcCommonMin4Third && s.h2hW[i * n + team] === 0) {
+          const opsT = oppSet(team);
+          const opsI = oppSet(i);
+          const commonOps = new Set([...opsT].filter((o) => opsI.has(o)));
+          const ct = commonRec(team, commonOps);
+          const ci = commonRec(i, commonOps);
+          if (ct.den >= 8 && ci.den >= 8) {
+            binary(`cgt_${i}`);
+            confAtLeastCond(`cgtlo_${i}`, i, term(`cgt_${i}`, 1), 1, new Map(), true);
+            const others = pooled.filter((z) => idx.divOf[z] !== d);
+            const bigCom = ci.den * ct.den + 10;
+            rows.push(
+              row(
+                `wccom2_${i}`,
+                sum(
+                  add(new Map(), ci.open, ct.den),
+                  add(new Map(), ct.open, -ci.den),
+                  term(`wc_${i}`, -bigCom),
+                  term('shld', bigCom),
+                  term(`cgt_${i}`, bigCom),
+                  ...others.map((z) => term(`cexeq_${z}`, bigCom)),
+                ),
+                '>=',
+                ct.base * ci.den - ci.base * ct.den - bigCom,
+              ),
+            );
+            rows.push(
+              row(
+                `lwccom2_${i}`,
+                sum(
+                  add(new Map(), ci.open, ct.den),
+                  add(new Map(), ct.open, -ci.den),
+                  term(`last_${i}`, -bigCom),
+                  term('shld', bigCom),
+                  term(`cgt_${i}`, bigCom),
+                  ...others.map((z) => term(`ucexeq_${z}`, bigCom)),
+                ),
+                '>=',
+                ct.base * ci.den - ci.base * ct.den - bigCom,
+              ),
+            );
+          }
+          addSovRow('wc', i, `wc_${i}`, term('shld', 1), pooled, d);
+        }
+      }
+    }
+  }
+
+  const lp = ['Minimize', ' obj: 0 z0', 'Subject To', ...rows.map((r) => ` ${r}`), 'Bounds', ' z0 = 0', 'Binary', ` ${[...binaries].join(' ')}`, 'End', ''].join('\n');
+  return { kind: 'model', lp, games };
+}
+
+/**
  * Solves the model within `seconds` in all: `infeasible` only when HiGHS says so with presolve on and with it off;
  * the open games' results of a solution; or null (time ran out, an error, or the two disagree).
  */

@@ -1,7 +1,7 @@
 <?php
 
-// The eliminations the integer program proved (D73), searched again by the exact search alone, on the 2024 season
-// with the last week unplayed. Its week 17 needs no solver, so the tests mark some eliminations as resting on it.
+// The eliminations and clinches the integer program proved (D73, D78), searched again by the exact search alone, on
+// the 2024 season with the last week unplayed. Its week 17 needs no solver, so the tests mark some as resting on it.
 
 use App\Jobs\ComputeClinch;
 use App\Jobs\ReproveSolverClaims;
@@ -57,9 +57,9 @@ it('logs an elimination a completion contradicts', function () {
         $engine->shouldReceive('reprove')->once()->withArgs(function (array $input): bool {
             $ways = array_slice($input['claims'], 1);
 
-            return $input['claims'][0] === ['team' => 'nfl-'.strtolower($this->status->seasonTeam->team->abbreviation), 'target' => $this->status->target]
+            return $input['claims'][0] === ['team' => 'nfl-'.strtolower($this->status->seasonTeam->team->abbreviation), 'target' => $this->status->target, 'question' => 'eliminated']
                 && count($ways) === count($this->list->alternatives)
-                && collect($ways)->every(fn (array $way): bool => $way['target'] === $this->list->target
+                && collect($ways)->every(fn (array $way): bool => $way['target'] === $this->list->target && $way['question'] === 'eliminated'
                     && collect($way['conditions'])->every(fn (array $c): bool => str_starts_with($c['game'], 'sc-') && $c['results'] !== []));
         })->andReturnUsing(fn (array $input): array => [
             'schema' => 'reprove-output/1',
@@ -79,6 +79,21 @@ it('logs an elimination a completion contradicts', function () {
     expect($this->status->refresh()->reproof)->toBe('contradicted')
         ->and($this->list->refresh()->reproof)->toBe('undecided')
         ->and($this->snapshot->refresh()->diagnostics['reproof'])->toMatchArray(['contradicted' => 1, 'undecided' => count($this->list->alternatives), 'confirmed' => 0]);
+});
+
+it('searches the clinches it proved for a completion in which the team misses (D78)', function () {
+    // Searched as eliminations, these would be contradicted: the team reaches what it clinched.
+    $status = ClinchStatus::where(['snapshot_id' => $this->snapshot->id, 'status' => 'clinched'])->orderBy('id')->firstOrFail();
+    $list = ClinchScenario::where(['snapshot_id' => $this->snapshot->id, 'outcome' => ClinchScenario::CLINCH])
+        ->whereJsonLength('alternatives', '>', 0)->orderBy('id')->firstOrFail();
+    $status->update(['by_solver' => true]);
+    $list->update(['by_solver' => true]);
+
+    app(SolverReproof::class)->run($this->snapshot);
+
+    expect($status->refresh()->reproof)->toBe('confirmed')
+        ->and($list->refresh()->reproof)->toBe('confirmed')
+        ->and($this->snapshot->refresh()->diagnostics['reproof']['contradicted'])->toBe(0);
 });
 
 it('queues the search until each claim has been searched, copied ones included', function () {

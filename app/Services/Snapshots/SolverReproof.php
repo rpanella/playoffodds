@@ -14,11 +14,12 @@ use Illuminate\Support\Facades\Log;
 use Throwable;
 
 /**
- * The eliminations the integer program proved rather than the exact search (D73), searched again by the exact search
- * alone with more time, as the owner asked when he approved the solver (2026-11-24): each status that rests on it,
- * and each way of an elimination list that does. What it finds is kept on the row (`reproof`): confirmed, undecided,
- * or contradicted, when it finds a completion that gets the team to the target, which is also logged as an error. A
- * copied row keeps its outcome, so each claim is searched once; statuses and lists stay as they are.
+ * The eliminations and clinches the integer program proved rather than the exact search (D73, D78), searched again
+ * by the exact search alone with more time, as the owner asked when he approved the solver (2026-11-24): each status
+ * that rests on it, and each way of a list that does. What it finds is kept on the row (`reproof`): confirmed,
+ * undecided, or contradicted, when it finds a completion that breaks the claim (the team reaching a target it was
+ * said to be out of, or missing one it was said to have clinched), which is also logged as an error. A copied row
+ * keeps its outcome, so each claim is searched once; statuses and lists stay as they are.
  *
  * Queued after a snapshot's clinch statuses (so a failed scenarios job doesn't keep them from it) and after its
  * scenarios, and by `snapshot:clinch` for the current snapshots, should a dispatch be lost.
@@ -40,7 +41,7 @@ class SolverReproof
         }
     }
 
-    /** Searches the snapshot's solver eliminations not yet searched again. */
+    /** Searches the snapshot's solver claims not yet searched again. */
     public function run(Snapshot $snapshot): void
     {
         $statuses = self::pendingStatuses($snapshot)->orderBy('id')->get();
@@ -57,7 +58,7 @@ class SolverReproof
         $claims = [];
         $owners = []; // per claim, the row it is about
         foreach ($statuses as $status) {
-            $claims[] = ['team' => $teamIds[$status->season_team_id], 'target' => $status->target];
+            $claims[] = ['team' => $teamIds[$status->season_team_id], 'target' => $status->target, 'question' => self::question($status->status === 'clinched')];
             $owners[] = $status;
         }
         foreach ($this->listClaims($lists, $teamIds) as [$claim, $list]) {
@@ -83,8 +84,8 @@ class SolverReproof
             $answer = $result['answer'];
             $counts[$answer]++;
             if ($answer === 'contradicted') {
-                Log::error('A completion contradicts an elimination the integer program proved', ['snapshot_id' => $snapshot->id]
-                    + array_intersect_key($result, array_flip(['team', 'target', 'conditions', 'results'])));
+                Log::error('A completion contradicts a claim the integer program proved', ['snapshot_id' => $snapshot->id]
+                    + array_intersect_key($result, array_flip(['team', 'target', 'question', 'conditions', 'results'])));
             }
             if (! isset($outcomes[$key]) || $rank[$answer] > $rank[$outcomes[$key][1]]) {
                 $outcomes[$key] = [$row, $answer];
@@ -117,7 +118,13 @@ class SolverReproof
     /** @return Builder<ClinchScenario> */
     private static function pendingLists(Snapshot $snapshot): Builder
     {
-        return ClinchScenario::where(['snapshot_id' => $snapshot->id, 'by_solver' => true, 'outcome' => ClinchScenario::ELIMINATE])->whereNull('reproof');
+        return ClinchScenario::where(['snapshot_id' => $snapshot->id, 'by_solver' => true])->whereNull('reproof');
+    }
+
+    /** The engine's question for a claim: is there a completion that breaks it? */
+    private static function question(bool $clinch): string
+    {
+        return $clinch ? 'clinched' : 'eliminated';
     }
 
     /**
@@ -125,7 +132,7 @@ class SolverReproof
      *
      * @param  Collection<int, ClinchScenario>  $lists
      * @param  array<int, string>  $teamIds
-     * @return list<array{0: array{team: string, target: string, conditions: list<array{game: string, results: list<string>}>}, 1: ClinchScenario}>
+     * @return list<array{0: array{team: string, target: string, question: string, conditions: list<array{game: string, results: list<string>}>}, 1: ClinchScenario}>
      */
     private function listClaims(Collection $lists, array $teamIds): array
     {
@@ -142,6 +149,7 @@ class SolverReproof
                 $claims[] = [[
                     'team' => $teamIds[$list->season_team_id],
                     'target' => $list->target,
+                    'question' => self::question($list->outcome === ClinchScenario::CLINCH),
                     'conditions' => array_map(fn (array $c): array => ['game' => "sc-{$scGameId[$c['game_id']]}", 'results' => $c['results']], $way),
                 ], $list];
             }

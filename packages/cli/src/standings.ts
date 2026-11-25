@@ -9,7 +9,7 @@ import {
   computeStandings,
   InputError,
   prepareSeason,
-  reproveEliminations,
+  reproveClaims,
   type ClinchStatus,
   type IntegerSolver,
   type ReproveClaim,
@@ -86,7 +86,7 @@ else await run(async () => {
     // The solver's eliminations, searched again without it (D73).
     const input = await readStdinJson<StandingsInput & { claims?: ReproveClaim[]; search_time_limit_ms?: number; total_time_limit_ms?: number }>();
     if (!Array.isArray(input.claims)) throw new InputError('reprove needs "claims"');
-    return reproveEliminations(input, input.claims, {
+    return reproveClaims(input, input.claims, {
       ...(input.search_time_limit_ms !== undefined ? { searchTimeLimitMs: input.search_time_limit_ms } : {}),
       ...(input.total_time_limit_ms !== undefined ? { totalTimeLimitMs: input.total_time_limit_ms } : {}),
     });
