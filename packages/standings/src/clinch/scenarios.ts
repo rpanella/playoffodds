@@ -150,9 +150,16 @@ export interface ScenarioOptions {
   maxAlternatives?: number;
   /**
    * No cap on a list's length, the time spent merging it and leaving out ways the others cover, or the cubes waiting,
-   * for a run given hours to make every list complete and minimal (D76). The snapshot job keeps the caps, so it never waits on one huge list.
+   * for a run given hours to make every list complete and minimal (D76). A combination whose search runs out with
+   * every game set waits for one twice as long rather than staying undecided (D77). The snapshot job keeps the caps,
+   * so it never waits on one huge list.
    */
   uncapped?: boolean;
+  /**
+   * Only these teams' lists (team ids). A team's lists share what they find, so a parallel run splits a week by
+   * team (D77).
+   */
+  teams?: readonly string[];
   /** Report the searches behind each list (`Scenario.searches`). */
   diagnostics?: boolean;
   /** An integer-program solver (HiGHS) for eliminations from the top seed or the playoffs (D73). */
@@ -203,6 +210,8 @@ class Explorer {
   /** Cubes whose search ran out of time, for a longer one. */
   private later: Int8Array[] = [];
   private laterMs = 0;
+  /** Without caps, combinations (every game set) left undecided by a search of `ms`, waiting for a longer one (D77). */
+  private waiting: { cube: Int8Array; ms: number }[] = [];
   readonly kept: Int8Array[] = [];
   /** A cube left undecided: the list can't be complete. */
   unknown = false;
@@ -248,9 +257,29 @@ class Explorer {
     return !this.pending && !this.unknown;
   }
 
+  /**
+   * Without caps, in a timed run, a combination (every game set) a search of `ms` left undecided, or decided only by
+   * a witness it couldn't refine, waits for a longer search rather than leaving the list incomplete (D77).
+   */
+  private waits(cube: Int8Array, ms: number): boolean {
+    if (!this.ctx.uncapped || this.ctx.maxNodes !== undefined || cube.some((o) => o === 0)) return false;
+    this.waiting.push({ cube, ms });
+    return true;
+  }
+
   /** Cubes left to examine. */
   get pending(): boolean {
-    return this.stack.length > 0 || this.later.length > 0;
+    return this.stack.length > 0 || this.later.length > 0 || this.waiting.length > 0;
+  }
+
+  /** Whether a turn ending at `end` has anything to do: cubes to examine, or room for the next longer search. */
+  canRun(end: number): boolean {
+    return this.stack.length > 0 || this.later.length > 0 || (this.waiting.length > 0 && end - performance.now() >= this.waitingMs);
+  }
+
+  /** Without caps, the search time the next combination waiting for a longer search gets (0 if none wait). */
+  get waitingMs(): number {
+    return this.waiting.length === 0 ? 0 : Math.max(1, 2 * Math.min(...this.waiting.map((w) => w.ms)));
   }
 
   /**
@@ -273,17 +302,28 @@ class Explorer {
       this.stack.push(...this.later.reverse());
       this.later = [];
     }
-    while (this.stack.length > 0 && this.cubes < (opts.maxCubes ?? Infinity) && performance.now() < end) {
-      const cube = this.stack.pop()!;
-      this.cubes++;
-      this.examine(cube, end, searchMs, opts.retryLater ?? false);
-      if (!this.ctx.uncapped && this.stack.length > MAX_QUEUE) {
-        // Too many ways to list: keep what was found.
-        this.unknown = true;
-        this.stack = [];
-        this.later = [];
-        return;
+    for (;;) {
+      while (this.stack.length > 0 && this.cubes < (opts.maxCubes ?? Infinity) && performance.now() < end) {
+        const cube = this.stack.pop()!;
+        this.cubes++;
+        this.examine(cube, end, searchMs, opts.retryLater ?? false);
+        if (!this.ctx.uncapped && this.stack.length > MAX_QUEUE) {
+          // Too many ways to list: keep what was found.
+          this.unknown = true;
+          this.stack = [];
+          this.later = [];
+          return;
+        }
       }
+      // Once no other cube waits, a combination left undecided gets a search twice as long as its last (D77), if the
+      // turn has room for all of it: one cut short would be no longer than the last.
+      if (opts.retryLater || this.stack.length > 0 || this.waiting.length === 0) return;
+      if (this.cubes >= (opts.maxCubes ?? Infinity) || end - performance.now() < this.waitingMs) return;
+      const ms = this.waitingMs;
+      const i = this.waiting.findIndex((w) => Math.max(1, 2 * w.ms) === ms);
+      const { cube } = this.waiting.splice(i, 1)[0]!;
+      this.cubes++;
+      this.examine(cube, end, ms, false);
     }
   }
 
@@ -340,12 +380,14 @@ class Explorer {
             this.later.push(cube);
             return;
           }
+          if (this.waits(cube, searchMs)) return;
           this.split(cube, false);
           return;
         }
         this.remember(r.witness!, !r.unverified);
         if (r.unverified) {
           if (this.ruledOutBy(r.witness!, deadline, searchMs)) return;
+          if (this.waits(cube, searchMs)) return;
           this.split(cube, false);
           return;
         }
@@ -933,7 +975,9 @@ export function computeScenarios(input: StandingsInput, opts: ScenarioOptions = 
 
   const explorers: Explorer[] = [];
   if (games.length > 0) {
+    const only = opts.teams === undefined ? null : new Set(opts.teams);
     for (let team = 0; team < idx.teamIds.length; team++) {
+      if (only !== null && !only.has(idx.teamIds[team]!)) continue;
       for (const target of targets) {
         if (!open(team, target)) continue;
         explorers.push(new Explorer(ctx, team, target, 'clinch'), new Explorer(ctx, team, target, 'eliminate'));
@@ -969,12 +1013,15 @@ export function computeScenarios(input: StandingsInput, opts: ScenarioOptions = 
     }
   } else {
     for (const e of explorers) e.run(Math.min(end, performance.now() + (opts.firstPassMs ?? 2000)), searchMs, { retryLater: true });
-    // Then turns for those still incomplete, in the same order, until the run's time is up.
+    // Then turns for those still incomplete, in the same order, until the run's time is up. Without caps, a turn is
+    // long enough for the longer search a combination waits for (D77).
     for (let more = true; more && performance.now() < end; ) {
       more = false;
       for (const e of explorers) {
         if (!e.pending || performance.now() >= end) continue;
-        e.run(Math.min(end, performance.now() + (opts.questionTimeLimitMs ?? 30_000)), 10 * searchMs);
+        const turn = Math.min(end, performance.now() + Math.max(opts.questionTimeLimitMs ?? 30_000, 2 * e.waitingMs));
+        if (!e.canRun(turn)) continue;
+        e.run(turn, 10 * searchMs);
         more = true;
       }
     }
