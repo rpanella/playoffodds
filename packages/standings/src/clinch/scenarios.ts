@@ -148,6 +148,11 @@ export interface ScenarioOptions {
   maxCubes?: number;
   /** Longer lists are cut to this many (fewest conditions first) and marked incomplete. */
   maxAlternatives?: number;
+  /**
+   * No cap on a list's length, the time spent merging it and leaving out ways the others cover, or the cubes waiting,
+   * for a run given hours to make every list complete and minimal (D76). The snapshot job keeps the caps, so it never waits on one huge list.
+   */
+  uncapped?: boolean;
   /** Report the searches behind each list (`Scenario.searches`). */
   diagnostics?: boolean;
   /** An integer-program solver (HiGHS) for eliminations from the top seed or the playoffs (D73). */
@@ -164,6 +169,7 @@ interface Context {
   inWeek: Uint8Array;
   maxNodes?: number;
   solver?: IntegerSolver;
+  uncapped: boolean;
 }
 
 /** Refinement depth for a witness the default depth left unverified (exact.ts): deep enough to name a real one. */
@@ -271,7 +277,7 @@ class Explorer {
       const cube = this.stack.pop()!;
       this.cubes++;
       this.examine(cube, end, searchMs, opts.retryLater ?? false);
-      if (this.stack.length > MAX_QUEUE) {
+      if (!this.ctx.uncapped && this.stack.length > MAX_QUEUE) {
         // Too many ways to list: keep what was found.
         this.unknown = true;
         this.stack = [];
@@ -576,10 +582,21 @@ class Explorer {
     return toMask(wide);
   }
 
-  private search(kind: Exclude<SearchKind, 'out_of_reach'>, s: SeasonState, question: ClinchQuestion, opts: Parameters<typeof exactSearch>[6]): ExactResult {
+  private search(
+    kind: Exclude<SearchKind, 'out_of_reach'>,
+    s: SeasonState,
+    question: ClinchQuestion,
+    opts: Parameters<typeof exactSearch>[6] & { noSolver?: boolean },
+  ): ExactResult {
     const { idx, rules } = this.ctx;
     const started = performance.now();
-    const r = exactSearch(idx, s, rules, this.team, this.target, question, { ...opts, maxNodes: this.ctx.maxNodes, ...(this.ctx.solver ? { solver: this.ctx.solver } : {}) });
+    const { noSolver, maxNodes, ...rest } = opts ?? {};
+    const nodes = Math.min(maxNodes ?? Infinity, this.ctx.maxNodes ?? Infinity);
+    const r = exactSearch(idx, s, rules, this.team, this.target, question, {
+      ...rest,
+      ...(nodes < Infinity ? { maxNodes: nodes } : {}),
+      ...(this.ctx.solver && !noSolver ? { solver: this.ctx.solver } : {}),
+    });
     if (r.solver === 'infeasible') this.bySolver = true;
     const tally = this.searches[kind];
     tally[0]++;
@@ -650,16 +667,40 @@ class Explorer {
     return wide;
   }
 
-  /** Whether every combination in `cube` decides it, by an exact search (a witness found is remembered). */
+  /**
+   * Whether every combination in `cube` decides it, as far as a short search shows (D76). A widened cube only saves
+   * merging work later, so a cube that's hard to prove keeps its condition rather than take the time a cube still to
+   * examine needs: the witnesses found so far are tried first, then an exact search of at most 200 nodes (and 50 ms in
+   * a timed run) without the integer program. A witness it finds is remembered and learned as a region.
+   */
   private decidesAll(cube: Int8Array, deadline: number, searchMs: number): boolean {
-    const { week } = this.ctx;
+    const { week, inWeek } = this.ctx;
     const k = this.k;
-    k.copyFrom(this.ctx.baseline);
-    cube.forEach((o, v) => {
-      if (o !== 0) k.apply(week[v]!, o as Outcome);
-    });
-    const r = this.search('widen', k, this.question, { deadline: Math.min(deadline, performance.now() + searchMs / 5), witness: true });
-    if (r.found === true && !r.unverified) this.remember(r.witness!, true);
+    const timed = this.ctx.maxNodes === undefined;
+    const shortly = (ms: number) => (timed ? Math.min(deadline, performance.now() + ms) : deadline);
+    const setCube = () => {
+      k.copyFrom(this.ctx.baseline);
+      cube.forEach((o, v) => {
+        if (o !== 0) k.apply(week[v]!, o as Outcome);
+      });
+    };
+    for (let i = 0; i < Math.min(WITNESSES_TRIED, this.witnesses.length); i++) {
+      const w = this.witnesses[i]!;
+      setCube();
+      for (let g = 0; g < w.length; g++) if (k.result[g] === UNPLAYED && !inWeek[g]) k.apply(g, w[g] as Outcome);
+      const tried = this.search('transfer', k, this.question, { deadline: shortly(50), maxNodes: 200, witness: true, refineDepth: DEEP_REFINEMENT, noSolver: true });
+      if (tried.found === true && !tried.unverified) {
+        this.remember(tried.witness!, true);
+        return false;
+      }
+    }
+    setCube();
+    const r = this.search('widen', k, this.question, { deadline: shortly(50), maxNodes: 200, witness: true, noSolver: true });
+    if (r.found === true && !r.unverified) {
+      this.remember(r.witness!, true);
+      const learned = this.regionOf(r.witness!, shortly(100), timed ? Math.min(250, searchMs / 5) : searchMs);
+      if (learned !== null) this.learn(learned);
+    }
     return r.found === false;
   }
 
@@ -874,7 +915,7 @@ export function computeScenarios(input: StandingsInput, opts: ScenarioOptions = 
   const { week, games, carried } = thisWeek(input, idx, baseline);
   const inWeek = new Uint8Array(idx.gameIds.length);
   for (const g of games) inWeek[g] = 1;
-  const ctx: Context = { idx, rules, baseline, week: games, inWeek, maxNodes: opts.maxNodes, ...(opts.solver ? { solver: opts.solver } : {}) };
+  const ctx: Context = { idx, rules, baseline, week: games, inWeek, maxNodes: opts.maxNodes, uncapped: opts.uncapped === true, ...(opts.solver ? { solver: opts.solver } : {}) };
   const targets: ClinchTarget[] = ['playoffs', 'division', ...(rules.format.byes > 0 ? (['top_seed'] as const) : [])];
   const end = started + (opts.totalTimeLimitMs ?? 240_000);
   const searchMs = opts.searchTimeLimitMs ?? 1000;
@@ -939,7 +980,7 @@ export function computeScenarios(input: StandingsInput, opts: ScenarioOptions = 
     }
   }
 
-  const maxAlternatives = opts.maxAlternatives ?? 500;
+  const maxAlternatives = opts.uncapped ? Infinity : (opts.maxAlternatives ?? 500);
   const scenarios = explorers.map((e): Scenario => {
     // Clubs that can still finish level with the team (the ones it's racing), as the exact search counts them.
     const gamesOf = (i: number) => idx.teamGames[i]!.length;
@@ -960,14 +1001,14 @@ export function computeScenarios(input: StandingsInput, opts: ScenarioOptions = 
     // Merging is quick for lists of a readable length; one of hundreds of cubes gets a few seconds, and none past
     // the run's end by more than a little (the CLI's caller has its own limit).
     const merging = performance.now();
-    const deadline = onePass || masks.length <= MERGE_ALWAYS ? Infinity : Math.min(merging + MERGE_MS, end + MERGE_GRACE_MS);
-    let cubes: Cube[] | null = primeImplicants(masks, 2000, deadline);
+    const deadline = onePass || opts.uncapped || masks.length <= MERGE_ALWAYS ? Infinity : Math.min(merging + MERGE_MS, end + MERGE_GRACE_MS);
+    let cubes: Cube[] | null = primeImplicants(masks, opts.uncapped ? Infinity : 2000, deadline);
     if (cubes === null) {
       cubes = masks; // too many to merge: the cubes found, each still deciding it
       complete = false;
     }
     // A minimal list (D70): ways the others cover between them are left out, the longest first.
-    cubes = irredundant(cubes);
+    cubes = irredundant(cubes, opts.uncapped ? Infinity : undefined);
     e.ms += performance.now() - merging;
     const size =(c: Cube) => c.reduce((n, m) => n + (m === ANY ? 0 : 1), 0);
     const ownGame = games.findIndex((g) => idx.home[g] === e.team || idx.away[g] === e.team);

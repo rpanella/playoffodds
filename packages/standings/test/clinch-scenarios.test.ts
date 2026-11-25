@@ -225,6 +225,17 @@ describe('clinching scenarios', () => {
     expect(incomplete).toBeGreaterThan(0);
   });
 
+  it('lifts the caps for a run given the time to make every list complete (D76)', () => {
+    const input = season(7001, 10, 7, 0, 0.75, 4);
+    const lists = (out: ReturnType<typeof computeScenarios>) => out.scenarios.map((sc) => ({ team: sc.team, target: sc.target, outcome: sc.outcome, complete: sc.complete, alternatives: sc.alternatives }));
+    const full = computeScenarios(input, { maxNodes: 1_000_000 });
+    const capped = computeScenarios(input, { maxNodes: 1_000_000, maxAlternatives: 1 });
+    const uncapped = computeScenarios(input, { maxNodes: 1_000_000, maxAlternatives: 1, uncapped: true });
+    expect(full.scenarios.some((sc) => sc.alternatives.length > 1)).toBe(true);
+    expect(capped.scenarios.some((sc) => !sc.complete)).toBe(true);
+    expect(lists(uncapped)).toEqual(lists(full));
+  });
+
   it('skips targets the statuses already settle', () => {
     const input = season(7002, 11, 6, 0, 0.75, 3);
     const all = computeScenarios(input, { maxNodes: 1_000_000 });
