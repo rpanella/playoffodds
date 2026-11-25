@@ -269,6 +269,16 @@ describe('exact clinch search', () => {
     { name: 'random 3557', input: () => randomSeason(3557, 5, 5, 4, 0.15) },
     { name: 'random 3606', input: () => randomSeason(3606, 4, 5, 4, 0.15) },
     { name: 'divisional 70730', input: () => divisionalSeason(70730, 8, 7, 0.15, 0) },
+    // Seasons of division games with three or more clubs level in a division (D75): a version that took division
+    // record as deciding though a club had dropped out at head-to-head, where the procedure restarts with the rest,
+    // proved false playoff eliminations in both. And one where a version that took a three-club tie's restart with two
+    // clubs as given, though the third club might have stayed, did the same.
+    { name: 'divisional 80142', input: () => divisionalSeason(80142, 4, 8, 0.1, 0) },
+    { name: 'divisional 60027', input: () => divisionalSeason(60027, 4, 7, 0.25, 0) },
+    { name: 'divisional 81132', input: () => divisionalSeason(81132, 4, 8, 0.1, 0) },
+    // And one where a version capping the conference record of a club the team beat, in a wild-card tie with a third
+    // club, missed that the third club had beaten that club too, so the two could sweep it out first (D75).
+    { name: 'divisional 70058', input: () => divisionalSeason(70058, 8, 7, 0.15, 0) },
   ])('matches the unreduced oracle with the integer program first ($name)', ({ name, input }) => {
     matchesOracle(input(), name);
   });
@@ -368,6 +378,31 @@ describe('exact clinch search', () => {
       const r = exactSearch(idx, s, rules, id(team), 'top_seed', 'eliminated', { witness: true, maxNodes: 50_000 });
       expect(r.found, `${team} top seed`).toBe(true);
       expect(waysUnder(idx, s, rules, r.witness!, id(team), 'top_seed'), `${team} witness`).toContain(true);
+    }
+  });
+
+  it('proves the Saints and Bucs out of the top seed as playoffstatus.com does, by the steps after head-to-head (D75)', () => {
+    // playoffstatus.com's Saints case 6 and Bucs case 5 for 2026 week 12. The NFC West ends three ways level at
+    // head-to-head, and division record makes the Seahawks its winner; without that step the integer program has a
+    // solution that fails at once, and the search ran past 60 s.
+    const input = JSON.parse(readFileSync(fileURLToPath(new URL('../fixtures/nfl/2026-week12.input.json', import.meta.url)), 'utf8')) as StandingsInput;
+    const { idx, baseline, rules } = prepareSeason(input);
+    const id = (ab: string) => idx.teamIndex.get(`nfl-${ab}`)!;
+    const cases: [string, string[]][] = [
+      ['no', ['no@cin cin', 'wsh@ari ari', 'gb@lar lar', 'nyg@ind tie']],
+      ['tb', ['car@tb car', 'wsh@ari ari', 'gb@lar lar', 'nyg@ind tie']],
+    ];
+    for (const [team, results] of cases) {
+      const s = new SeasonState(idx);
+      s.copyFrom(baseline);
+      for (const result of results) {
+        const [, away, home, winner] = /^(\w+)@(\w+) (\w+)$/.exec(result)!;
+        const g = idx.teamGames[id(home!)]!.find((x) => s.result[x] === 0 && idx.away[x] === id(away!))!;
+        s.apply(g, winner === 'tie' ? TIE : winner === home ? HOME_WIN : AWAY_WIN);
+      }
+      const r = exactSearch(idx, s, rules, id(team), 'top_seed', 'eliminated', { solver: highs, solverFirst: true, maxNodes: 2_000 });
+      expect(r.found, `${team} top seed`).toBe(false);
+      expect(r.solver, `${team} proof`).toBe('infeasible');
     }
   });
 
