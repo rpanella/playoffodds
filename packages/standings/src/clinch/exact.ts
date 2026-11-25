@@ -932,30 +932,35 @@ export function exactSearch(
   const solve = (): boolean | undefined => {
     if (!opts.solver || opts.allTies) return undefined;
     if (make ? target !== 'top_seed' && target !== 'playoffs' : opts.winsOut) return undefined;
-    const seconds = Math.min(2, (deadline - performance.now()) / 1000);
-    if (seconds < 0.05) return undefined;
-    const model = make ? eliminationModel(idx, s, rules, team, target) : clinchModel(idx, s, rules, team, target);
-    if (!model) return undefined;
-    if (model.kind === 'impossible') return false;
-    const answer = solveModel(opts.solver, model, seconds);
-    if (answer === 'infeasible') {
-      solverAnswer = 'infeasible';
-      return false;
+    // For an elimination, the program without D79's rows first (smaller and faster), and with them only when its
+    // candidate fails.
+    for (const full of make ? [false, true] : [true]) {
+      const seconds = Math.min(2, (deadline - performance.now()) / 1000);
+      if (seconds < 0.05) return undefined;
+      const model = make ? eliminationModel(idx, s, rules, team, target, full) : clinchModel(idx, s, rules, team, target);
+      if (!model) return undefined;
+      if (model.kind === 'impossible') return false;
+      const answer = solveModel(opts.solver, model, seconds);
+      if (answer === 'infeasible') {
+        solverAnswer = 'infeasible';
+        return false;
+      }
+      if (!answer) return undefined;
+      const candidate = new SeasonState(idx);
+      candidate.copyFrom(s);
+      model.games.forEach((g, k) => candidate.apply(g, answer[k]!));
+      const judged = exactSearch(idx, candidate, rules, team, target, question, {
+        deadline: Math.min(deadline, performance.now() + 1000),
+        witness: true,
+        ...(opts.refineDepth !== undefined ? { refineDepth: opts.refineDepth } : {}),
+      });
+      nodes += judged.nodes;
+      if (judged.found !== true || judged.unverified) continue;
+      if (opts.witness) witness = judged.witness;
+      solverAnswer = 'candidate';
+      return true;
     }
-    if (!answer) return undefined;
-    const candidate = new SeasonState(idx);
-    candidate.copyFrom(s);
-    model.games.forEach((g, k) => candidate.apply(g, answer[k]!));
-    const judged = exactSearch(idx, candidate, rules, team, target, question, {
-      deadline: Math.min(deadline, performance.now() + 1000),
-      witness: true,
-      ...(opts.refineDepth !== undefined ? { refineDepth: opts.refineDepth } : {}),
-    });
-    nodes += judged.nodes;
-    if (judged.found !== true || judged.unverified) return undefined;
-    if (opts.witness) witness = judged.witness;
-    solverAnswer = 'candidate';
-    return true;
+    return undefined;
   };
   try {
     let found: boolean | undefined = opts.solverFirst ? solve() : undefined;

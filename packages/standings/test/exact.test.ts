@@ -9,7 +9,7 @@ import highsLoader from 'highs';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { computeClinch, computeStandings, prepareSeason, SeasonState, type RulesModule, type SeasonIndex, type StandingsInput } from '../src';
 import { exactSearch } from '../src/clinch/exact';
-import type { IntegerSolver } from '../src/clinch/milp';
+import { clinchModel, eliminationModel, type IntegerSolver } from '../src/clinch/milp';
 import { buildProblem, CLINCH_TARGETS, type ClinchTarget } from '../src/clinch/problem';
 import { branchAndBound } from '../src/clinch/solvers';
 import { NeedGames, type Projection, type TieContext, type TieResolver } from '../src/core/context';
@@ -296,6 +296,9 @@ describe('exact clinch search', () => {
     // in the pool proved a false clinch in divisional 90072.
     { name: 'divisional 90014', input: () => divisionalSeason(90014, 8, 7, 0.02, 0) },
     { name: 'divisional 90072', input: () => divisionalSeason(90072, 4, 5, 0.02, 0) },
+    // D79's rows: a version that sent three clubs of the team's division to division record though one had dropped
+    // out at head-to-head proved a false playoff elimination in divisional 80024.
+    { name: 'divisional 80024', input: () => divisionalSeason(80024, 4, 8, 0.1, 0) },
     { name: 'divisional 90030', input: () => divisionalSeason(90030, 8, 5, 0.08, 0) },
     { name: 'divisional 70067', input: () => divisionalSeason(70067, 10, 7, 0.15, 0) },
     { name: 'random 3056', input: () => randomSeason(3056, 4, 5, 4, 0.15) },
@@ -303,6 +306,94 @@ describe('exact clinch search', () => {
   ])('matches the unreduced oracle with the integer program first ($name)', ({ name, input }) => {
     matchesOracle(input(), name);
   });
+
+  it('keeps every real completion feasible in both integer programs (D79)', () => {
+    // A row that rules out a real completion is wrong even where another completion hides it from the answer. For
+    // completions in which an AFC team reaches a target winning out (or misses it losing out), every way the unknowable
+    // steps could go, the program with its open games set to them must have a solution. Seasons where a version of
+    // D79's own-division row without its guard failed this, and the D78 regression seasons.
+    let checked = 0;
+    const seasons = [
+      divisionalSeason(90023, 10, 7, 0.02, 0),
+      divisionalSeason(80010, 4, 8, 0.1, 0),
+      divisionalSeason(90014, 8, 7, 0.02, 0),
+      divisionalSeason(70067, 10, 7, 0.15, 0),
+      randomSeason(3056, 4, 5, 4, 0.15),
+    ];
+    for (const input of seasons) {
+      const { idx, baseline, rules } = prepareSeason(input);
+      const s = new SeasonState(idx);
+      s.copyFrom(baseline);
+      const open = idx.gameIds.map((_, g) => g).filter((g) => s.result[g] === 0);
+      const afc = idx.confTeams[idx.conferenceNames.indexOf('AFC')]!;
+      const samples = new Map<string, Outcome[][]>();
+      const keep = (key: string) => {
+        const list = samples.get(key) ?? [];
+        if (list.length < 3) list.push(open.map((g) => s.result[g] as Outcome));
+        samples.set(key, list);
+      };
+      const play = (k: number): void => {
+        if (k < open.length) {
+          for (const o of [HOME_WIN, AWAY_WIN, TIE] as const) {
+            s.apply(open[k]!, o);
+            play(k + 1);
+            s.unapply(open[k]!);
+          }
+          return;
+        }
+        // Every way the unknowable steps could go, once for all teams.
+        const made = new Set<string>();
+        const missed = new Set<string>();
+        const choices: { pick: number; arity: number }[] = [];
+        for (;;) {
+          let depth = 0;
+          const resolver: TieResolver = {
+            decide(clubs) {
+              if (depth === choices.length) choices.push({ pick: 0, arity: clubs.length });
+              return clubs[choices[depth++]!.pick]!;
+            },
+          };
+          const { seeds, divisionWinner } = computeSeeding(s, rules, resolver, null, false);
+          for (const team of afc) {
+            const conf = seeds[idx.confOf[team]!]!;
+            for (const target of CLINCH_TARGETS) {
+              const reached = target === 'playoffs' ? conf.includes(team) : target === 'division' ? divisionWinner[team] === 1 : conf[0] === team;
+              (reached ? made : missed).add(`${team}|${target}`);
+            }
+          }
+          choices.length = depth;
+          while (choices.length > 0 && choices.at(-1)!.pick === choices.at(-1)!.arity - 1) choices.pop();
+          if (choices.length === 0) break;
+          choices.at(-1)!.pick++;
+        }
+        for (const team of afc) {
+          const own = idx.teamGames[team]!.filter((g) => open.includes(g));
+          const wonOut = own.every((g) => s.gameResultFor(g, team) === 1);
+          const lostOut = own.every((g) => s.gameResultFor(g, team) === -1);
+          for (const target of CLINCH_TARGETS) {
+            if (wonOut && target !== 'division' && made.has(`${team}|${target}`)) keep(`${team}|${target}|make`);
+            if (lostOut && missed.has(`${team}|${target}`)) keep(`${team}|${target}|miss`);
+          }
+        }
+      };
+      play(0);
+      for (const [key, list] of samples) {
+        const [t, target, question] = key.split('|') as [string, ClinchTarget, string];
+        const team = Number(t);
+        const model = question === 'make' ? eliminationModel(idx, baseline, rules, team, target) : clinchModel(idx, baseline, rules, team, target);
+        expect(model?.kind, `${idx.teamIds[team]} ${target} ${question}: a completion exists`).not.toBe('impossible');
+        if (model?.kind !== 'model') continue;
+        for (const completion of list) {
+          const letter = (g: number) => (completion[open.indexOf(g)] === HOME_WIN ? 'h' : completion[open.indexOf(g)] === AWAY_WIN ? 'a' : 't');
+          const fixed = model.games.map((g, k) => ` fix${k}: ${letter(g)}${k} = 1`).join('\n');
+          const status = highs.solve(model.lp.replace('\nBounds\n', `\n${fixed}\nBounds\n`), { output_flag: false, presolve: 'off' }).Status;
+          expect(status, `${idx.teamIds[team]} ${target} ${question}: ${completion.join('')}`).not.toBe('Infeasible');
+          checked++;
+        }
+      }
+    }
+    expect(checked).toBeGreaterThan(200);
+  }, 120_000);
 
   it('exercised claims only tiebreakers can make, strength-of-victory refinement and its conditions, and the solver', () => {
     expect(totals.tiebreakOnly).toBeGreaterThan(10);
