@@ -148,6 +148,8 @@ let witnesses = 0;
 // solution, or with a candidate the search confirmed.
 const solverAnswers = { infeasible: 0, candidate: 0 };
 const clinchSolverAnswers = { infeasible: 0, candidate: 0 };
+// Questions the status-first search answered on its own having judged a completion (D80), not by its root bounds alone.
+let fallbackAnswers = 0;
 let highs: IntegerSolver;
 beforeAll(async () => {
   highs = (await highsLoader()) as unknown as IntegerSolver;
@@ -214,6 +216,26 @@ function matchesOracle(input: StandingsInput, seed: number | string): void {
           expect(r.found, `${label}: a world where it misses (solver first)`).toBe(p.miss);
           if (r.solver) clinchSolverAnswers[r.solver]++;
           if (r.found) expect(waysUnder(idx, baseline, rules, r.witness!, team, target), `${label}: clinch solver witness`).toContain(false);
+        }
+        // The status-first search on its own (D80), with and without conditioning level clubs' points: its answers, and its
+        // witnesses under the full procedure.
+        for (const fallbackConditional of [true, false]) {
+          const first = { refineDepth: Infinity, witness: true, fallbackFirst: true, fallbackConditional };
+          for (const question of ['clinched', 'eliminated'] as const) {
+            for (const allTies of [false, true]) {
+              const r = exactSearch(idx, baseline, rules, team, target, question, { ...first, allTies });
+              const wanted = question === 'eliminated';
+              const expected = wanted ? (allTies ? p.sureMake : p.make) : allTies ? p.sureMiss : p.miss;
+              const how = `${question}, status first (allTies ${allTies}, conditional ${fallbackConditional})`;
+              expect(r.found, `${label}: ${how}`).toBe(expected);
+              if (r.byFallback && r.leaves > 0) fallbackAnswers++;
+              if (!r.found) continue;
+              const ways = waysUnder(idx, baseline, rules, r.witness!, team, target);
+              expect(allTies ? ways.every((x) => x === wanted) : ways.includes(wanted), `${label}: ${how} witness`).toBe(true);
+            }
+          }
+          const winningOut = exactSearch(idx, baseline, rules, team, target, 'clinched', { ...first, winsOut: true });
+          expect(winningOut.found, `${label}: a miss while winning out, status first (conditional ${fallbackConditional})`).toBe(p.missWinningOut);
         }
         // Every way the unknowable steps go (clinching scenarios rule cubes out with this).
         const sure = (question: 'clinched' | 'eliminated') => {
@@ -405,6 +427,7 @@ describe('exact clinch search', () => {
     expect(solverAnswers.candidate).toBeGreaterThan(20);
     expect(clinchSolverAnswers.infeasible).toBeGreaterThan(20);
     expect(clinchSolverAnswers.candidate).toBeGreaterThan(20);
+    expect(fallbackAnswers).toBeGreaterThan(500);
     expect(witnesses).toBeGreaterThan(500);
   });
 
@@ -519,6 +542,37 @@ describe('exact clinch search', () => {
       expect(r.solver, `${team} proof`).toBe('infeasible');
     }
   });
+
+  it('settles 2026 week-12 combinations the classic search leaves open, by the status-first search (D80)', () => {
+    // Two of the combinations a week-12 scenario list waited on (Gemini's round 5): the Raiders out of the top seed,
+    // and the Bucs still able to take it. Within 20,000 nodes the classic search alone settles neither (the Raiders'
+    // takes it 350,000 nodes, the Bucs' over a million); the status-first search, taking turns with it, settles both.
+    const input = JSON.parse(readFileSync(fileURLToPath(new URL('../fixtures/nfl/2026-week12.input.json', import.meta.url)), 'utf8')) as StandingsInput;
+    const { idx, baseline, rules } = prepareSeason(input);
+    const id = (ab: string) => idx.teamIndex.get(`nfl-${ab}`)!;
+    const cases: [string, string[], boolean][] = [
+      ['lv', ['gb@lar lar', 'chi@det det', 'phi@dal dal', 'kc@buf kc', 'den@pit pit', 'nyj@mia nyj', 'no@cin cin', 'nyg@ind tie', 'ten@jax jax', 'bal@hou bal', 'ne@lac tie', 'lv@cle cle'], false],
+      ['tb', ['gb@lar lar', 'chi@det chi', 'phi@dal tie', 'nyj@mia mia', 'no@cin cin', 'nyg@ind tie', 'ten@jax ten', 'bal@hou hou', 'atl@min atl', 'wsh@ari wsh', 'sea@sf sea', 'car@tb car'], true],
+    ];
+    for (const [team, results, reachable] of cases) {
+      const s = new SeasonState(idx);
+      s.copyFrom(baseline);
+      for (const result of results) {
+        const [, away, home, winner] = /^(\w+)@(\w+) (\w+)$/.exec(result)!;
+        const g = idx.teamGames[id(home!)]!.find((x) => s.result[x] === 0 && idx.away[x] === id(away!))!;
+        s.apply(g, winner === 'tie' ? TIE : winner === home ? HOME_WIN : AWAY_WIN);
+      }
+      const classic = exactSearch(idx, s, rules, id(team), 'top_seed', 'eliminated', { maxNodes: 20_000, fallback: false });
+      expect(classic.found, `${team}: the classic search alone`).toBe(null);
+      const r = exactSearch(idx, s, rules, id(team), 'top_seed', 'eliminated', { maxNodes: 20_000, witness: true });
+      expect(r.found, `${team} top seed`).toBe(reachable);
+      expect(r.byFallback, `${team}: by the status-first search`).toBe(true);
+      if (reachable) {
+        expect(r.unverified, `${team}: a real witness`).toBeFalsy();
+        expect(waysUnder(idx, s, rules, r.witness!, id(team), 'top_seed'), `${team} witness`).toContain(true);
+      }
+    }
+  }, 30_000);
 
   it('limits only rivals by the room they have (D72)', () => {
     // From the D72 review: e2's open game is against xe1, an NFC club. Read as if xe1 also had to stay below e1, both

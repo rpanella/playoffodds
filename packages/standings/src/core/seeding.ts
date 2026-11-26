@@ -31,7 +31,8 @@ export function seedingContext(
   projection: Projection | null = null,
 ): SeedingContext & { divOrders: LazyOrder[] } {
   const idx = s.idx;
-  const divOrders = idx.divTeams.map((teams) => new LazyOrder(teams, s));
+  const side = projection?.side ? (c: number) => projection.side!(c) : undefined;
+  const divOrders = idx.divTeams.map((teams) => new LazyOrder(teams, s, side));
 
   const ctx: TieContext = {
     idx, s, resolver, trace, projection,

@@ -69,6 +69,11 @@ export function buildProblem(
   ties: 'search' | 'other' = 'search',
   levelFor?: (i: number) => boolean | undefined,
   fixedWorst?: Uint8Array,
+  /**
+   * Status-first fallback: per club, the statuses still allowed against the team (1 above, 2 level, 4 below),
+   * or undefined. A club that can't count in any allowed status is left out; one that counts in every one is forced.
+   */
+  statusOf?: (i: number) => number,
 ): ClinchProblem {
   const mode = question === 'clinched' ? 'miss' : 'make';
   const levelCounts = (mode === 'miss') === (ties === 'search');
@@ -89,6 +94,7 @@ export function buildProblem(
   // Who can matter: conference teams (only division rivals for the division title) that can reach the
   // threshold: level or better when level counts, otherwise strictly better.
   const teams: number[] = [];
+  const forced: boolean[] = [];
   const level: boolean[] = [];
   const local = new Int32Array(s.n).fill(-1);
   const worst = new Int32Array(s.n); // points each club gets from `fixedWorst` games
@@ -103,10 +109,15 @@ export function buildProblem(
     const lhs = (points(i) + fromTeam[i]! + worst[i]! + 2 * open) * teamGames;
     const rhs = teamPoints * gamesOfTeam[i]!.length;
     const levelCountsHere = levelFor?.(i) ?? levelCounts;
-    if (levelCountsHere ? lhs >= rhs : lhs > rhs) {
+    const st = statusOf?.(i) ?? 7;
+    const can = (st & 1) !== 0 || ((st & 2) !== 0 && levelCountsHere); // counts in some allowed status
+    const must = (st & 4) === 0 && ((st & 2) === 0 || levelCountsHere); // counts in every allowed status
+    if (!can) continue;
+    if (must || (levelCountsHere ? lhs >= rhs : lhs > rhs)) {
       local[i] = teams.length;
       teams.push(i);
       level.push(levelCountsHere);
+      forced.push(must);
     }
   }
 
@@ -127,6 +138,12 @@ export function buildProblem(
       }
     }
   });
+
+  if (teamGames > 0) {
+    forced.forEach((must, k) => {
+      if (must) fixed[k] = Math.max(fixed[k]!, Math.floor((teamPoints * gamesOfTeam[teams[k]!]!.length) / teamGames) + 1);
+    });
+  }
 
   return {
     target,

@@ -50,6 +50,47 @@ function commonOpponents(clubs: number[], ctx: TieContext): Uint8Array {
   return common;
 }
 
+/**
+ * Under a lazy projection (the status-first search, D80), throws `NeedGames` with the open games of `clubs` that pass
+ * `relevant`, games between two of the clubs first.
+ */
+function requireDecided(clubs: number[], ctx: TieContext, relevant: (g: number, club: number) => boolean): void {
+  if (!ctx.projection?.lazy) return;
+  const { idx, s } = ctx;
+  const between: number[] = [];
+  const others: number[] = [];
+  for (const c of clubs) {
+    for (const g of idx.teamGames[c]!) {
+      if (s.result[g] !== 0 || !relevant(g, c)) continue;
+      const o = idx.home[g] === c ? idx.away[g]! : idx.home[g]!;
+      const list = clubs.includes(o) ? between : others;
+      if (!list.includes(g)) list.push(g);
+    }
+  }
+  if (between.length + others.length > 0) throw new NeedGames([...between, ...others]);
+}
+
+/** Opponents every club in `clubs` meets over its full schedule, played or not: its common opponents at season's end. */
+function scheduledCommonOpponents(clubs: number[], ctx: TieContext): Uint8Array {
+  const { idx, s } = ctx;
+  const n = s.n;
+  const count = new Int32Array(n);
+  const seen = new Int32Array(n).fill(-1);
+  for (let k = 0; k < clubs.length; k++) {
+    const c = clubs[k]!;
+    for (const g of idx.teamGames[c]!) {
+      const o = idx.home[g] === c ? idx.away[g]! : idx.home[g]!;
+      if (seen[o] !== k) {
+        seen[o] = k;
+        count[o]!++;
+      }
+    }
+  }
+  const common = new Uint8Array(n);
+  for (let o = 0; o < n; o++) if (count[o] === clubs.length) common[o] = 1;
+  return common;
+}
+
 function opponent(ctx: TieContext, g: number, team: number): number {
   return ctx.idx.home[g] === team ? ctx.idx.away[g]! : ctx.idx.home[g]!;
 }
@@ -57,7 +98,9 @@ function opponent(ctx: TieContext, g: number, team: number): number {
 /** Best percentage in games among the tied clubs (two-club "games between", multi-club "games among"). */
 export const headToHead: Step = {
   id: 'head_to_head',
-  apply(clubs, { s }) {
+  apply(clubs, ctx) {
+    const { s } = ctx;
+    requireDecided(clubs, ctx, (g, c) => clubs.includes(opponent(ctx, g, c)));
     const n = s.n;
     const num: number[] = [];
     const den: number[] = [];
@@ -79,7 +122,9 @@ export const headToHead: Step = {
 /** Wild card, three or more clubs: a club that beat each of the others advances; one that lost to each is eliminated. */
 export const headToHeadSweep: Step = {
   id: 'head_to_head_sweep',
-  apply(clubs, { s }) {
+  apply(clubs, ctx) {
+    const { s } = ctx;
+    requireDecided(clubs, ctx, (g, c) => clubs.includes(opponent(ctx, g, c)));
     const n = s.n;
     const sweptBy = (c: number, o: number) => s.h2hW[c * n + o]! > 0 && s.h2hW[o * n + c]! === 0 && s.h2hT[c * n + o]! === 0;
     const sweepers = clubs.filter((c) => clubs.every((o) => o === c || sweptBy(c, o)));
@@ -92,14 +137,29 @@ export const headToHeadSweep: Step = {
 
 export const divisionPct: Step = {
   id: 'division_record',
-  apply(clubs, { s }) {
+  apply(clubs, ctx) {
+    const { s } = ctx;
+    requireDecided(clubs, ctx, (g) => ctx.idx.divisionGame[g] === 1);
     return bestRatio(clubs, clubs.map((c) => 2 * s.dw[c]! + s.dt[c]!), clubs.map((c) => 2 * (s.dw[c]! + s.dl[c]! + s.dt[c]!)));
   },
 };
 
 export const conferencePct: Step = {
   id: 'conference_record',
-  apply(clubs, { s }) {
+  apply(clubs, ctx) {
+    const { s, projection } = ctx;
+    if (projection?.confPoints) {
+      const num: number[] = [];
+      const den: number[] = [];
+      for (const c of clubs) {
+        let open = 0;
+        for (const g of ctx.idx.teamGames[c]!) if (s.result[g] === 0 && ctx.idx.conferenceGame[g] === 1) open++;
+        num.push(open === 0 ? 2 * s.cw[c]! + s.ct[c]! : projection.confPoints(c));
+        den.push(2 * (s.cw[c]! + s.cl[c]! + s.ct[c]! + open));
+      }
+      return bestRatio(clubs, num, den);
+    }
+    requireDecided(clubs, ctx, (g) => ctx.idx.conferenceGame[g] === 1);
     return bestRatio(clubs, clubs.map((c) => 2 * s.cw[c]! + s.ct[c]!), clubs.map((c) => 2 * (s.cw[c]! + s.cl[c]! + s.ct[c]!)));
   },
 };
@@ -110,6 +170,10 @@ export function commonGamesPct(minimum = 0): Step {
     id: minimum > 0 ? `common_games_min_${minimum}` : 'common_games',
     apply(clubs, ctx) {
       const { idx, s } = ctx;
+      if (ctx.projection?.lazy) {
+        const scheduled = scheduledCommonOpponents(clubs, ctx);
+        requireDecided(clubs, ctx, (g, c) => scheduled[opponent(ctx, g, c)] === 1);
+      }
       const common = commonOpponents(clubs, ctx);
       const num: number[] = [];
       const den: number[] = [];
@@ -223,7 +287,21 @@ function opponentsPct(id: string, counted: (s: SeasonState, g: number, c: number
         return [lo, hi];
       };
       const k = clubs.length;
-      const ranges = clubs.map((_, i) => clubs.map((_, j) => (i === j ? ([0, 0] as [number, number]) : range(i, j))));
+      // The status-first search knows more about the completions (every club keeps its place): where a range straddles
+      // 0, its exact bounds over them.
+      const exact = (i: number, j: number): [number, number] => {
+        const [lo, hi] = range(i, j);
+        if (!projection.linearMax || !(lo < 0 && hi >= 0)) return [lo, hi];
+        const start = BigInt(base[i]! * den[j]! - base[j]! * den[i]!);
+        const arr = new BigInt64Array(s.n);
+        for (const [o, m] of coef[i]!) arr[o]! += BigInt(m * den[j]!);
+        for (const [o, m] of coef[j]!) arr[o]! -= BigInt(m * den[i]!);
+        const top = start + projection.linearMax(arr);
+        for (let o = 0; o < arr.length; o++) arr[o] = -arr[o]!;
+        const bot = start - projection.linearMax(arr);
+        return [Number(bot), Number(top)];
+      };
+      const ranges = clubs.map((_, i) => clubs.map((_, j) => (i === j ? ([0, 0] as [number, number]) : exact(i, j))));
       // Surely best: at least level with everyone in every completion. Surely not: someone is always better.
       const surelyBest = clubs.map((_, i) => ranges[i]!.every(([lo], j) => j === i || lo >= 0));
       const surelyNot = clubs.map((_, i) => ranges[i]!.some(([, hi], j) => j !== i && hi < 0));
@@ -248,7 +326,20 @@ function opponentsPct(id: string, counted: (s: SeasonState, g: number, c: number
         },
       };
       if (projection.refine(games, step)) throw new NeedGames(games);
-      return [ctx.resolver.decide(clubs.filter((_, i) => !surelyNot[i]), 'open_games', ctx)];
+      const winner = ctx.resolver.decide(clubs.filter((_, i) => !surelyNot[i]), 'open_games', ctx);
+      if (projection.chose) {
+        const i = clubs.indexOf(winner);
+        const comparisons: { weight: Int32Array; start: number }[] = [];
+        for (let j = 0; j < k; j++) {
+          if (j === i || surelyNot[j] || ranges[i]![j]![0] >= 0) continue;
+          const arr = new Int32Array(s.n);
+          for (const [o, m] of coef[i]!) arr[o]! += m * den[j]!;
+          for (const [o, m] of coef[j]!) arr[o]! -= m * den[i]!;
+          comparisons.push({ weight: arr, start: base[i]! * den[j]! - base[j]! * den[i]! });
+        }
+        projection.chose(comparisons);
+      }
+      return [winner];
     },
   };
 }

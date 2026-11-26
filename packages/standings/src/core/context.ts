@@ -26,6 +26,37 @@ export interface Projection {
    * the resolver's pick asks of those games.
    */
   refine(games: readonly number[], step?: OpenStep): boolean;
+  /**
+   * The status-first search (D80): the place a club takes against the searched team when the season ends, whatever
+   * its open games: +1 above, -1 below, 0 level (or not a club the search places). Clubs group by place, not by
+   * percentage.
+   */
+  side?(club: number): number;
+  /**
+   * The status-first search: clubs in a tie may still have games open (the search fixes their final percentage). A
+   * step that would read one of their open games throws `NeedGames` with them, and the search branches on one.
+   */
+  lazy?: boolean;
+  /**
+   * The status-first search: the final conference points (2 a win, 1 a tie) of a club in a tie that still has
+   * conference games open, once the search fixes them; until then it throws `NeedConf`.
+   */
+  confPoints?(club: number): number;
+  /**
+   * The status-first search: the most `weight[o]` times the points club o still takes, summed over clubs, can be over
+   * the completions that give every club its place, exactly.
+   */
+  linearMax?(weight: BigInt64Array): bigint;
+  /**
+   * The status-first search: what the resolver's pick at strength of victory or schedule with games open asks, as
+   * `start` plus `weight[o]` times the points club o still takes, summed over clubs, at least 0 for each comparison.
+   */
+  chose?(comparisons: { weight: Int32Array; start: number }[]): void;
+}
+
+/** Thrown under a `Projection` when a step needs a club's final conference points and the search hasn't fixed them. */
+export class NeedConf {
+  constructor(readonly club: number) {}
 }
 
 /**

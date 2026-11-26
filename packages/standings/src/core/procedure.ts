@@ -65,8 +65,22 @@ export function pickWinner(clubs: number[], proc: Procedure, ctx: TieContext): n
   throw new Error(`${proc.name} procedure ended without a winner`);
 }
 
-/** Clubs grouped by winning percentage, best first; order within a group follows the input. */
-export function groupByPct(clubs: readonly number[], s: SeasonState): number[][] {
+/**
+ * Clubs grouped by winning percentage, best first; order within a group follows the input. With `side` (the
+ * status-first search, D80), by place against the searched team instead: clubs level with it all finish on its
+ * percentage, whatever their record so far, and the order of clubs above it (or below) can't change its outcome.
+ */
+export function groupByPct(clubs: readonly number[], s: SeasonState, side?: (club: number) => number): number[][] {
+  if (side) {
+    const bySide = [...clubs].sort((a, b) => side(b) - side(a));
+    const sideGroups: number[][] = [];
+    for (const c of bySide) {
+      const last = sideGroups[sideGroups.length - 1];
+      if (last && side(last[0]!) === side(c)) last.push(c);
+      else sideGroups.push([c]);
+    }
+    return sideGroups;
+  }
   const sorted = [...clubs].sort((a, b) => s.pctNum(b) * s.pctDen(a) - s.pctNum(a) * s.pctDen(b) || pctDenZero(s, a, b));
   const groups: number[][] = [];
   for (const c of sorted) {
@@ -98,8 +112,8 @@ export class LazyOrder {
   readonly order: number[] = [];
   private readonly groups: number[][];
 
-  constructor(clubs: readonly number[], s: SeasonState) {
-    this.groups = groupByPct(clubs, s);
+  constructor(clubs: readonly number[], s: SeasonState, side?: (club: number) => number) {
+    this.groups = groupByPct(clubs, s, side);
   }
 
   ensure(depth: number, proc: Procedure, ctx: TieContext): number[] {

@@ -15,8 +15,14 @@
 // to finish above or below the team can't change its outcome by who wins among them (the number of non-division
 // winners above it doesn't depend on which of them wins a division), so those games matter only to strength of
 // victory and schedule, which ask for them when they do.
+//
+// When neither that search (with restarts) nor the integer program settles a question, a second search takes turns
+// with it (D80, Gemini's round 5): status first. It branches on each rival's place against the team when the season
+// ends (above, level or below) before games, and a max flow over the open games checks that some completion gives
+// every club its place. A club above or below the team can't change the team's outcome by its exact record, so only
+// the level clubs' games need deciding, and only those the tiebreakers they reach ask for.
 
-import { NeedGames, type LinearCondition, type OpenStep, type Projection, type TieResolver } from '../core/context';
+import { NeedConf, NeedGames, type LinearCondition, type OpenStep, type Projection, type TieResolver } from '../core/context';
 import { LazyOrder } from '../core/procedure';
 import type { RulesModule } from '../core/rules';
 import { SeasonState, type SeasonIndex } from '../core/season';
@@ -40,6 +46,7 @@ export function teamReaches(
   projection: Projection | null = null,
 ): boolean {
   const idx = s.idx;
+  const side = projection?.side ? (c: number) => projection.side!(c) : undefined;
   const { ctx, ensureDivision, divisionWinners } = seedingContext(s, rules, resolver, null, projection);
   const wonDivision = ensureDivision(idx.divOf[team]!, 1, 'division_title')[0] === team;
   if (target === 'division') return wonDivision;
@@ -52,12 +59,12 @@ export function teamReaches(
   if (target === 'top_seed') {
     ctx.label = `${conf} division winners`;
     ctx.kind = 'seeding';
-    return new LazyOrder(winners, s).ensure(1, rules.wildCard, ctx)[0] === team;
+    return new LazyOrder(winners, s, side).ensure(1, rules.wildCard, ctx)[0] === team;
   }
   ctx.label = `${conf} wild card`;
   ctx.kind = 'wild_card';
   const rest = idx.confTeams[c]!.filter((t) => !winners.includes(t));
-  return new LazyOrder(rest, s).ensure(rules.format.wildCards, rules.wildCard, ctx).includes(team);
+  return new LazyOrder(rest, s, side).ensure(rules.format.wildCards, rules.wildCard, ctx).includes(team);
 }
 
 export interface ExactResult {
@@ -84,11 +91,24 @@ export interface ExactResult {
    * search), or it gave a candidate the search confirmed as a witness.
    */
   solver?: 'infeasible' | 'candidate';
+  /** The answer came from the status-first search (D80). */
+  byFallback?: boolean;
 }
 
 const TIMEOUT = Symbol('timeout');
 /** The most clubs of one division level with the team that ties are settled among (sets grow as 2^n). */
 const MAX_SETTLED_LEVEL = 8;
+/** A rival's places against the team in the status-first search, as bits of a mask: above, level, below. */
+const ST_A = 1;
+const ST_L = 2;
+const ST_B = 4;
+/**
+ * Completions a status-first leaf tries, each from a shuffled max flow, while strength of victory or schedule still
+ * rests on open games, before it branches on them.
+ */
+const CONCRETE_TRIES = 12;
+/** Rounds of multiplier updates when combining a pick's strength comparisons into one bound over the flow. */
+const REALISE_ROUNDS = 24;
 
 /**
  * @param opts.winsOut   Fix the team's remaining games as wins first, for "controls its own destiny".
@@ -102,6 +122,11 @@ const MAX_SETTLED_LEVEL = 8;
  * @param opts.solver    An integer-program solver (HiGHS) for eliminations from the top seed or the playoffs that the
  *                       restarts leave open (D73); without one the search runs to the end on its own.
  * @param opts.solverFirst  Ask the solver before searching at all, for tests of its model.
+ * @param opts.fallback  Take turns with the status-first search when the restarts and the solver leave the question
+ *                       open (default true; D80).
+ * @param opts.fallbackFirst  Run only the status-first search, for tests of it.
+ * @param opts.fallbackConditional  With `fallbackFirst`: let its tie settling assume a club level with the team took
+ *                       exactly the points that put it there (default true; the turns use both).
  */
 export function exactSearch(
   idx: SeasonIndex,
@@ -120,6 +145,9 @@ export function exactSearch(
     conditions?: boolean;
     solver?: IntegerSolver;
     solverFirst?: boolean;
+    fallback?: boolean;
+    fallbackFirst?: boolean;
+    fallbackConditional?: boolean;
   } = {},
 ): ExactResult {
   const deadline = opts.deadline ?? Infinity;
@@ -184,6 +212,22 @@ export function exactSearch(
   // search's settled clubs always include the division's highest-ranked club in the tie, and a level winner counts
   // exactly when the bound counts it.
   const n = s.n;
+  const isRival = new Uint8Array(n);
+  for (const i of rivals) isRival[i] = 1;
+  // While the status-first search runs (D80), tie settling reads its state: the places each rival may still take
+  // (`statusAllowed`), the conference points a level club is fixed to finish with (`statusConf`, -1 if not), and the
+  // points each club that can be level must still take to finish exactly level (`toLevel`, -1 if it can't be). A
+  // tie with the team holds only clubs level with it, so with `statusConditional` a club's points in some of its open
+  // games lie between what the rest of its games can't make up and all of them (`partLo`, `partHi`).
+  let statusActive = false;
+  let statusConditional = true;
+  let statusAllowed: Uint8Array | null = null;
+  let statusConf: Int32Array | null = null;
+  let toLevel: Int32Array | null = null;
+  const partLo = (c: number, openIn: number) =>
+    statusActive && statusConditional && toLevel![c]! >= 0 ? Math.max(0, toLevel![c]! - 2 * (left[c]! - openIn)) : 0;
+  const partHi = (c: number, openIn: number) =>
+    statusActive && statusConditional && toLevel![c]! >= 0 ? Math.min(2 * openIn, toLevel![c]!) : 2 * openIn;
   const h2hRange = (c: number, set: readonly number[]): [number, number, number] => {
     let num = 0, den = 0, open = 0;
     for (const o of set) {
@@ -195,13 +239,13 @@ export function exactSearch(
     for (const g of idx.teamGames[c]!) {
       if (s.result[g] === UNPLAYED && set.includes(idx.home[g] === c ? idx.away[g]! : idx.home[g]!)) open++;
     }
-    return [num, num + 2 * open, den + 2 * open];
+    return [num + partLo(c, open), num + partHi(c, open), den + 2 * open];
   };
   const divisionRange = (c: number): [number, number, number] => {
     let open = 0;
     for (const g of idx.teamGames[c]!) if (s.result[g] === UNPLAYED && idx.divisionGame[g]) open++;
     const num = 2 * s.dw[c]! + s.dt[c]!;
-    return [num, num + 2 * open, 2 * (s.dw[c]! + s.dl[c]! + s.dt[c]! + open)];
+    return [num + partLo(c, open), num + partHi(c, open), 2 * (s.dw[c]! + s.dl[c]! + s.dt[c]! + open)];
   };
   // Each club's scheduled opponents, game by game. A judged tie's clubs have all their games decided, so the common
   // games step then counts games against the opponents every club in the tie is scheduled to play.
@@ -222,7 +266,7 @@ export function exactSearch(
         const r = s.gameResultFor(g, c);
         num += r > 0 ? 2 : r === 0 ? 1 : 0;
       });
-      return [num, num + 2 * open, den];
+      return [num + partLo(c, open), num + partHi(c, open), den];
     });
   };
   const confGames = (i: number) => {
@@ -237,7 +281,12 @@ export function exactSearch(
   const conferenceRange = (c: number): [number, number, number] => {
     const { open, all } = confGames(c);
     const num = 2 * s.cw[c]! + s.ct[c]!;
-    return [num, num + 2 * open, 2 * all];
+    // A conference total the status-first search fixed holds only while the club's place is exactly level (the flow
+    // enforces it then), which is the only place `splitConf` fixes one for.
+    if (statusActive && c !== team && statusConf![c]! >= 0 && statusAllowed![c] === ST_L && toLevel![c]! >= 0) {
+      return [statusConf![c]!, statusConf![c]!, 2 * all];
+    }
+    return [num + partLo(c, open), num + partHi(c, open), 2 * all];
   };
   // The steps the division order starts with, as every club's percentage range, in the rules' order: those of
   // head-to-head among the set, division record, common games and conference record that both its two-club and its
@@ -304,11 +353,19 @@ export function exactSearch(
     const tNum = s.pctNum(team);
     const tG = games(team);
     const canBeLevel = (i: number) => {
+      if (statusActive && isRival[i] && (statusAllowed![i]! & ST_L) === 0) return false;
       const lo = s.pctNum(i);
       return lo * tG <= tNum * games(i) && (lo + 2 * left[i]!) * tG >= tNum * games(i);
     };
     levelSettled.fill(0);
     blocking.fill(0);
+    if (statusActive) {
+      toLevel!.fill(-1);
+      for (const i of rivals) {
+        const lv = tNum * games(i);
+        if (canBeLevel(i) && lv % tG === 0) toLevel![i] = lv / tG - s.pctNum(i);
+      }
+    }
     let any = false;
     const own = idx.divTeams[ownDivision]!.filter((i) => i !== team && canBeLevel(i));
     const ownSettles = target !== 'playoffs' || nflWildCard;
@@ -330,7 +387,9 @@ export function exactSearch(
     // division and leaves the wild-card pool. (D64 asked every rival that can be level to be settled behind.) Seeding
     // ties for the top seed are among division winners, where the team, if it is one, is its division's only club.
     if (!make && target === 'playoffs') {
-      const canBeAhead = (i: number) => (s.pctNum(i) + 2 * left[i]!) * tG > tNum * games(i) || (canBeLevel(i) && levelSettled[i] !== -1);
+      const canBeAhead = (i: number) =>
+        ((!statusActive || (statusAllowed![i]! & ST_A) !== 0) && (s.pctNum(i) + 2 * left[i]!) * tG > tNum * games(i)) ||
+        (canBeLevel(i) && levelSettled[i] !== -1);
       if (idx.divTeams[ownDivision]!.filter((i) => i !== team && canBeAhead(i)).length > 1) return done;
     }
     // Conference record applies to a tie only if every club in it has conference games, so one that can be level
@@ -343,9 +402,8 @@ export function exactSearch(
       otherDivisions.map((d) => [
         d,
         levelIn.get(d)!.some((z) => {
-          const { open, all } = confGames(z);
-          const num = 2 * s.cw[z]! + s.ct[z]!;
-          return num * teamConf.den <= teamConf.num * 2 * all && (num + 2 * open) * teamConf.den >= teamConf.num * 2 * all;
+          const [cLo, cHi, cDen] = conferenceRange(z);
+          return cLo * teamConf.den <= teamConf.num * cDen && cHi * teamConf.den >= teamConf.num * cDen;
         }),
       ]),
     );
@@ -361,13 +419,12 @@ export function exactSearch(
       // least as good a one and then sure to win the two-club steps: it beat the team (and they never tied), or they
       // never met and x is sure of the better record in at least four common games. Behind (miss): the reverse.
       const sure = level.filter((x) => {
-        const { open, all } = confGames(x);
-        const num = 2 * s.cw[x]! + s.ct[x]!;
+        const [cLo, cHi, cDen] = conferenceRange(x);
         const teamWon = s.h2hW[team * n + x]!;
         const xWon = s.h2hW[x * n + team]!;
         const tied = s.h2hT[team * n + x]!;
-        const [worst, best] = [num * teamConf.den, (num + 2 * open) * teamConf.den];
-        const teamPct = teamConf.num * 2 * all;
+        const [worst, best] = [cLo * teamConf.den, cHi * teamConf.den];
+        const teamPct = teamConf.num * cDen;
         const [ahead, behind] = make ? [x, team] : [team, x];
         if (make ? teamWon > 0 : xWon > 0) return false;
         if (make ? worst > teamPct : best < teamPct) return true;
@@ -410,8 +467,6 @@ export function exactSearch(
   // Returns whether a witness can remain, whether a result was played (pushed on `forced`), and whether the flow
   // already checked the points-only bound at this state.
   const propagates = games(team) > 0;
-  const isRival = new Uint8Array(n);
-  for (const i of rivals) isRival[i] = 1;
   // A rival's room: the points it may still take without counting against the team in a make search.
   const roomOf = (i: number): number => {
     if (!isRival[i]) return Infinity;
@@ -933,9 +988,11 @@ export function exactSearch(
     if (!opts.solver || opts.allTies) return undefined;
     if (make ? target !== 'top_seed' && target !== 'playoffs' : opts.winsOut) return undefined;
     // For an elimination, the program without D79's rows first (smaller and faster), and with them only when its
-    // candidate fails.
+    // candidate fails. Each solve gets 2 s, or 45% of the time left up to 5 s once that's more (D80: some proofs take
+    // HiGHS 3–4.5 s, and a combination retried with a longer budget gets them).
     for (const full of make ? [false, true] : [true]) {
-      const seconds = Math.min(2, (deadline - performance.now()) / 1000);
+      const remaining = (deadline - performance.now()) / 1000;
+      const seconds = Math.min(5, Math.max(2, remaining * 0.45), remaining);
       if (seconds < 0.05) return undefined;
       const model = make ? eliminationModel(idx, s, rules, team, target, full) : clinchModel(idx, s, rules, team, target);
       if (!model) return undefined;
@@ -962,27 +1019,999 @@ export function exactSearch(
     }
     return undefined;
   };
-  try {
-    let found: boolean | undefined = opts.solverFirst ? solve() : undefined;
-    if (found === undefined && maxNodes > 1000) {
-      found = attempt(200);
-      const restartNodes = Math.min(4000, Math.floor(maxNodes / 3));
-      for (let k = 0; found === undefined && k < LUBY.length && nodes < restartNodes; k++) {
-        perturb(k);
-        found = attempt(Math.min(nodes + LUBY[k]!, restartNodes));
-      }
-      ownOrder();
+  // The status-first search (D80). Each rival has a mask of the places it may still take against the team when the
+  // season ends: above (at least `aboveMin` points), level (exactly `levelPts`, when its schedule allows a whole
+  // number) or below (at most `belowMax`); the team's own games are already played. The search splits masks, a
+  // division at a time, until every rival has one place, and only then judges with the procedure, grouping clubs by
+  // place rather than by percentage: clubs above (or below) the team rank above (below) it however their records
+  // compare, and their order among themselves doesn't change its outcome. A tiebreaker step that would read an open
+  // game of the clubs it compares asks for it (`lazy`), and the search branches on it. Every node checks with a max
+  // flow that some completion of the open games gives every club a place it may take; every split and branch covers
+  // all of the node's completions, so finding no witness settles the question. Arithmetic in every proof is exact.
+  // Its state is built the first time a question needs it.
+  const canStatusFallback = opts.fallback !== false && games(team) > 0 && rivals.every((i) => games(i) > 0);
+  let runStatusAttempt: ((limit: number, useConditional: boolean) => boolean | undefined) | null = null;
+  const initStatusFallback = () => {
+    const allowed = new Uint8Array(n);
+    const allowedConf = new Int32Array(n).fill(-1);
+    const toLv = new Int32Array(n).fill(-1);
+    statusAllowed = allowed;
+    statusConf = allowedConf;
+    toLevel = toLv;
+
+    const tPts = s.pctNum(team);
+    const tGames = games(team);
+    const levelPts = new Int32Array(n);
+    const aboveMin = new Int32Array(n);
+    const belowMax = new Int32Array(n);
+    for (const i of rivals) {
+      const lv = tPts * games(i);
+      levelPts[i] = lv % tGames === 0 ? lv / tGames : -1;
+      aboveMin[i] = Math.floor(lv / tGames) + 1;
+      belowMax[i] = Math.ceil(lv / tGames) - 1;
     }
-    if (found === undefined && !opts.solverFirst) found = solve();
-    found ??= attempt(Infinity)!;
+
+    // Drops the places a rival's points so far and games left rule out (false when one has none left), and sets the
+    // points each club may still take: the span of its places (exact once it has one), anything for other clubs. A
+    // level club whose conference points are fixed gets two nodes in the flow, its conference games and the rest,
+    // each taking an exact number of points.
+    const needLo = new Int32Array(2 * n);
+    const needHi = new Int32Array(2 * n);
+    const fSplit = new Uint8Array(n);
+    const filter = (): boolean => {
+      for (let i = 0; i < n; i++) {
+        fSplit[i] = 0;
+        needLo[n + i] = 0;
+        needHi[n + i] = 0;
+        if (!isRival[i]) {
+          needLo[i] = 0;
+          needHi[i] = 2 * left[i]!;
+          continue;
+        }
+        const cur = s.pctNum(i);
+        const hi = cur + 2 * left[i]!;
+        let m = allowed[i]!;
+        let lo2 = Infinity;
+        let hi2 = -Infinity;
+        if (m & ST_B) {
+          if (cur <= belowMax[i]!) {
+            lo2 = Math.min(lo2, cur);
+            hi2 = Math.max(hi2, Math.min(hi, belowMax[i]!));
+          } else {
+            m &= ~ST_B;
+          }
+        }
+        if (m & ST_L) {
+          const lv = levelPts[i]!;
+          if (lv >= cur && lv <= hi) {
+            lo2 = Math.min(lo2, lv);
+            hi2 = Math.max(hi2, lv);
+          } else {
+            m &= ~ST_L;
+          }
+        }
+        if (m & ST_A) {
+          if (hi >= aboveMin[i]!) {
+            lo2 = Math.min(lo2, Math.max(cur, aboveMin[i]!));
+            hi2 = Math.max(hi2, hi);
+          } else {
+            m &= ~ST_A;
+          }
+        }
+        if (m === 0) return false;
+        allowed[i] = m;
+        needLo[i] = lo2 - cur;
+        needHi[i] = hi2 - cur;
+        if (m === ST_L && allowedConf[i]! >= 0) {
+          const openConf = confGames(i).open;
+          const inConf = allowedConf[i]! - (2 * s.cw[i]! + s.ct[i]!);
+          const outside = lo2 - cur - inConf;
+          if (inConf < 0 || inConf > 2 * openConf || outside < 0 || outside > 2 * (left[i]! - openConf)) return false;
+          fSplit[i] = 1;
+          needLo[i] = needHi[i] = inConf;
+          needLo[n + i] = needHi[n + i] = outside;
+        }
+      }
+      return true;
+    };
+
+    const G = idx.gameIds.length;
+    const fOpen = new Int32Array(G);
+    const fPlaced = new Int8Array(G);
+    const fToHome = new Int8Array(G);
+    const fHold = new Int32Array(2 * n);
+    const fGames: number[][] = Array.from({ length: 2 * n }, () => []);
+    const fFrom = new Int32Array(2 * n);
+    const fPrev = new Int32Array(2 * n);
+    const fQueue = new Int32Array(2 * n);
+    const fHomeNode = new Int32Array(G);
+    const fAwayNode = new Int32Array(G);
+    let fCount = 0;
+    const homeOf = (k: number) => fHomeNode[k]!;
+    const awayOf = (k: number) => fAwayNode[k]!;
+
+    // The flow: each open game hands out two points (a win both to one club, a tie one each), and each club node takes
+    // between `needLo` and `needHi`. `fToHome[k]` is the points game k gives its home node so far, of `fPlaced[k]`.
+    // `pull(c)` gives club c one more point by an augmenting path from a game with points left: along it each club
+    // passes a point of one of its games on and takes one of the next. `place(k)` hands one more point of game k to
+    // a node with room, the same way. With no such path, the clubs reached are full and hold only points of games
+    // among themselves, so no completion fits: `feasible` answers exactly.
+    const pull = (c: number): boolean => {
+      fFrom.fill(-2);
+      fFrom[c] = -1;
+      let head = 0;
+      let tail = 0;
+      fQueue[tail++] = c;
+      while (head < tail) {
+        const x = fQueue[head++]!;
+        for (const k of fGames[x]!) {
+          if (fPlaced[k]! < 2) {
+            fPlaced[k]!++;
+            if (homeOf(k) === x) fToHome[k]!++;
+            for (let z = x; fFrom[z] !== -1; z = fPrev[z]!) {
+              const via = fFrom[z]!;
+              fToHome[via]! += homeOf(via) === z ? -1 : 1;
+            }
+            fHold[c]!++;
+            return true;
+          }
+          const y = homeOf(k) === x ? awayOf(k) : homeOf(k);
+          if (fFrom[y] !== -2) continue;
+          const held = homeOf(k) === y ? fToHome[k]! : fPlaced[k]! - fToHome[k]!;
+          if (held === 0) continue;
+          fFrom[y] = k;
+          fPrev[y] = x;
+          fQueue[tail++] = y;
+        }
+      }
+      return false;
+    };
+
+    // A nonzero seed shuffles the order points are handed out in, for different completions at a leaf.
+    let flowSeed = 0;
+    const flowRnd = (): number => {
+      flowSeed = (Math.imul(flowSeed, 1103515245) + 12345) >>> 0;
+      return flowSeed / 4294967296;
+    };
+    const place = (k: number): boolean => {
+      fFrom.fill(-2);
+      let head = 0;
+      let tail = 0;
+      const swap = flowSeed !== 0 && flowRnd() < 0.5;
+      const h = homeOf(k);
+      const a = awayOf(k);
+      const first = swap ? a : h;
+      const second = swap ? h : a;
+      fFrom[first] = -1;
+      fQueue[tail++] = first;
+      fFrom[second] = -1;
+      fQueue[tail++] = second;
+      while (head < tail) {
+        const c = fQueue[head++]!;
+        if (fHold[c]! < needHi[c]!) {
+          fHold[c]!++;
+          for (let d = c; ; ) {
+            const via = fFrom[d]!;
+            if (via === -1) {
+              fPlaced[k]!++;
+              if (d === h) fToHome[k]!++;
+              return true;
+            }
+            fToHome[via]! += homeOf(via) === d ? 1 : -1;
+            d = fPrev[d]!;
+          }
+        }
+        for (const x of fGames[c]!) {
+          if (x === k) continue;
+          const held = homeOf(x) === c ? fToHome[x]! : fPlaced[x]! - fToHome[x]!;
+          const other = homeOf(x) === c ? awayOf(x) : homeOf(x);
+          if (held === 0 || fFrom[other] !== -2) continue;
+          fFrom[other] = x;
+          fPrev[other] = c;
+          fQueue[tail++] = other;
+        }
+      }
+      return false;
+    };
+
+    // Whether some completion of the open games gives every node its points (after `filter`): every node's least
+    // first, then the rest of every game's points. Points only move along augmenting paths, so no node drops below its
+    // least once it has it.
+    const feasible = (): boolean => {
+      fCount = 0;
+      for (let i = 0; i < 2 * n; i++) {
+        fGames[i]!.length = 0;
+        fHold[i] = 0;
+      }
+      for (let g = 0; g < G; g++) {
+        if (s.result[g] !== UNPLAYED) continue;
+        fPlaced[fCount] = 0;
+        fToHome[fCount] = 0;
+        const outside = idx.conferenceGame[g] ? 0 : n;
+        const h = idx.home[g]! + (fSplit[idx.home[g]!] ? outside : 0);
+        const a = idx.away[g]! + (fSplit[idx.away[g]!] ? outside : 0);
+        fHomeNode[fCount] = h;
+        fAwayNode[fCount] = a;
+        fGames[h]!.push(fCount);
+        fGames[a]!.push(fCount);
+        fOpen[fCount++] = g;
+      }
+      for (let c = 0; c < 2 * n; c++) while (fHold[c]! < needLo[c]!) if (!pull(c)) return false;
+      if (flowSeed !== 0) {
+        for (let round = 0; round < 2; round++) {
+          const offset = Math.floor(flowRnd() * fCount);
+          for (let j = 0; j < fCount; j++) {
+            const k = (j + offset) % fCount;
+            if (fPlaced[k]! < 2 && !place(k)) return false;
+          }
+        }
+      }
+      for (let k = 0; k < fCount; k++) while (fPlaced[k]! < 2) if (!place(k)) return false;
+      return true;
+    };
+
+    // The most a weighted sum of the points clubs still take can be over every completion that fits the flow, exactly
+    // (BigInt). The points vectors those completions give form a base polyhedron (the total is fixed), over which the
+    // greedy order is optimal: nodes from the highest weight down, each taking all it can from nodes not yet fixed
+    // (`take`, an augmenting path that leaves fixed nodes as they are and no node below its least).
+    const fFixed = new Uint8Array(2 * n);
+    const take = (y: number): boolean => {
+      fFrom.fill(-2);
+      fFrom[y] = -1;
+      let head = 0;
+      let tail = 0;
+      fQueue[tail++] = y;
+      while (head < tail) {
+        const x = fQueue[head++]!;
+        for (const k of fGames[x]!) {
+          const z = homeOf(k) === x ? awayOf(k) : homeOf(k);
+          if (fFrom[z] !== -2) continue;
+          const held = homeOf(k) === z ? fToHome[k]! : fPlaced[k]! - fToHome[k]!;
+          if (held === 0) continue;
+          fFrom[z] = k;
+          fPrev[z] = x;
+          if (!fFixed[z] && fHold[z]! > needLo[z]!) {
+            for (let c = z; fFrom[c] !== -1; c = fPrev[c]!) {
+              const via = fFrom[c]!;
+              fToHome[via]! += homeOf(via) === c ? -1 : 1;
+            }
+            fHold[z]!--;
+            fHold[y]!++;
+            return true;
+          }
+          fQueue[tail++] = z;
+        }
+      }
+      return false;
+    };
+    const byWeight: number[] = [];
+    const optimizeBigInt = (w: BigInt64Array): bigint => {
+      byWeight.length = 0;
+      for (let c = 0; c < 2 * n; c++) if (fGames[c]!.length > 0) byWeight.push(c);
+      byWeight.sort((a, b) => {
+        const wa = w[a % n]!;
+        const wb = w[b % n]!;
+        return wb > wa ? 1 : wb < wa ? -1 : 0;
+      });
+      fFixed.fill(0);
+      let total = 0n;
+      for (const y of byWeight) {
+        fFixed[y] = 1;
+        while (fHold[y]! < needHi[y]! && take(y)) {}
+        total += w[y % n]! * BigInt(fHold[y]!);
+      }
+      return total;
+    };
+    const linearMaxBigInt = (w: BigInt64Array): bigint => {
+      if (!filter() || !feasible()) throw new Error('the flow was lost at a leaf');
+      return optimizeBigInt(w);
+    };
+
+    // The bound on places alone, as `goal` counts clubs (problem.ts): in a make search the clubs that count against the
+    // team whatever place they take, in a miss search those that can; false when those settle it the other way.
+    const wildCards = rules.format.wildCards;
+    const statusPerDiv = new Int32Array(idx.divTeams.length);
+    const countBound = (): boolean => {
+      let rivalsCount = 0;
+      let total = 0;
+      statusPerDiv.fill(0);
+      for (const i of rivals) {
+        const m = allowed[i]!;
+        const countsHere = make
+          ? (m & ST_B) === 0 && ((m & ST_L) === 0 || levelSettled[i] === 1)
+          : (m & ST_A) !== 0 || ((m & ST_L) !== 0 && levelSettled[i] !== -1);
+        if (!countsHere) continue;
+        total++;
+        statusPerDiv[idx.divOf[i]!]!++;
+        if (idx.divOf[i] === ownDivision) rivalsCount++;
+      }
+      let asWildCards = total;
+      for (const k of statusPerDiv) if (k > 0) asWildCards--;
+      if (make) {
+        if (target === 'division') return rivalsCount === 0;
+        if (target === 'top_seed') return total === 0;
+        return rivalsCount === 0 || asWildCards <= wildCards - 1;
+      }
+      if (target === 'division') return rivalsCount > 0;
+      if (target === 'top_seed') return total > 0;
+      return rivalsCount > 0 && asWildCards >= wildCards;
+    };
+
+    const statusOf = (i: number): number => (isRival[i] ? allowed[i]! : 7);
+    const ownRivals = idx.divTeams[ownDivision]!.filter((i) => i !== team);
+    const ownSettles = target !== 'playoffs' || wildCard.pruneToDivisionLeaders;
+
+    // Once every rival in the team's division has one place: the division order run for every way the unknowable steps
+    // go (up to 200 ways), giving each rival +1 if it ranks ahead of the team in all of them, -1 if behind in all, else
+    // 0; or the open game a step asks for. A level rival always ahead counts against the team, one always behind doesn't
+    // (the division order decides any tie between them, for a playoff spot too when wild-card ties start with each
+    // division's highest-ranked club).
+    const ownDivisionOrder = (): Int8Array | number => {
+      const projection: Projection = {
+        open: open > 0,
+        irrelevant: (clubs) => clubs.every((c) => c !== team && allowed[c] !== ST_L),
+        refine: () => false,
+        lazy: true,
+        side: (c: number) => (!isRival[c] ? 0 : allowed[c] === ST_A ? 1 : allowed[c] === ST_B ? -1 : 0),
+      };
+      const size = idx.divTeams[ownDivision]!.length;
+      const before = new Int8Array(n).fill(1);
+      const after = new Int8Array(n).fill(1);
+      const choices: { pick: number; arity: number }[] = [];
+      for (let ways = 0; ; ways++) {
+        if (ways === 200) return new Int8Array(n);
+        let depth = 0;
+        const resolver: TieResolver = {
+          decide(clubs) {
+            if (depth === choices.length) choices.push({ pick: 0, arity: clubs.length });
+            return clubs[choices[depth++]!.pick]!;
+          },
+        };
+        try {
+          const order = seedingContext(s, rules, resolver, null, projection).ensureDivision(ownDivision, size, 'division_order');
+          const at = order.indexOf(team);
+          for (const i of ownRivals) {
+            if (order.indexOf(i) < at) after[i] = 0;
+            else before[i] = 0;
+          }
+        } catch (e) {
+          if (!(e instanceof NeedGames)) throw e;
+          const g = e.games.find((x) => s.result[x] === UNPLAYED);
+          if (g !== undefined) return g;
+          throw e;
+        }
+        choices.length = depth;
+        while (choices.length > 0 && choices.at(-1)!.pick === choices.at(-1)!.arity - 1) choices.pop();
+        if (choices.length === 0) break;
+        choices.at(-1)!.pick++;
+      }
+      const out = new Int8Array(n);
+      for (const i of ownRivals) out[i] = before[i] ? 1 : after[i] ? -1 : 0;
+      return out;
+    };
+
+    // A make search for the division or the top seed: a rival above the team, or level and settled ahead of it, keeps
+    // the team out, so each has a most it may finish with. One already there loses every open game (none if two such
+    // meet: null, no witness), as `propagate` does for the classic search (D67).
+    const forcesLossesStatus = make && target !== 'playoffs';
+    const noRoom = new Uint8Array(n);
+    const forceLossesStatus = (forced: number[]): boolean | null => {
+      const tNum = s.pctNum(team);
+      const tG = games(team);
+      noRoom.fill(0);
+      for (const i of rivals) {
+        const limit = tNum * games(i);
+        const most = levelSettled[i] === 1 || (allowed[i]! & ST_L) === 0 ? Math.ceil(limit / tG) - 1 : Math.floor(limit / tG);
+        if (s.pctNum(i) > most) return null;
+        if (s.pctNum(i) === most && left[i]! > 0) noRoom[i] = 1;
+      }
+      let progressed = false;
+      for (const i of rivals) {
+        if (!noRoom[i]) continue;
+        for (const g of idx.teamGames[i]!) {
+          if (s.result[g] !== UNPLAYED) continue;
+          if (noRoom[idx.home[g] === i ? idx.away[g]! : idx.home[g]!]) return null;
+          play(g, idx.home[g] === i ? AWAY_WIN : HOME_WIN);
+          forced.push(g);
+          progressed = true;
+        }
+      }
+      return progressed;
+    };
+
+    // The next game of a level rival (of `only`, if given: one in its division or against another level club) to branch
+    // on, by `pick`'s order.
+    const pickStatus = (only = -1): number => {
+      weight.fill(0);
+      for (const i of rivals) {
+        if (left[i]! > 0 && allowed[i] === ST_L && (only < 0 || i === only)) weight[i] = 1;
+      }
+      let best = -1;
+      let bestScore = -Infinity;
+      for (let i = 0; i < s.n; i++) {
+        if (!weight[i]) continue;
+        for (const g of idx.teamGames[i]!) {
+          if (s.result[g] !== UNPLAYED) continue;
+          const h = idx.home[g]!;
+          const a = idx.away[g]!;
+          if (only >= 0 && !idx.divisionGame[g] && allowed[h === i ? a : h] !== ST_L) continue;
+          const score =
+            (blocking[h]! + blocking[a]!) * 4096 + (weight[h]! + weight[a]!) * 64 - left[h]! - left[a]! + clubNoise[h]! + clubNoise[a]! + gameNoise[g]!;
+          if (score > bestScore) {
+            bestScore = score;
+            best = g;
+          }
+        }
+      }
+      return best;
+    };
+
+    // The witness at a leaf: the games still open take the flow's results, which give every club its place.
+    const captureFlow = () => {
+      if (!opts.witness || witness) return;
+      witness = Int8Array.from(s.result);
+      if (open > 0) {
+        if (!filter() || !feasible()) throw new Error('the flow was lost at a leaf');
+        for (let k = 0; k < fCount; k++) witness[fOpen[k]!] = fToHome[k] === 2 ? HOME_WIN : fToHome[k] === 1 ? TIE : AWAY_WIN;
+      }
+      for (let g = 0; g < witness.length; g++) if (witness[g] === UNPLAYED) witness[g] = HOME_WIN;
+    };
+
+    // Divisions in the order their rivals' places are split: the team's, then by their best club's percentage so far.
+    const divisionOrder: number[] = [...idx.divsOfConf[idx.confOf[team]!]!].sort((x, y) => {
+      if (x === ownDivision || y === ownDivision) return x === ownDivision ? -1 : 1;
+      const best = (d: number) => Math.max(...idx.divTeams[d]!.map((i) => (s.pctNum(i) * 1000) / Math.max(1, games(i))));
+      return best(y) - best(x);
+    });
+
+    const orderOf = (clubs: readonly number[]) => {
+      const ordered = [...clubs].sort((x, y) => (x === team ? 1 : 0) - (y === team ? 1 : 0));
+      if (make !== !!opts.allTies) ordered.reverse();
+      return ordered;
+    };
+
+    // `concrete`: the leaf being judged has every open game played (a completion from the flow).
+    let searchDepth = 0;
+    let concrete = false;
+    let concreteTries = 0;
+
+    // Level club x's conference record decides a tie while it has conference games open: each conference points total
+    // its games allow, in turn (the flow then holds it to that total).
+    const splitConf = (x: number): boolean => {
+      const openConf = confGames(x).open;
+      const needPts = levelPts[x]! - s.pctNum(x);
+      const lo = Math.max(0, needPts - 2 * (left[x]! - openConf));
+      const hi = Math.min(2 * openConf, needPts);
+      const base = 2 * s.cw[x]! + s.ct[x]!;
+      const savedA = Uint8Array.from(allowed);
+      const savedC = Int32Array.from(allowedConf);
+      try {
+        for (let k = 0; k <= hi - lo; k++) {
+          const v = make !== !!flipped[x] ? lo + k : hi - k;
+          allowed.set(savedA);
+          allowedConf.set(savedC);
+          allowedConf[x] = base + v;
+          if (searchStatus()) return true;
+        }
+        return false;
+      } finally {
+        allowed.set(savedA);
+        allowedConf.set(savedC);
+      }
+    };
+
+    const branchStatus = (g: number, outcomes: readonly Outcome[] = HOME_FIRST): boolean => {
+      const savedA = Uint8Array.from(allowed);
+      const savedC = Int32Array.from(allowedConf);
+      for (const outcome of outcomes) {
+        play(g, outcome);
+        let hit: boolean;
+        try {
+          hit = searchStatus();
+        } finally {
+          undo(g);
+          allowed.set(savedA);
+          allowedConf.set(savedC);
+        }
+        if (hit) return true;
+      }
+      return false;
+    };
+
+    // Judges the leaf with every open game played as the flow (shuffled by `seedVal`, if not 0) has it.
+    const tryConcrete = (seedVal: number): boolean => {
+      flowSeed = seedVal;
+      let ok: boolean;
+      try {
+        ok = filter() && feasible();
+      } finally {
+        flowSeed = 0;
+      }
+      if (!ok) throw new Error('the flow was lost at a leaf');
+      const filled: [number, Outcome][] = [];
+      for (let k = 0; k < fCount; k++) filled.push([fOpen[k]!, fToHome[k] === 2 ? HOME_WIN : fToHome[k] === 1 ? TIE : AWAY_WIN]);
+      const savedA = Uint8Array.from(allowed);
+      const savedC = Int32Array.from(allowedConf);
+      for (const [g, o] of filled) play(g, o);
+      concrete = true;
+      try {
+        return judgeStatus();
+      } finally {
+        concrete = false;
+        for (const [g] of filled) undo(g);
+        allowed.set(savedA);
+        allowedConf.set(savedC);
+      }
+    };
+
+    // A way the unknowable steps go that picked at strength of victory or schedule with games open (D71) asks that the
+    // club it picked finish at least level with each other one there: `start + weight · points` at least 0 for each,
+    // a linear form in the points each club still takes. Multipliers of at least 1 combine them into one: if its most
+    // over the flow (exact) is below 0, no completion that fits the leaf's places meets them all, and the way can't
+    // happen ('impossible'). A completion meeting them all is played and judged ('witness' if the team then reaches
+    // its goal). Otherwise the multipliers move toward the comparisons that fall short, for another round.
+    type Comparison = { weight: Int32Array; start: number };
+    const realiseExact = (comparisons: Comparison[], judgeIt: boolean): 'witness' | 'impossible' | 'unknown' => {
+      if (concrete || open === 0) return 'unknown';
+      const m = comparisons.length;
+      const lambda = new Float64Array(m).fill(1024);
+      const W = new BigInt64Array(n);
+      const vals = new Array<bigint>(m);
+      let judged = 0;
+      for (let round = 0; round < REALISE_ROUNDS; round++) {
+        W.fill(0n);
+        let startSum = 0n;
+        for (let k = 0; k < m; k++) {
+          const lam = BigInt(Math.max(1, Math.round(lambda[k]!)));
+          startSum += lam * BigInt(comparisons[k]!.start);
+          const w = comparisons[k]!.weight;
+          for (let o = 0; o < n; o++) if (w[o] !== 0) W[o]! += lam * BigInt(w[o]!);
+        }
+        if (!filter() || !feasible()) throw new Error('the flow was lost at a leaf');
+        const opt = optimizeBigInt(W);
+        if (startSum + opt < 0n) return 'impossible';
+        let lowest = 0n;
+        let hasLow = false;
+        let biggest = 1;
+        for (let k = 0; k < m; k++) {
+          const w = comparisons[k]!.weight;
+          let v = BigInt(comparisons[k]!.start);
+          for (let o = 0; o < n; o++) if (w[o] !== 0) v += BigInt(w[o]!) * BigInt(fHold[o]! + fHold[n + o]!);
+          vals[k] = v;
+          if (!hasLow || v < lowest) {
+            lowest = v;
+            hasLow = true;
+          }
+          const av = Math.abs(Number(v));
+          if (av > biggest) biggest = av;
+        }
+        if (lowest >= 0n && judgeIt && judged < 3) {
+          judged++;
+          const filled: [number, Outcome][] = [];
+          for (let k = 0; k < fCount; k++) filled.push([fOpen[k]!, fToHome[k] === 2 ? HOME_WIN : fToHome[k] === 1 ? TIE : AWAY_WIN]);
+          const savedA = Uint8Array.from(allowed);
+          const savedC = Int32Array.from(allowedConf);
+          for (const [g, o] of filled) play(g, o);
+          concrete = true;
+          let ok: boolean;
+          try {
+            ok = judgeStatus();
+          } finally {
+            concrete = false;
+            for (const [g] of filled) undo(g);
+            allowed.set(savedA);
+            allowedConf.set(savedC);
+          }
+          if (ok) return 'witness';
+        }
+        if (m === 1) break;
+        const shift = lowest >= 0n ? 1 : 0;
+        for (let k = 0; k < m; k++) {
+          const next = Math.round(lambda[k]! * Math.exp((-1.5 * (Number(vals[k]!) - shift)) / biggest));
+          lambda[k] = Math.min(1 << 20, Math.max(1, next));
+        }
+      }
+      return 'unknown';
+    };
+
+    // Every rival has one place: run the procedure for every way the unknowable steps go, as `judge` does, with clubs
+    // grouped by place. A step that reads an open game of the clubs it compares asks for it, and a way that asks can't
+    // be judged until the search branches on that game; likewise a level club's conference record until the search
+    // fixes its total. Strength of victory or schedule left open is a choice, tightened by the flow's exact range (in
+    // steps.ts) and settled where it can be by its conditions (`meetConditions`, then `realiseExact`); past that the
+    // search branches on its games, up to `refineDepth` deep, as `judge` does. First the flow's own completion, and
+    // with a choice left open a few shuffled ones, are played and judged as they are.
+    const judgeStatus = (): boolean => {
+      if (!concrete && open > 0 && tryConcrete(0)) return true;
+      leaves++;
+      const tNum = s.pctNum(team);
+      const tDen = s.pctDen(team);
+      const settledByRange = (c: number) => (s.pctNum(c) + 2 * left[c]!) * tDen < tNum * 2 * games(c) || s.pctNum(c) * tDen > tNum * 2 * games(c);
+      const isSettled = (c: number) => (isRival[c] ? allowed[c] !== ST_L : c !== team && settledByRange(c));
+      let asked: readonly number[] = [];
+      let askedStep: OpenStep | undefined;
+      let runAim: Comparison[] = [];
+      const projection: Projection = {
+        open: open > 0,
+        irrelevant: (clubs) => clubs.every(isSettled),
+        refine: (gamesList, step) => {
+          asked = gamesList;
+          askedStep = step;
+          return false;
+        },
+        lazy: true,
+        side: (c: number) => (!isRival[c] ? 0 : allowed[c] === ST_A ? 1 : allowed[c] === ST_B ? -1 : 0),
+        ...(!concrete
+          ? {
+              confPoints: (c: number) => {
+                if (allowedConf[c]! < 0 || allowed[c] !== ST_L) throw new NeedConf(c);
+                return allowedConf[c]!;
+              },
+            }
+          : {}),
+        ...(!concrete && open > 0
+          ? {
+              linearMax: linearMaxBigInt,
+              chose: (comparisons) => {
+                for (const c of comparisons) runAim.push(c);
+              },
+            }
+          : {}),
+      };
+      const choices: { pick: number; arity: number }[] = [];
+      let need: readonly number[] | null = null;
+      let needMandatory = false;
+      let needConf = -1;
+      let lean: Map<number, number> | undefined;
+      for (;;) {
+        check();
+        let depth = 0;
+        let openChoice: readonly number[] | null = null;
+        const conditions: LinearCondition[] = [];
+        runAim = [];
+        const resolver: TieResolver = {
+          decide(clubs, reason) {
+            const ordered = orderOf(clubs);
+            if (depth === choices.length) choices.push({ pick: 0, arity: ordered.length });
+            const winner = ordered[choices[depth++]!.pick]!;
+            if (reason === 'open_games') {
+              openChoice ??= asked;
+              conditions.push(...(askedStep?.conditionsFor(winner) ?? []));
+            }
+            return winner;
+          },
+        };
+        let hit = false;
+        let pending: readonly number[] | null = null;
+        try {
+          hit = teamReaches(s, rules, resolver, team, target, projection) === make;
+        } catch (e) {
+          if (e instanceof NeedConf) {
+            pending = [];
+            if (need === null) needConf = e.club;
+          } else {
+            if (!(e instanceof NeedGames)) throw e;
+            pending = e.games;
+          }
+        }
+        let rests: 'witness' | 'impossible' | 'unknown' = 'unknown';
+        if (openChoice !== null && pending === null && useConditions && (opts.allTies ? !hit : hit)) {
+          if (conditions.length > 0) {
+            const ans = meetConditions(conditions);
+            if (ans.feasible === false) {
+              conditionsSettled.impossible++;
+              rests = 'impossible';
+            } else if (ans.feasible === null) {
+              lean ??= ans.lean;
+            }
+          }
+          if (rests === 'unknown' && runAim.length > 0) {
+            rests = realiseExact(runAim, !opts.allTies && hit);
+            if (rests === 'impossible') conditionsSettled.impossible++;
+            else if (rests === 'witness') conditionsSettled.realized++;
+          }
+        }
+        if (rests === 'witness') return true;
+        if (rests === 'impossible') {
+          // No completion at this leaf goes this way.
+        } else if (!opts.allTies) {
+          if (hit && openChoice === null) {
+            captureFlow();
+            return true;
+          }
+          if (need === null) {
+            need = hit ? openChoice : pending;
+            needMandatory = !hit && pending !== null;
+          }
+        } else if (!hit) {
+          const undecided = pending ?? openChoice;
+          if (undecided === null) return false;
+          if (need === null) {
+            need = undecided;
+            needMandatory = pending !== null;
+          }
+        }
+        choices.length = depth;
+        while (choices.length > 0 && choices.at(-1)!.pick === choices.at(-1)!.arity - 1) choices.pop();
+        if (choices.length === 0) break;
+        choices.at(-1)!.pick++;
+      }
+      if (need === null) {
+        if (!opts.allTies) return false;
+        captureFlow();
+        return true;
+      }
+      if (needMandatory) {
+        if (need.length === 0) return splitConf(needConf);
+        const g = need.find((x) => s.result[x] === UNPLAYED)!;
+        return branchStatus(g, tryOrder(g));
+      }
+      if (!concrete && open > 0) {
+        for (let k = 0; k < CONCRETE_TRIES; k++) {
+          if (tryConcrete(++concreteTries * 2654435761 + 1)) return true;
+        }
+      }
+      if (refined >= refineDepth) {
+        unverified = true;
+        captureFlow();
+        return true;
+      }
+      needs++;
+      refined++;
+      try {
+        const g = need.find((x) => s.result[x] === UNPLAYED)!;
+        return branchStatus(g, (lean?.get(g) ?? 0) < -0.1 ? AWAY_FIRST : HOME_FIRST);
+      } finally {
+        refined--;
+      }
+    };
+
+    // A node: the places' filter and the forced losses, the points-only bounds (the classic ones at the root, then with
+    // places), the flow, and the bound on places. Then the next split: a rival of the team's division with more than
+    // one place (its division order settles level ties once none has); a rival whose tie with the team the bounds
+    // need settled (`blocking`), level or not, then its games or its conference points; any other rival with more than
+    // one place, a division at a time, splitting first between the places that count against the team and those that
+    // don't; and once every rival has one place, the leaf.
+    const searchStatusBody = (forced: number[]): boolean => {
+      if (!filter()) return false;
+      let ties = settleTies();
+      for (let progressed = forcesLossesStatus; progressed; ) {
+        const r = forceLossesStatus(forced);
+        if (r === null) return false;
+        progressed = r;
+        if (r) {
+          if (!filter()) return false;
+          ties = settleTies();
+        }
+      }
+      if (searchDepth === 1) {
+        if (branchAndBound(buildProblem(idx, s, rules, team, target, question, false, 'search', ties), deadline).found === false) return false;
+        if (branchAndBound(buildProblem(idx, s, rules, team, target, question, false, 'other'), deadline).found === true) {
+          if (opts.witness) name();
+          return true;
+        }
+      }
+      if (!feasible()) return false;
+      const settle0 = ties;
+      let ownNeed = -1;
+      let dynamic = false;
+      if (ownSettles) {
+        let single = true;
+        let anyLevel = false;
+        for (const i of ownRivals) {
+          const m = allowed[i]!;
+          if ((m & (m - 1)) !== 0) single = false;
+          if (m === ST_L) anyLevel = true;
+        }
+        if (single && anyLevel) {
+          const r = ownDivisionOrder();
+          if (typeof r === 'number') ownNeed = r;
+          else {
+            for (const i of ownRivals) {
+              if (allowed[i] !== ST_L) continue;
+              const v = r[i]!;
+              if (v !== 0) {
+                levelSettled[i] = v;
+                dynamic = true;
+              }
+            }
+          }
+        }
+      }
+      const settle = settle0 ?? (dynamic ? settled : undefined);
+      if (!countBound()) return false;
+      if (searchDepth > 1 && branchAndBound(buildProblem(idx, s, rules, team, target, question, false, 'search', settle, undefined, statusOf), deadline).found === false) {
+        return false;
+      }
+      if (ownSettles) {
+        let club = -1;
+        for (const i of ownRivals) {
+          const m = allowed[i]!;
+          if ((m & (m - 1)) !== 0 && (club < 0 || s.pctNum(i) > s.pctNum(club))) club = i;
+        }
+        if (club >= 0) {
+          const savedA = Uint8Array.from(allowed);
+          const savedC = Int32Array.from(allowedConf);
+          const parts = (make ? [ST_B, ST_L, ST_A] : [ST_A, ST_L, ST_B]).filter((x) => (savedA[club]! & x) !== 0);
+          if (flipped[club]) parts.reverse();
+          try {
+            for (const part of parts) {
+              allowed.set(savedA);
+              allowedConf.set(savedC);
+              allowed[club] = part;
+              if (searchStatus()) return true;
+            }
+            return false;
+          } finally {
+            allowed.set(savedA);
+            allowedConf.set(savedC);
+          }
+        }
+        if (ownNeed >= 0) return branchStatus(ownNeed, tryOrder(ownNeed));
+      }
+      for (const division of divisionOrder) {
+        const here = (i: number) => idx.divOf[i] === division;
+        const blockers: number[] = [];
+        const canAdvance = (i: number) => pickStatus(i) >= 0 || (allowedConf[i]! < 0 && confGames(i).open > 0);
+        for (const i of rivals) if (here(i) && blocking[i] && (allowed[i]! & ST_L) !== 0 && (allowed[i] !== ST_L || canAdvance(i))) blockers.push(i);
+        let blocker = -1;
+        if (blockers.length > 0) {
+          blockers.sort((x, y) => s.pctNum(x) - s.pctNum(y));
+          const against = new Uint8Array(n);
+          for (const i of blockers) against[i] = 1;
+          const bound = () =>
+            branchAndBound(buildProblem(idx, s, rules, team, target, question, false, 'search', (i) => (against[i] ? make : settle?.(i)), undefined, statusOf), deadline).found;
+          if (bound() === false) {
+            for (const i of blockers) {
+              against[i] = 0;
+              if (bound() !== false) against[i] = 1;
+            }
+            for (const i of blockers) if (against[i] && (blocker < 0 || s.pctNum(i) > s.pctNum(blocker))) blocker = i;
+          }
+        }
+        if (blocker >= 0 && allowed[blocker] !== ST_L) {
+          const savedA = Uint8Array.from(allowed);
+          const savedC = Int32Array.from(allowedConf);
+          const parts = [savedA[blocker]! & ~ST_L, ST_L];
+          if (flipped[blocker]) parts.reverse();
+          try {
+            for (const part of parts) {
+              allowed.set(savedA);
+              allowedConf.set(savedC);
+              allowed[blocker] = part;
+              if (searchStatus()) return true;
+            }
+            return false;
+          } finally {
+            allowed.set(savedA);
+            allowedConf.set(savedC);
+          }
+        }
+        if (blocker >= 0) {
+          const levelGame = pickStatus(blocker);
+          if (levelGame >= 0) return branchStatus(levelGame, tryOrder(levelGame));
+          if (allowedConf[blocker]! < 0 && confGames(blocker).open > 0) return splitConf(blocker);
+        }
+        const preferred = (i: number): number => (make ? (levelSettled[i] === 1 ? ST_B : ST_B | ST_L) : levelSettled[i] === -1 ? ST_A : ST_A | ST_L);
+        let club = -1;
+        let clubScore = -Infinity;
+        for (const i of rivals) {
+          const m = allowed[i]!;
+          if ((m & (m - 1)) === 0 || !here(i)) continue;
+          const coarse = (m & preferred(i)) !== 0 && (m & ~preferred(i)) !== 0;
+          const score = (coarse ? 1e7 : 0) + blocking[i]! * 100000 + s.pctNum(i) * 64 - left[i]! + clubNoise[i]!;
+          if (score > clubScore) {
+            clubScore = score;
+            club = i;
+          }
+        }
+        if (club >= 0) {
+          const savedA = Uint8Array.from(allowed);
+          const savedC = Int32Array.from(allowedConf);
+          const m = savedA[club]!;
+          const first = m & preferred(club);
+          const second = m & ~preferred(club);
+          const parts = first !== 0 && second !== 0 ? [first, second] : (make ? [ST_B, ST_L, ST_A] : [ST_A, ST_L, ST_B]).filter((st) => (m & st) !== 0);
+          if (flipped[club]) parts.reverse();
+          try {
+            for (const part of parts) {
+              allowed.set(savedA);
+              allowedConf.set(savedC);
+              allowed[club] = part;
+              if (searchStatus()) return true;
+            }
+            return false;
+          } finally {
+            allowed.set(savedA);
+            allowedConf.set(savedC);
+          }
+        }
+      }
+      return judgeStatus();
+    };
+
+    const searchStatus = (): boolean => {
+      check();
+      const forced: number[] = [];
+      searchDepth++;
+      try {
+        return searchStatusBody(forced);
+      } finally {
+        searchDepth--;
+        for (let k = forced.length - 1; k >= 0; k--) undo(forced[k]!);
+      }
+    };
+
+    return (limit: number, useConditional: boolean): boolean | undefined => {
+      for (const i of rivals) allowed[i] = make && target !== 'playoffs' ? ST_L | ST_B : 7;
+      allowedConf.fill(-1);
+      statusConditional = useConditional;
+      statusActive = true;
+      attemptLimit = limit;
+      try {
+        return searchStatus();
+      } catch (e) {
+        if (e === RESTART) return undefined;
+        throw e;
+      } finally {
+        statusActive = false;
+      }
+    };
+  };
+  const attemptStatus = (limit: number, useConditional: boolean): boolean | undefined => {
+    runStatusAttempt ??= initStatusFallback();
+    return runStatusAttempt(limit, useConditional);
+  };
+
+  let byFallback = false;
+  try {
+    let found: boolean | undefined;
+    if (opts.fallbackFirst && canStatusFallback) {
+      found = attemptStatus(Infinity, opts.fallbackConditional !== false);
+      byFallback = true;
+    } else {
+      if (opts.solverFirst) found = solve();
+      if (found === undefined && maxNodes > 1000) {
+        found = attempt(200);
+        const restartNodes = Math.min(4000, Math.floor(maxNodes / 3));
+        for (let k = 0; found === undefined && k < LUBY.length && nodes < restartNodes; k++) {
+          perturb(k);
+          found = attempt(Math.min(nodes + LUBY[k]!, restartNodes));
+        }
+        ownOrder();
+      }
+      if (found === undefined && !opts.solverFirst) found = solve();
+      if (found === undefined && canStatusFallback && maxNodes > 1000) {
+        // Turns until one ends within its node limit (D80): the classic search (4,000 more nodes, then growing fourfold
+        // from 8,000), the status-first search with level clubs' points conditioned (40,000, growing fourfold, so proofs
+        // of about 30,000 nodes finish in the first turn) and without (8,000, doubling). Each turn starts afresh, and
+        // the limits grow, so one of them ends.
+        for (let k = 0; found === undefined; k++) {
+          found = attempt(nodes + (k === 0 ? 4000 : 8000 * 4 ** (k - 1)));
+          if (found !== undefined) break;
+          found = attemptStatus(nodes + 40000 * 4 ** k, true);
+          if (found !== undefined) {
+            byFallback = true;
+            break;
+          }
+          found = attemptStatus(nodes + 8000 * 2 ** k, false);
+          if (found !== undefined) {
+            byFallback = true;
+            break;
+          }
+        }
+      }
+      found ??= attempt(Infinity)!;
+    }
     return {
-      found,
+      found: found!,
       nodes,
       leaves,
       needs,
       conditions: conditionsSettled,
       ...(found ? { witness, unverified } : {}),
       ...(solverAnswer !== undefined && found === (solverAnswer === 'candidate') ? { solver: solverAnswer } : {}),
+      ...(byFallback ? { byFallback: true } : {}),
     };
   } catch (e) {
     if (e === TIMEOUT) return { found: null, nodes, leaves, needs, conditions: conditionsSettled };
