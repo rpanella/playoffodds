@@ -334,6 +334,104 @@ describe('prime implicants', () => {
     }
   });
 
+  it('match brute force on more games, from combinations or from wider cubes, splitting on a game past 20 cubes (D81)', () => {
+    let r = 4321;
+    const rand = () => ((r = (Math.imul(r, 1103515245) + 12345) >>> 0) / 2 ** 32);
+    let split = 0;
+    for (let trial = 0; trial < 60; trial++) {
+      const n = 5 + (trial % 3);
+      const size = 3 ** n;
+      // Half the trials list combinations, half a union of random cubes (as the scenarios' kept cubes are).
+      let given: Cube[];
+      if (trial % 2 === 0) {
+        const p = 0.2 + 0.6 * rand();
+        given = [];
+        for (let k = 0; k < size; k++) if (rand() < p) given.push(Uint8Array.from({ length: n }, (_, v) => 1 << (Math.floor(k / 3 ** v) % 3)));
+      } else {
+        given = Array.from({ length: 15 + Math.floor(rand() * 50) }, () => Uint8Array.from({ length: n }, () => (rand() < 0.3 ? ANY : 1 + Math.floor(rand() * 6))));
+      }
+      // Those left once the cubes another contains go, which past 20 split on a game.
+      const absorbed = given.filter((c, i) => !given.some((d, j) => j !== i && covers(d, c) && (j < i || !covers(c, d))));
+      if (absorbed.length > 20) split++;
+      const f = Array.from({ length: size }, (_, k) => given.some((c) => inCube(c, k)));
+      // Whether each of the 7^n cubes is inside the function, with digit v of its index its mask on game v, less 1:
+      // one allowing more than one result on a game is inside when each with one of those results is, and those
+      // come earlier.
+      const pow7 = Array.from({ length: n }, (_, v) => 7 ** v);
+      const inside = new Uint8Array(7 ** n);
+      const masks = new Array<number>(n).fill(1);
+      const next = () => {
+        for (let v = 0; v < n && ++masks[v]! > 7; v++) masks[v] = 1;
+      };
+      for (let i = 0; i < inside.length; i++, next()) {
+        const v = masks.findIndex((m) => (m & (m - 1)) !== 0);
+        if (v < 0) inside[i] = f[masks.reduceRight((combo, m) => combo * 3 + (m >> 1), 0)] ? 1 : 0;
+        else inside[i] = [1, 2, 4].every((bit) => !(masks[v]! & bit) || inside[i - (masks[v]! - bit) * pow7[v]!]) ? 1 : 0;
+      }
+      // The primes: no one more result on one game stays inside.
+      const primes: string[] = [];
+      masks.fill(1);
+      for (let i = 0; i < inside.length; i++, next()) {
+        if (inside[i] && !masks.some((m, v) => [1, 2, 4].some((bit) => !(m & bit) && inside[i + bit * pow7[v]!]))) primes.push(masks.join(','));
+      }
+      const found = primeImplicants(given, Infinity)!.map((c) => c.join(','));
+      expect(found.length, `trial ${trial}: each prime once`).toBe(new Set(found).size);
+      expect(new Set(found), `trial ${trial}`).toEqual(new Set(primes));
+    }
+    expect(split).toBeGreaterThan(40);
+  }, 60_000);
+
+  it('keep the same cubes whatever order they come in (D81)', () => {
+    let r = 11;
+    const rand = () => ((r = (Math.imul(r, 1103515245) + 12345) >>> 0) / 2 ** 32);
+    let differ = 0;
+    let cut = 0;
+    for (let trial = 0; trial < 100; trial++) {
+      const n = 3 + (trial % 3);
+      const given = Array.from({ length: 10 + Math.floor(rand() * 30) }, () => Uint8Array.from({ length: n }, () => (rand() < 0.3 ? ANY : 1 + Math.floor(rand() * 6))));
+      const primes = primeImplicants(given, Infinity)!;
+      const shuffled = [...primes];
+      for (let i = shuffled.length - 1; i > 0; i--) {
+        const j = Math.floor(rand() * (i + 1));
+        [shuffled[i], shuffled[j]] = [shuffled[j]!, shuffled[i]!];
+      }
+      const key = (cubes: Cube[]) => cubes.map((c) => c.join(',')).sort();
+      const kept = key(irredundant(primes));
+      expect(key(irredundant(shuffled)), `trial ${trial}`).toEqual(kept);
+      if (kept.length < primes.length) differ++;
+      // Also when the checks run out of splits part way.
+      const steps = trial % 8;
+      const short = key(irredundant(primes, steps));
+      expect(key(irredundant(shuffled, steps)), `trial ${trial}, ${steps} steps`).toEqual(short);
+      if (short.length > kept.length) cut++;
+    }
+    expect(differ).toBeGreaterThan(20);
+    expect(cut).toBeGreaterThan(5);
+  });
+
+  it('give up early when an intersection of the parts has more primes than the limit (D81)', () => {
+    // Codex's case: a first game picks one of two blocks of n games, each with the combinations whose results (0, 1, 2)
+    // sum to a multiple of 3, every one its own prime. Both blocks at once have 243 x 243 = 59,049 primes with six
+    // games (more than the limit), and 729 x 729 intersections to compare with seven (more than 50 times the limit).
+    for (const n of [6, 7]) {
+      const cubes: Cube[] = [];
+      for (let k = 0; k < 3 ** n; k++) {
+        const digits = Array.from({ length: n }, (_, v) => Math.floor(k / 3 ** v) % 3);
+        if (digits.reduce((a, b) => a + b, 0) % 3 !== 0) continue;
+        for (const block of [0, 1]) {
+          const c = new Uint8Array(1 + 2 * n).fill(ANY);
+          c[0] = block === 0 ? 1 : 2;
+          digits.forEach((d, v) => (c[1 + n * block + v] = 1 << d));
+          cubes.push(c);
+        }
+      }
+      const start = performance.now();
+      expect(primeImplicants(cubes, 2000), `${n} games`).toBeNull();
+      expect(performance.now() - start, `${n} games`).toBeLessThan(5000); // 11 s with six before the limit
+    }
+    expect(primeImplicants([Uint8Array.of(1)], 0)).toBeNull();
+  });
+
   it('leave out the ones the others cover, keeping every combination covered', () => {
     // D70: the overlap of two ways (the 2026 Cardinals' third prime implicant) goes; a way only it covers stays.
     let r = 7;
