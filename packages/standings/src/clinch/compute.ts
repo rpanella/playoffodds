@@ -132,10 +132,12 @@ export function computeClinch(input: StandingsInput, opts: ClinchOptions = {}): 
     // it's the cheapest search, and a witness for it answers the playoffs too.
     make.division = miss.division === false ? true : ask(team, 'division', 'eliminated', false, limit('division', 'eliminated'));
     make.playoffs = miss.playoffs === false || make.division === true ? true : ask(team, 'playoffs', 'eliminated', false, limit('playoffs', 'eliminated'));
-    // Each elimination, and whether it rests on the solver: one taken from another rests on what that one does.
-    const bySolver = { playoffs: make.playoffs === false && solved(team, 'playoffs'), division: false, top_seed: false };
+    // Each elimination, and whether it rests on the solver: one taken from another rests on what that one does. A
+    // division elimination can rest on the leaf integer program (D82); one also implied by a playoff elimination the
+    // search proved doesn't.
+    const bySolver = { playoffs: make.playoffs === false && solved(team, 'playoffs'), division: make.division === false && solved(team, 'division'), top_seed: false };
     if (make.playoffs === false) {
-      if (make.division !== false) bySolver.division = bySolver.playoffs;
+      bySolver.division = make.division === false ? bySolver.division && bySolver.playoffs : bySolver.playoffs;
       make.division = false;
     }
     make.top_seed = !hasTopSeed ? false : miss.top_seed === false ? true : make.division === false ? false : ask(team, 'top_seed', 'eliminated', false, limit('top_seed', 'eliminated'));

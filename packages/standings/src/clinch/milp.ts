@@ -27,6 +27,47 @@ export interface IntegerSolver {
   solve(lp: string, options?: Record<string, unknown>): { Status: string; Columns?: Record<string, { Primal: number }> };
 }
 
+/**
+ * Whole numbers x0..x(count-1), each 0, 1 or 2, meeting every row (sum of coef * x at least `min`), within `seconds`:
+ * the values; 'infeasible' only when HiGHS says so with presolve on and with it off; or null.
+ */
+export function solveTernary(solver: IntegerSolver, count: number, rows: { coef: Map<number, number>; min: number }[], seconds: number): 'infeasible' | number[] | null {
+  const names = Array.from({ length: count }, (_, k) => `x${k}`);
+  const lines = rows.map((r, i) => {
+    const parts: string[] = [];
+    for (const [v, c] of r.coef) {
+      if (c === 0) continue;
+      parts.push(`${c < 0 ? '- ' : parts.length > 0 ? '+ ' : ''}${Math.abs(c)} x${v}`);
+    }
+    return ` r${i}: ${parts.length > 0 ? parts.join(' ') : '0 x0'} >= ${r.min}`;
+  });
+  const lp = ['Minimize', ` obj: ${names.map((x) => `0 ${x}`).join(' + ')}`, 'Subject To', ...lines, 'Bounds', ...names.map((x) => ` 0 <= ${x} <= 2`), 'General', ` ${names.join(' ')}`, 'End', ''].join('\n');
+  const end = performance.now() + seconds * 1000;
+  const run = (presolve: 'on' | 'off') => {
+    const left = (end - performance.now()) / 1000;
+    if (left < 0.01) return null;
+    try {
+      return solver.solve(lp, { time_limit: left, output_flag: false, presolve });
+    } catch {
+      return null;
+    }
+  };
+  const first = run('on');
+  if (!first) return null;
+  if (first.Status === 'Optimal' && first.Columns) {
+    const x = names.map((name) => Math.round(first.Columns![name]?.Primal ?? 0));
+    // Checked in whole numbers: rounding in the solver may only cost the answer.
+    const meets = x.every((v) => v >= 0 && v <= 2) && rows.every((r) => {
+      let total = 0n;
+      for (const [v, c] of r.coef) total += BigInt(c) * BigInt(x[v]!);
+      return total >= BigInt(r.min);
+    });
+    return meets ? x : null;
+  }
+  if (first.Status !== 'Infeasible') return null;
+  return run('off')?.Status === 'Infeasible' ? 'infeasible' : null;
+}
+
 /** A linear expression: variable to coefficient. */
 type Linear = Map<string, number>;
 

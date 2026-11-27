@@ -12,11 +12,11 @@ import { exactSearch } from '../src/clinch/exact';
 import { clinchModel, eliminationModel, type IntegerSolver } from '../src/clinch/milp';
 import { buildProblem, CLINCH_TARGETS, type ClinchTarget } from '../src/clinch/problem';
 import { branchAndBound } from '../src/clinch/solvers';
-import { NeedGames, type Projection, type TieContext, type TieResolver } from '../src/core/context';
+import { NeedGames, type OpenStep, type Projection, type TieContext, type TieResolver } from '../src/core/context';
 import { computeSeeding } from '../src/core/seeding';
 import { strengthOfVictory, type Step } from '../src/core/steps';
 import { AWAY_WIN, HOME_WIN, TIE, type Outcome } from '../src/types';
-import { divisionalSeason, fullScenario, randomSeason, scenario } from './helpers';
+import { divisionalSeason, fullScenario, levelSeason, randomSeason, scenario } from './helpers';
 
 interface Possible {
   make: boolean;
@@ -289,6 +289,26 @@ describe('exact clinch search', () => {
     matchesOracle(divisionalSeason(90000 + seed, extra, unplayed, ties, dropped), seed);
   });
 
+  // Seasons where ties reach strength of victory with games open (D82): every way out of an open step (clubs level, or
+  // one strictly ahead) is searched, and the leaf integer program rules out ways whole-number results can't meet.
+  // Versions that took a club as ahead only where it surely is (seed 15), offered no level outcomes (20), or gave the
+  // leaf program no home wins (214, 225) each failed one of these.
+  it.each([0, 15, 20, 214, 225])('matches the unreduced oracle where ties reach strength of victory with games open (seed %i)', (seed) => {
+    matchesOracle(levelSeason(seed), `level ${seed}`);
+  }, 60_000);
+
+  it('remembers clubs chosen level at strength of victory as level when they meet there again (D82)', () => {
+    // A version that remembered them as one ahead of the other proved n4 out of the playoffs here, though a completion
+    // gets it in (a full oracle run on this season takes over a minute, so only this question).
+    const input = levelSeason(354);
+    const { idx, baseline, rules } = prepareSeason(input);
+    const n4 = idx.teamIndex.get('n4')!;
+    expect(oracle(input).get(`${n4}|playoffs`)!.make).toBe(true);
+    const r = exactSearch(idx, baseline, rules, n4, 'playoffs', 'eliminated', { refineDepth: Infinity, witness: true });
+    expect(r.found).toBe(true);
+    expect(waysUnder(idx, baseline, rules, r.witness!, n4, 'playoffs')).toContain(true);
+  });
+
   // Two holes in the research prototype's integer program (D73), from sweeps with it asked first, each a false
   // playoff elimination: head-to-head required of the team's division though a club in the tie had no games among
   // them (random schedules: 3220, 3557, 3606); and a third club that keeps a wild-card tie from coming down to two
@@ -467,6 +487,22 @@ describe('exact clinch search', () => {
     expect(exactSearch(idx, baseline, rules, a0, 'division', 'eliminated').found).toBe(true);
   });
 
+  it('follows a level strength of victory into the restart it causes (D82)', () => {
+    // From Codex's round 6: e1, n1 and s1 lead their divisions at 2-2 and beat each other in a cycle, so their tie for
+    // the top seed reaches strength of victory, where e1 can at best draw level with n1 (on the open game of xe1, a club
+    // e1 beat). Then s1 drops out, the two restart, and n1 beat e1. Taken as "e1 at least level with n1", e1's way
+    // through the step could be met but never gave it the top seed, which only branching on the game showed.
+    const input = scenario(['n1>e1', 'e1>s1', 's1>n1', 'e1>xe1', 'e1<xe2', 'n1>xn1', 'n1<xn2', 's1>xs1', 's1<xs2', 'xn1>xw2', 'xs1<xw2', '?xe1>xw1']);
+    const { idx, baseline, rules } = prepareSeason(input);
+    const e1 = idx.teamIndex.get('e1')!;
+    expect(oracle(input).get(`${e1}|top_seed`)!.make).toBe(false);
+    for (const fallback of [false, true]) {
+      const r = exactSearch(idx, baseline, rules, e1, 'top_seed', 'eliminated', { refineDepth: 0, fallback });
+      expect(r.found, `fallback ${fallback}`).toBe(false);
+      expect(r.needs, `fallback ${fallback}: no branching on the game`).toBe(0);
+    }
+  });
+
   it('settles division ties in the order the rules give', () => {
     // Found in a review (D66): e1 and e2 split and have the same division record; e1 beat their one common opponent and
     // e2 has the better conference record. The NFL's order (common games first) gives e1 the division. With conference
@@ -547,6 +583,8 @@ describe('exact clinch search', () => {
     // Two of the combinations a week-12 scenario list waited on (Gemini's round 5): the Raiders out of the top seed,
     // and the Bucs still able to take it. Within 20,000 nodes the classic search alone settles neither (the Raiders'
     // takes it 350,000 nodes, the Bucs' over a million); the status-first search, taking turns with it, settles both.
+    // At the depth a list refines a combination to once the default depth leaves its witness unverified: at the default
+    // depth the exact outcomes (D82) bring the classic search to an unverified Raiders witness in 2,500 nodes.
     const input = JSON.parse(readFileSync(fileURLToPath(new URL('../fixtures/nfl/2026-week12.input.json', import.meta.url)), 'utf8')) as StandingsInput;
     const { idx, baseline, rules } = prepareSeason(input);
     const id = (ab: string) => idx.teamIndex.get(`nfl-${ab}`)!;
@@ -562,9 +600,9 @@ describe('exact clinch search', () => {
         const g = idx.teamGames[id(home!)]!.find((x) => s.result[x] === 0 && idx.away[x] === id(away!))!;
         s.apply(g, winner === 'tie' ? TIE : winner === home ? HOME_WIN : AWAY_WIN);
       }
-      const classic = exactSearch(idx, s, rules, id(team), 'top_seed', 'eliminated', { maxNodes: 20_000, fallback: false });
+      const classic = exactSearch(idx, s, rules, id(team), 'top_seed', 'eliminated', { maxNodes: 20_000, fallback: false, refineDepth: 64 });
       expect(classic.found, `${team}: the classic search alone`).toBe(null);
-      const r = exactSearch(idx, s, rules, id(team), 'top_seed', 'eliminated', { maxNodes: 20_000, witness: true });
+      const r = exactSearch(idx, s, rules, id(team), 'top_seed', 'eliminated', { maxNodes: 20_000, witness: true, refineDepth: 64 });
       expect(r.found, `${team} top seed`).toBe(reachable);
       expect(r.byFallback, `${team}: by the status-first search`).toBe(true);
       if (reachable) {
@@ -650,6 +688,31 @@ describe('strength of victory with games pending', () => {
     const decided: number[][] = [];
     strengthOfVictory.apply!([e1!, n1!], context(false, decided));
     expect(decided).toEqual([[e1, n1]]);
+  });
+
+  it('offers the outcomes the game allows, with what each needs, when the search chooses them (D82)', () => {
+    // e1 can come out ahead alone or level with n1, never behind it; level needs xn1 to win.
+    const offered: number[][][] = [];
+    let asked: OpenStep | undefined;
+    const projection: Projection = {
+      open: true,
+      irrelevant: () => false,
+      refine: (_, step) => {
+        asked = step;
+        return false;
+      },
+      chooseSet: (sets) => {
+        offered.push(sets);
+        return sets.findIndex((set) => set.length === 2);
+      },
+    };
+    expect(strengthOfVictory.apply!([e1!, n1!], { ...context(false, []), projection })).toEqual([e1, n1]);
+    expect(offered).toEqual([[[e1], [e1, n1]]]);
+    const [level, ...rest] = asked!.conditionsForSet!(1);
+    expect(rest).toEqual([]);
+    expect(level!.games).toEqual([pending]);
+    // Met by xn1's home win (2 points), not by a tie or a loss.
+    expect([0, 1, 2].map((x) => level!.coef[0]! * x >= level!.rhs)).toEqual([false, false, true]);
   });
 
   it('decides once the game is played', () => {

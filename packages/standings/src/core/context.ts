@@ -52,6 +52,19 @@ export interface Projection {
    * `start` plus `weight[o]` times the points club o still takes, summed over clubs, at least 0 for each comparison.
    */
   chose?(comparisons: { weight: Int32Array; start: number }[]): void;
+  /**
+   * Exact outcomes of a step left open by games (strength of victory or schedule): `sets` are the sets of clubs that
+   * can come out best together (level with each other, strictly ahead of every other club in the tie). Returns the
+   * index of the one this run takes; the search runs every one. Without it the resolver picks one club.
+   */
+  chooseSet?(sets: number[][], clubs: readonly number[]): number;
+  /** With `chooseSet`: a step's analysis kept per leaf (the state and the clubs fix it); the search clears it when the state changes. */
+  cache?: Map<string, unknown>;
+  /**
+   * With `chooseSet`: what this run's chosen outcomes already say about two clubs at a step, keyed `step|a|b`: 0 level,
+   * 1 a ahead of b, -1 b ahead. The search clears it before each run.
+   */
+  relations?: Map<string, number>;
 }
 
 /** Thrown under a `Projection` when a step needs a club's final conference points and the search hasn't fixed them. */
@@ -73,6 +86,8 @@ export interface LinearCondition {
 export interface OpenStep {
   /** What `winner` coming out of the step best needs: at least level there with every other club in the tie. */
   conditionsFor(winner: number): LinearCondition[];
+  /** What outcome `sets[index]` of `chooseSet` needs: its clubs level, each at least 1 ahead of every other club. */
+  conditionsForSet?(index: number): LinearCondition[];
 }
 
 /** Thrown by a step under a `Projection` when its answer depends on undecided games; the search branches on one. */

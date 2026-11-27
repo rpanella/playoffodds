@@ -7,8 +7,9 @@ import highsLoader from 'highs';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { CLINCH_METHOD, computeClinch, computeStandings, prepareSeason, replayClinches, reproveClaims, weekOf, type FirstClinch, type GameInput, type IntegerSolver, type StandingsInput } from '../src';
 import { buildProblem, CLINCH_TARGETS, goal, type ClinchProblem, type ClinchQuestion, type ClinchTarget } from '../src/clinch/problem';
+import { exactSearch } from '../src/clinch/exact';
 import { branchAndBound, bruteForce, integerProgram, stayBelowTight, type LpSolver } from '../src/clinch/solvers';
-import { divisionalSeason, randomSeason, rng } from './helpers';
+import { divisionalSeason, levelSeason, randomSeason, rng } from './helpers';
 
 let highs: LpSolver;
 beforeAll(async () => {
@@ -216,6 +217,31 @@ describe('clinch searches', () => {
     }
     expect(carried).toBeGreaterThan(0);
     expect(carried).toBeLessThan(2 * teams.length);
+  });
+
+  it('marks the division eliminations the leaf integer program proved, and the top-seed eliminations they imply (D82)', () => {
+    // From Codex's D82 review: n1, sure of a playoff spot, is out of its division by the integer program at a leaf of
+    // the search. Before, only the playoff elimination's mark reached the division, as the main program doesn't answer
+    // division questions; the search alone confirms the claim.
+    const input = levelSeason(47, 5);
+    const out = computeClinch(input, { destiny: false, solver: highs as unknown as IntegerSolver, maxNodes: 100_000 });
+    const of = (target: string) => out.statuses.find((x) => x.team === 'n1' && x.target === target)!;
+    expect(of('playoffs').status).toBe('clinched');
+    expect(of('division')).toMatchObject({ status: 'eliminated', by_solver: true });
+    expect(of('top_seed')).toMatchObject({ status: 'eliminated', by_solver: true });
+    expect(reproveClaims(input, [{ team: 'n1', target: 'division', question: 'eliminated' }]).results[0]!.answer).toBe('confirmed');
+  });
+
+  it('leaves the leaf integer program out of "controls its own destiny" (D82)', () => {
+    // From Codex's D82 review: a destiny answer carries no solver mark for the background proof to find, so the
+    // program doesn't answer one (as the main program doesn't). Here it would have settled e1's playoff spot winning
+    // out; the search alone does (every completion with e1 winning out puts it in, Codex's exhaustive check found).
+    const input = levelSeason(72, 6);
+    const { idx, baseline, rules } = prepareSeason(input);
+    const e1 = idx.teamIndex.get('e1')!;
+    const r = exactSearch(idx, baseline, rules, e1, 'playoffs', 'clinched', { winsOut: true, solver: highs as unknown as IntegerSolver, maxNodes: 100_000 });
+    expect(r.found).toBe(false);
+    expect(r.solver).toBeUndefined();
   });
 
   it('claims nothing once the run is out of time', () => {

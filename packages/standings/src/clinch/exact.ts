@@ -29,7 +29,7 @@ import { SeasonState, type SeasonIndex } from '../core/season';
 import { seedingContext } from '../core/seeding';
 import { AWAY_WIN, HOME_WIN, TIE, UNPLAYED, type Outcome } from '../types';
 import { meetConditions } from './linear';
-import { clinchModel, eliminationModel, solveModel, type IntegerSolver } from './milp';
+import { clinchModel, eliminationModel, solveModel, solveTernary, type IntegerSolver } from './milp';
 import { buildProblem, type ClinchQuestion, type ClinchTarget } from './problem';
 import { branchAndBound, stayBelowTight } from './solvers';
 
@@ -96,6 +96,8 @@ export interface ExactResult {
 }
 
 const TIMEOUT = Symbol('timeout');
+/** Seconds the leaf integer program (D82) may take for one way's conditions; they take 5 to 10 ms when it's needed. */
+const LEAF_SECONDS = 1;
 /** The most clubs of one division level with the team that ties are settled among (sets grow as 2^n). */
 const MAX_SETTLED_LEVEL = 8;
 /** A rival's places against the team in the status-first search, as bits of a mask: above, level, below. */
@@ -588,6 +590,46 @@ export function exactSearch(
   // that, an undecided one is the search's choice. Each level can triple the work.
   const refineDepth = opts.refineDepth ?? 3;
   let refined = 0;
+  // A way through open strength-of-victory/schedule steps is a chain of exact outcomes (D82): whole-number conditions
+  // on the open games, some of them equalities. When the multiplier bound can't decide them (feasible in fractions,
+  // perhaps not in whole numbers), a small integer program at the leaf does: only for the questions whose solver
+  // answers are marked and re-proved (not `allTies`, nor `winsOut`, whose destiny answers carry no mark), and its
+  // "no solution" marks the answer as the solver's.
+  const leafSolver = !opts.allTies && !opts.winsOut ? opts.solver : undefined;
+  let leafBySolver = false; // some way was ruled out by the solver alone
+  // Results of the open games meeting every condition, by the integer program.
+  const solveConditions = (conditions: readonly LinearCondition[]): 'infeasible' | Map<number, Outcome> | null => {
+    const column = new Map<number, number>();
+    const games: number[] = [];
+    const rows = conditions.map((c) => {
+      const coef = new Map<number, number>();
+      c.games.forEach((g, t) => {
+        if (!column.has(g)) {
+          column.set(g, games.length);
+          games.push(g);
+        }
+        const v = column.get(g)!;
+        coef.set(v, (coef.get(v) ?? 0) + c.coef[t]!);
+      });
+      return { coef, min: c.rhs };
+    });
+    if (games.length === 0) return null;
+    const x = solveTernary(leafSolver!, games.length, rows, Math.min(LEAF_SECONDS, Math.max(0.02, (deadline - performance.now()) / 1000)));
+    if (x === null || x === 'infeasible') return x;
+    return new Map(games.map((g, v): [number, Outcome] => [g, x[v] === 2 ? HOME_WIN : x[v] === 0 ? AWAY_WIN : TIE]));
+  };
+  // The outcome set a run takes at an open step (`Projection.chooseSet`), set by each caller for its runs.
+  let chooseSetImpl: (sets: number[][], clubs: readonly number[]) => number = () => 0;
+  // For the division and the top seed, the team is in at most the ties that decide them (its division's title, then
+  // the seeding of division winners), each picking one club: an outcome that leaves it out of one settles the run.
+  const TEAM_OUT = Symbol('team out');
+  const teamOutEnds = target !== 'playoffs';
+  // The order a run tries a step's outcome sets in: where the team is first, the team alone, then sets with it.
+  const setOrder = (sets: number[][]): number[] => {
+    const teamFirst = make !== !!opts.allTies;
+    const score = (set: number[]) => (set.includes(team) ? (set.length === 1 ? 2 : 1) : 0);
+    return sets.map((_, k) => k).sort((x, y) => (teamFirst ? score(sets[y]!) - score(sets[x]!) : score(sets[x]!) - score(sets[y]!)) || x - y);
+  };
   // A restart's node limit (below): past it the attempt gives up and the next begins.
   const RESTART = Symbol('restart');
   let attemptLimit = Infinity;
@@ -820,17 +862,14 @@ export function exactSearch(
         askedStep = step;
         return false;
       },
+      chooseSet: (sets, clubs) => chooseSetImpl(sets, clubs),
+      relations: new Map<string, number>(),
+      cache: new Map<string, unknown>(),
     };
-    // The team last when looking for a miss, first when looking for a make; the reverse when every way must hold.
-    const orderOf = (clubs: readonly number[]) => {
-      const ordered = [...clubs].sort((x, y) => (x === team ? 1 : 0) - (y === team ? 1 : 0));
-      if (make !== !!opts.allTies) ordered.reverse();
-      return ordered;
-    };
-
-    // Plays results meeting a hit's conditions and runs the procedure again with the same picks, up to 4 times while
-    // it still picks on open games (a later step can ask for others). True when a pick-free hit turns up: a witness.
-    const realize = (first: Map<number, Outcome>, picks: readonly number[]): { found: boolean; lean?: Map<number, number> } => {
+    // Plays results meeting a hit's conditions and runs the procedure every way again, up to 4 times while the only
+    // hits still choose at open steps (a later step can ask for other games). True when a hit without such a choice
+    // turns up: a witness.
+    const realizeAll = (first: Map<number, Outcome>): { found: boolean; lean?: Map<number, number> } => {
       const played: number[] = [];
       try {
         let results = first;
@@ -840,33 +879,49 @@ export function exactSearch(
             play(g, outcome);
             played.push(g);
           }
-          let depth = 0;
-          const next: LinearCondition[] = [];
-          let picked = false;
-          const resolver: TieResolver = {
-            decide(clubs, reason) {
-              const ordered = orderOf(clubs);
-              const winner = ordered[picks[depth] !== undefined && picks[depth]! < ordered.length ? picks[depth]! : 0]!;
-              depth++;
-              if (reason === 'open_games') {
-                picked = true;
-                next.push(...(askedStep?.conditionsFor(winner) ?? []));
-              }
-              return winner;
-            },
-          };
-          let hit: boolean;
-          try {
-            hit = teamReaches(s, rules, resolver, team, target, projection) === make;
-          } catch (e) {
-            if (e instanceof NeedGames) return { found: false };
-            throw e;
+          projection.cache?.clear();
+          const ch: { pick: number; arity: number }[] = [];
+          let next: LinearCondition[] | null = null;
+          for (;;) {
+            check();
+            let d = 0;
+            let picked = false;
+            const conds: LinearCondition[] = [];
+            const resolver: TieResolver = {
+              decide(clubs) {
+                const ordered = orderOf(clubs);
+                if (d === ch.length) ch.push({ pick: 0, arity: ordered.length });
+                return ordered[ch[d++]!.pick]!;
+              },
+            };
+            chooseSetImpl = (sets, clubs) => {
+              const order = setOrder(sets);
+              if (d === ch.length) ch.push({ pick: 0, arity: sets.length });
+              const index = order[ch[d++]!.pick]!;
+              picked = true;
+              conds.push(...(askedStep?.conditionsForSet?.(index) ?? []));
+              if (teamOutEnds && clubs.includes(team) && !sets[index]!.includes(team)) throw TEAM_OUT;
+              return index;
+            };
+            let hit = false;
+            try {
+              projection.relations?.clear();
+              hit = teamReaches(s, rules, resolver, team, target, projection) === make;
+            } catch (e) {
+              if (e === TEAM_OUT) hit = !make;
+              else if (!(e instanceof NeedGames)) throw e;
+            }
+            if (hit && !picked) {
+              capture();
+              return { found: true };
+            }
+            if (hit && next === null) next = conds;
+            ch.length = d;
+            while (ch.length > 0 && ch.at(-1)!.pick === ch.at(-1)!.arity - 1) ch.pop();
+            if (ch.length === 0) break;
+            ch.at(-1)!.pick++;
           }
-          if (!picked) {
-            if (hit) capture();
-            return { found: hit };
-          }
-          if (next.length === 0 || round === 4) return { found: false };
+          if (next === null || next.length === 0 || round === 4) return { found: false };
           const answer = meetConditions(next);
           if (answer.feasible === false) return { found: false };
           if (answer.feasible === null) return { found: false, lean: answer.lean };
@@ -874,7 +929,14 @@ export function exactSearch(
         }
       } finally {
         for (const g of played.reverse()) undo(g);
+        projection.cache?.clear();
       }
+    };
+    // The team last when looking for a miss, first when looking for a make; the reverse when every way must hold.
+    const orderOf = (clubs: readonly number[]) => {
+      const ordered = [...clubs].sort((x, y) => (x === team ? 1 : 0) - (y === team ? 1 : 0));
+      if (make !== !!opts.allTies) ordered.reverse();
+      return ordered;
     };
 
     const choices: { pick: number; arity: number }[] = [];
@@ -897,14 +959,25 @@ export function exactSearch(
           return winner;
         },
       };
+      chooseSetImpl = (sets, clubs) => {
+        const order = setOrder(sets);
+        if (depth === choices.length) choices.push({ pick: 0, arity: order.length });
+        const index = order[choices[depth++]!.pick]!;
+        openChoice ??= asked;
+        conditions.push(...(askedStep?.conditionsForSet?.(index) ?? []));
+        if (teamOutEnds && clubs.includes(team) && !sets[index]!.includes(team)) throw TEAM_OUT;
+        return index;
+      };
       let hit = false;
       let pending: readonly number[] | null = null;
       try {
+        projection.relations?.clear();
         hit = teamReaches(s, rules, resolver, team, target, projection) === make;
       } catch (e) {
+        if (e === TEAM_OUT) hit = !make;
         // A tied club with games still open: can't happen when every club that can be level is decided.
-        if (!(e instanceof NeedGames)) throw e;
-        pending = e.games;
+        else if (!(e instanceof NeedGames)) throw e;
+        else pending = e.games;
       }
       // Whether no results of the open games could make this way's picks, proved exactly.
       const impossible = () => {
@@ -919,10 +992,17 @@ export function exactSearch(
         }
         if (hit && useConditions) {
           const answer = meetConditions(conditions);
+          const byProgram = answer.feasible === null && leafSolver ? solveConditions(conditions) : null;
           if (answer.feasible === false) {
             conditionsSettled.impossible++;
+          } else if (byProgram === 'infeasible') {
+            conditionsSettled.impossible++;
+            leafBySolver = true;
+          } else if (byProgram !== null && realizeAll(byProgram).found) {
+            conditionsSettled.realized++;
+            return true;
           } else {
-            const tried = answer.feasible ? realize(answer.results, choices.slice(0, depth).map((c) => c.pick)) : { found: false, lean: answer.lean };
+            const tried = answer.feasible ? realizeAll(answer.results) : { found: false, lean: answer.lean };
             if (tried.found) {
               conditionsSettled.realized++;
               return true;
@@ -1614,6 +1694,65 @@ export function exactSearch(
       return 'unknown';
     };
 
+    // The same question by the leaf integer program (D82): a result for every open game, every club node within its
+    // points (the flow's rows), every comparison at least 0. A solution is played, checked against the places it must
+    // give, and judged; "no solution" (presolve on and off) rules the way out, as the solver's answer.
+    const solveComparisons = (comparisons: Comparison[], judgeIt: boolean): 'witness' | 'impossible' | 'unknown' => {
+      if (!filter() || !feasible()) throw new Error('the flow was lost at a leaf');
+      const rows: { coef: Map<number, number>; min: number }[] = [];
+      for (let c = 0; c < 2 * n; c++) {
+        const gs = fGames[c]!;
+        if (gs.length === 0 || (needLo[c] === 0 && needHi[c]! >= 2 * gs.length)) continue;
+        const coef = new Map<number, number>();
+        let away = 0;
+        for (const k of gs) {
+          if (homeOf(k) === c) coef.set(k, (coef.get(k) ?? 0) + 1);
+          else {
+            coef.set(k, (coef.get(k) ?? 0) - 1);
+            away += 2;
+          }
+        }
+        if (needLo[c]! > 0) rows.push({ coef, min: needLo[c]! - away });
+        if (needHi[c]! < 2 * gs.length) rows.push({ coef: new Map([...coef].map(([k, v]) => [k, -v])), min: away - needHi[c]! });
+      }
+      for (const cmp of comparisons) {
+        const coef = new Map<number, number>();
+        let constant = cmp.start;
+        for (let k = 0; k < fCount; k++) {
+          const g = fOpen[k]!;
+          const hw = cmp.weight[idx.home[g]!]!;
+          const aw = cmp.weight[idx.away[g]!]!;
+          constant += 2 * aw;
+          if (hw !== aw) coef.set(k, hw - aw);
+        }
+        rows.push({ coef, min: -constant });
+      }
+      const x = solveTernary(leafSolver!, fCount, rows, Math.min(LEAF_SECONDS, Math.max(0.02, (deadline - performance.now()) / 1000)));
+      if (x === 'infeasible') return 'impossible';
+      if (x === null || !judgeIt) return 'unknown';
+      const filled: [number, Outcome][] = [];
+      for (let k = 0; k < fCount; k++) filled.push([fOpen[k]!, x[k] === 2 ? HOME_WIN : x[k] === 1 ? TIE : AWAY_WIN]);
+      const savedA = Uint8Array.from(allowed);
+      const savedC = Int32Array.from(allowedConf);
+      for (const [g, o] of filled) play(g, o);
+      concrete = true;
+      try {
+        // Every rival where its place puts it, and a fixed conference total as fixed, in whole numbers.
+        for (const i of rivals) {
+          const pts = s.pctNum(i);
+          const place = levelPts[i]! >= 0 && pts === levelPts[i] ? ST_L : pts >= aboveMin[i]! ? ST_A : ST_B;
+          if (allowed[i] !== place) return 'unknown';
+          if (place === ST_L && allowedConf[i]! >= 0 && 2 * s.cw[i]! + s.ct[i]! !== allowedConf[i]) return 'unknown';
+        }
+        return judgeStatus() ? 'witness' : 'unknown';
+      } finally {
+        concrete = false;
+        for (const [g] of filled) undo(g);
+        allowed.set(savedA);
+        allowedConf.set(savedC);
+      }
+    };
+
     // Every rival has one place: run the procedure for every way the unknowable steps go, as `judge` does, with clubs
     // grouped by place. A step that reads an open game of the clubs it compares asks for it, and a way that asks can't
     // be judged until the search branches on that game; likewise a level club's conference record until the search
@@ -1641,6 +1780,9 @@ export function exactSearch(
         },
         lazy: true,
         side: (c: number) => (!isRival[c] ? 0 : allowed[c] === ST_A ? 1 : allowed[c] === ST_B ? -1 : 0),
+        chooseSet: (sets, clubs) => chooseSetImpl(sets, clubs),
+        relations: new Map<string, number>(),
+        cache: new Map<string, unknown>(),
         ...(!concrete
           ? {
               confPoints: (c: number) => {
@@ -1681,12 +1823,23 @@ export function exactSearch(
             return winner;
           },
         };
+        chooseSetImpl = (sets, clubs) => {
+          const order = setOrder(sets);
+          if (depth === choices.length) choices.push({ pick: 0, arity: order.length });
+          const index = order[choices[depth++]!.pick]!;
+          openChoice ??= asked;
+          conditions.push(...(askedStep?.conditionsForSet?.(index) ?? []));
+          if (teamOutEnds && clubs.includes(team) && !sets[index]!.includes(team)) throw TEAM_OUT;
+          return index;
+        };
         let hit = false;
         let pending: readonly number[] | null = null;
         try {
+          projection.relations?.clear();
           hit = teamReaches(s, rules, resolver, team, target, projection) === make;
         } catch (e) {
-          if (e instanceof NeedConf) {
+          if (e === TEAM_OUT) hit = !make;
+          else if (e instanceof NeedConf) {
             pending = [];
             if (need === null) needConf = e.club;
           } else {
@@ -1707,6 +1860,10 @@ export function exactSearch(
           }
           if (rests === 'unknown' && runAim.length > 0) {
             rests = realiseExact(runAim, !opts.allTies && hit);
+            if (rests === 'unknown' && leafSolver && !concrete) {
+              rests = solveComparisons(runAim, hit);
+              if (rests === 'impossible') leafBySolver = true;
+            }
             if (rests === 'impossible') conditionsSettled.impossible++;
             else if (rests === 'witness') conditionsSettled.realized++;
           }
@@ -2010,7 +2167,7 @@ export function exactSearch(
       needs,
       conditions: conditionsSettled,
       ...(found ? { witness, unverified } : {}),
-      ...(solverAnswer !== undefined && found === (solverAnswer === 'candidate') ? { solver: solverAnswer } : {}),
+      ...(solverAnswer !== undefined && found === (solverAnswer === 'candidate') ? { solver: solverAnswer } : found === false && leafBySolver ? { solver: 'infeasible' as const } : {}),
       ...(byFallback ? { byFallback: true } : {}),
     };
   } catch (e) {

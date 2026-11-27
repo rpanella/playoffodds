@@ -196,3 +196,52 @@ export function divisionalSeason(seed: number, extra: number, unplayed: number, 
   }
   return { league: 'nfl', season: 2026, teams, games: kept };
 }
+
+/**
+ * A random season built so ties reach strength of victory and schedule with games open (D82): AFC clubs play 3 to 5
+ * games each, nearly all against NFC clubs (a narrow pool of them on some seeds, so AFC clubs share the opponents they
+ * beat), and `open` games stay open, mostly among NFC clubs. Records come out level in bunches, with little
+ * head-to-head, conference record or common games to separate them, so ties go to the steps the open games still move.
+ */
+export function levelSeason(seed: number, open = 7 + (seed % 2)): StandingsInput {
+  const r = rng(424242 + seed * 7919);
+  const teams = fullTeams();
+  const ids = teams.map((t) => t.id);
+  const afc = ids.filter((id) => !id.startsWith('x'));
+  const nfc = ids.filter((id) => id.startsWith('x'));
+  const pickOf = (pool: string[]) => pool[Math.floor(r() * pool.length)]!;
+  const games: GameInput[] = [];
+  const add = (a: string, b: string) => {
+    const [home, away] = r() < 0.5 ? [a, b] : [b, a];
+    games.push({ id: `g${games.length}`, season_type: 'regular', home, away, status: 'final', home_score: 0, away_score: 0 });
+  };
+  const pool = seed % 3 === 0 ? nfc.slice(0, 6) : seed % 3 === 1 ? nfc.slice(0, 10) : nfc;
+  const perClub = 3 + (seed % 3);
+  for (const club of afc) for (let k = 0; k < perClub; k++) add(club, pickOf(pool));
+  for (let k = 0; k < seed % 4; k++) {
+    const a = pickOf(afc);
+    const b = pickOf(afc);
+    if (a !== b) add(a, b);
+  }
+  for (let k = 0; k < 14; k++) {
+    const a = pickOf(pool);
+    const b = pickOf(nfc);
+    if (a !== b) add(a, b);
+  }
+  const tieRate = seed % 5 === 0 ? 0.12 : 0.03;
+  for (const g of games) {
+    const u = r();
+    [g.home_score, g.away_score] = u < tieRate ? [17, 17] : u < tieRate + (1 - tieRate) / 2 ? [24, 17] : [17, 24];
+  }
+  const isAfc = (g: GameInput) => afc.includes(g.home) || afc.includes(g.away);
+  const among = games.filter((g) => !isAfc(g));
+  const withAfc = games.filter(isAfc);
+  for (let k = 0; k < open; k++) {
+    const from = r() < 0.7 && among.length > 0 ? among : withAfc;
+    const g = from.splice(Math.floor(r() * from.length), 1)[0]!;
+    g.status = 'scheduled';
+    delete g.home_score;
+    delete g.away_score;
+  }
+  return { league: 'nfl', season: 2026, teams, games };
+}
