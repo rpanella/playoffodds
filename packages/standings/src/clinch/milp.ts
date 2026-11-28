@@ -13,7 +13,9 @@
 // when all were level at head-to-head, three clubs of the team's division going to division record, and three-club
 // seeding ties at common games, and relaxes the third club's sweep by its open games instead of leaving it out.
 // Those rows make the program two or three times the size and its solves slower, and they settle few cases, so the
-// search asks without them first (`full` false) and with them only when that one's candidate fails.
+// search asks without them first (`full` false) and with them only when that one's candidate fails. Its round 6 (D83)
+// asks the smaller program, too, for the third club's sweep relaxed by its open games, and carries three or more clubs
+// of the team's division, level at head-to-head and division record, on to common games.
 //
 // The solver (HiGHS) is passed in: the package doesn't depend on one, and without it nothing here runs. Its "no
 // solution" is trusted only when it says so with presolve on and with presolve off (owner, 2026-11-24).
@@ -650,7 +652,7 @@ export function eliminationModel(idx: SeasonIndex, base: SeasonState, rules: Rul
           // swept, so the tie reaches conference record and i has at most the team's.
           for (const z of seeded) {
             if (idx.divOf[z] === d || beatOnly(team, z)) continue;
-            if (s.h2hW[z * n + i]! > 0 || (!full && openBetween(z, i))) continue;
+            if (s.h2hW[z * n + i]! > 0) continue;
             const zWinsI: Linear = new Map();
             for (const g of idx.teamGames[z]!) {
               if (s.result[g] !== UNPLAYED) continue;
@@ -889,6 +891,45 @@ export function eliminationModel(idx: SeasonIndex, base: SeasonState, rules: Rul
                 dt * dDenR - dr * dDenT + bigD * others.length,
               ),
             );
+            // And level at division record too (anyDivDrop 0; in an active set with anyDrop 0 it is 1 exactly when
+            // the team is strictly ahead of some club there, and otherwise free), they go on to common games, over
+            // the opponents all of them played: r has at most the team's (D83).
+            if (divCommonThird) {
+              const opponents = set.map((x) => oppSet(x));
+              const commonAll = new Set([...opponents[0]!].filter((o) => opponents.every((ops) => ops.has(o))));
+              const ct = commonRec(team, commonAll);
+              const cr = commonRec(r, commonAll);
+              if (set.every((x) => commonRec(x, commonAll).den > 0)) {
+                const anyDivDrop = `ownadd_${mask}`;
+                if (!binaries.has(anyDivDrop)) {
+                  binary(anyDivDrop);
+                  let sumMax = 0;
+                  let sumRhs = 0;
+                  const sumOpen: Linear = new Map();
+                  for (const q of others) {
+                    const dDenQ = 2 * divAll(q);
+                    const dq = 2 * s.dw[q]! + s.dt[q]!;
+                    sumMax += dDenT * dDenQ;
+                    add(sumOpen, divPoints.get(q)!, -dDenT);
+                    sumRhs += dq * dDenT - dt * dDenQ;
+                  }
+                  const bigS = sumMax + 10;
+                  rows.push(row(`${anyDivDrop}_hi`, sum(sumOpen, term(anyDivDrop, -bigS)), '<=', sumRhs));
+                  rows.push(
+                    row(`${anyDivDrop}_lo`, sum(sumOpen, term(anyDivDrop, -1), term(anyDrop, bigS), add(new Map(), active, -bigS)), '>=', sumRhs - bigS * others.length),
+                  );
+                }
+                const bigC = cr.den * ct.den + 10;
+                rows.push(
+                  row(
+                    `owncm_${mask}_${r}`,
+                    sum(add(new Map(), cr.open, ct.den), add(new Map(), ct.open, -cr.den), term(anyDrop, -bigC), term(anyDivDrop, -bigC), add(new Map(), active, bigC)),
+                    '<=',
+                    ct.base * cr.den - cr.base * ct.den + bigC * others.length,
+                  ),
+                );
+              }
+            }
           }
         }
       }
@@ -956,7 +997,7 @@ export function eliminationModel(idx: SeasonIndex, base: SeasonState, rules: Rul
         if (s.h2hW[team * n + i]! > 0) {
           for (const z of pooled) {
             if (idx.divOf[z] === d || beatOnly(team, z)) continue;
-            if (s.h2hW[z * n + i]! > 0 || (!full && openBetween(z, i))) continue;
+            if (s.h2hW[z * n + i]! > 0) continue;
             const zWinsI: Linear = new Map();
             for (const g of idx.teamGames[z]!) {
               if (s.result[g] !== UNPLAYED) continue;
@@ -1714,14 +1755,21 @@ export function clinchModel(idx: SeasonIndex, base: SeasonState, rules: RulesMod
 }
 
 /**
- * Solves the model within `seconds` in all: `infeasible` only when HiGHS says so with presolve on and with it off;
- * the open games' results of a solution; or null (time ran out, an error, or the two disagree).
+ * Solves the model: `infeasible` only when HiGHS says so with presolve on and with it off; the open games' results of a
+ * solution; or null (time ran out, an error, or the two disagree). The two solves share `seconds`; with `verify`, once
+ * presolve on has said infeasible, the solve with it off may run on to `verify.seconds` from then, but never past
+ * `verify.until` (an absolute `performance.now()` time) unless its share of `seconds` already does (D83: it can take as
+ * long as the first, and the share left it too little).
  */
-export function solveModel(solver: IntegerSolver, model: { lp: string; games: number[] }, seconds: number): 'infeasible' | Outcome[] | null {
-  // The two solves share the time.
+export function solveModel(
+  solver: IntegerSolver,
+  model: { lp: string; games: number[] },
+  seconds: number,
+  verify?: { seconds: number; until: number },
+): 'infeasible' | Outcome[] | null {
   const end = performance.now() + seconds * 1000;
-  const run = (presolve: 'on' | 'off') => {
-    const left = (end - performance.now()) / 1000;
+  const run = (presolve: 'on' | 'off', until: number) => {
+    const left = (until - performance.now()) / 1000;
     if (left < 0.01) return null;
     try {
       return solver.solve(model.lp, { time_limit: left, output_flag: false, presolve });
@@ -1729,11 +1777,12 @@ export function solveModel(solver: IntegerSolver, model: { lp: string; games: nu
       return null;
     }
   };
-  const first = run('on');
+  const first = run('on', end);
   if (!first) return null;
   if (first.Status === 'Optimal' && first.Columns) {
     return model.games.map((_, k) => ((first.Columns![`h${k}`]?.Primal ?? 0) > 0.5 ? HOME_WIN : (first.Columns![`a${k}`]?.Primal ?? 0) > 0.5 ? AWAY_WIN : TIE));
   }
   if (first.Status !== 'Infeasible') return null;
-  return run('off')?.Status === 'Infeasible' ? 'infeasible' : null;
+  const until = verify ? Math.max(end, Math.min(verify.until, performance.now() + verify.seconds * 1000)) : end;
+  return run('off', until)?.Status === 'Infeasible' ? 'infeasible' : null;
 }

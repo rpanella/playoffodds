@@ -6,10 +6,10 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import highsLoader from 'highs';
-import { beforeAll, describe, expect, it } from 'vitest';
-import { computeClinch, computeStandings, prepareSeason, SeasonState, type RulesModule, type SeasonIndex, type StandingsInput } from '../src';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
+import { computeClinch, computeStandings, prepareSeason, SeasonState, weekOf, type RulesModule, type SeasonIndex, type StandingsInput } from '../src';
 import { exactSearch } from '../src/clinch/exact';
-import { clinchModel, eliminationModel, type IntegerSolver } from '../src/clinch/milp';
+import { clinchModel, eliminationModel, solveModel, type IntegerSolver } from '../src/clinch/milp';
 import { buildProblem, CLINCH_TARGETS, type ClinchTarget } from '../src/clinch/problem';
 import { branchAndBound } from '../src/clinch/solvers';
 import { NeedGames, type OpenStep, type Projection, type TieContext, type TieResolver } from '../src/core/context';
@@ -349,11 +349,16 @@ describe('exact clinch search', () => {
     matchesOracle(input(), name);
   });
 
-  it('keeps every real completion feasible in both integer programs (D79)', () => {
+  it('keeps every real completion feasible in the integer programs (D79, D83)', () => {
     // A row that rules out a real completion is wrong even where another completion hides it from the answer. For
     // completions in which an AFC team reaches a target winning out (or misses it losing out), every way the unknowable
     // steps could go, the program with its open games set to them must have a solution. Seasons where a version of
-    // D79's own-division row without its guard failed this, and the D78 regression seasons.
+    // D79's own-division row without its guard failed this, the D78 regression seasons, and three built for D83's rows
+    // (random seasons almost never reach them), each failed by a version with one guard dropped.
+    const filler = ['e3<xe1', 'e4<xe2', 's4<xs1', 'w1<xw1', 'w2<xw2', 'w3<xw3', 'w4<xw4'];
+    // Four North clubs well above the East's, the division winner and every wild card: an East club gets in only by
+    // winning the East.
+    const north = ['n1', 'n2', 'n3', 'n4'].flatMap((c, i) => ['xe', 'xn', 'xs', 'xw'].flatMap((d) => [1, 2].map((k) => `${c}>${d}${((k + i) % 4) + 1}`)));
     let checked = 0;
     const seasons = [
       divisionalSeason(90023, 10, 7, 0.02, 0),
@@ -361,6 +366,30 @@ describe('exact clinch search', () => {
       divisionalSeason(90014, 8, 7, 0.02, 0),
       divisionalSeason(70067, 10, 7, 0.15, 0),
       randomSeason(3056, 4, 5, 4, 0.15),
+      // e1, n1 and s1 win their divisions at 3-2 when s1 beats n1: n1 has lost to both and drops out, and e1 is ahead of
+      // s1 at conference record, though n1's is better than e1's. The smaller program left the third club's row out
+      // while s1 and n1 had a game to play; a version asking it without the relaxation by that game ruled e1 out.
+      fullScenario([
+        'e1>n1', 'e2>e1', 'e1>xe1', 'e1>xe2', 'e1<xe3', 'n1>n2', 'n1>n3', 'n1>n4', '?s1>n1', 's2>s1', 's3>s1', 's1>xs1', 's1>xs2',
+        'e2<xe4', 'e2<xn1', 'e2<xn2', 's2<xs3', 's2<xs4', 's3<xw1', 's3<xw2', ...filler,
+      ]),
+      // e1, e2 and e3 at 6-5, level at head-to-head; e3 drops out at division record and e1 beats e2 in the restart on
+      // the games they have in common, though e2 is ahead over the two opponents all three played. A version carrying
+      // the three to common games whether or not one dropped out at division record ruled e1 out.
+      fullScenario([
+        'e1>e2', 'e2>e1', 'e1>e3', 'e3>e1', 'e2>e3', 'e3>e2', 'e1>e4', 'e4>e1', 'e2>e4', 'e4>e2', 'e4>e3', 'e3<e4',
+        'e1<w1', 'e2>w1', 'e3>w1', 'e1>s1', 'e1>s2', 'e2<s1', 'e2<s2', 'e2>n1', 'e2>n2', 'e1>n3', 'e1<n4',
+        'e3>xn1', 'e3>xn2', 'e3>xn3', 'e3<xn4', 'e4<xe1', 'e4<xe2', 'e4<xe3', 'e4<xe4', 'e4<xs1',
+        '?w3>w4', 's3<xs1', 's4<xs2', 'w2<xw2', ...north,
+      ]),
+      // e1, e2 and e3 at 4-4, level at head-to-head and division record; e1 is first at common games over e4 and w1, the
+      // opponents all three played. A version counting the opponents of only the two compared (e3 among them for e1 and
+      // e2) ruled e1 out.
+      fullScenario([
+        'e1>e2', 'e2<e1', 'e2>e3', 'e3<e2', 'e3>e1', 'e1<e3', 'e1>e4', 'e4>e1', 'e2>e4', 'e4>e2', 'e3>e4', 'e4>e3',
+        'e1>w1', 'e2<w1', 'e3<w1', 'e2>n1', 'e3>n2', 'e1<n3', 'e4<xe1', 'e4<xe2',
+        '?w3>w4', 's1<xs1', 's2<xs2', 's3<xs3', 's4<xs4', 'w2<xw2', ...north,
+      ]),
     ];
     for (const input of seasons) {
       const { idx, baseline, rules } = prepareSeason(input);
@@ -422,15 +451,21 @@ describe('exact clinch search', () => {
       for (const [key, list] of samples) {
         const [t, target, question] = key.split('|') as [string, ClinchTarget, string];
         const team = Number(t);
-        const model = question === 'make' ? eliminationModel(idx, baseline, rules, team, target) : clinchModel(idx, baseline, rules, team, target);
-        expect(model?.kind, `${idx.teamIds[team]} ${target} ${question}: a completion exists`).not.toBe('impossible');
-        if (model?.kind !== 'model') continue;
-        for (const completion of list) {
-          const letter = (g: number) => (completion[open.indexOf(g)] === HOME_WIN ? 'h' : completion[open.indexOf(g)] === AWAY_WIN ? 'a' : 't');
-          const fixed = model.games.map((g, k) => ` fix${k}: ${letter(g)}${k} = 1`).join('\n');
-          const status = highs.solve(model.lp.replace('\nBounds\n', `\n${fixed}\nBounds\n`), { output_flag: false, presolve: 'off' }).Status;
-          expect(status, `${idx.teamIds[team]} ${target} ${question}: ${completion.join('')}`).not.toBe('Infeasible');
-          checked++;
+        // The elimination program in both sizes: the smaller one is asked first, and has rows of its own (D83).
+        const programs = question === 'make'
+          ? [eliminationModel(idx, baseline, rules, team, target, true), eliminationModel(idx, baseline, rules, team, target, false)]
+          : [clinchModel(idx, baseline, rules, team, target)];
+        for (const [p, model] of programs.entries()) {
+          const label = `${idx.teamIds[team]} ${target} ${question}${p === 1 ? ' (smaller program)' : ''}`;
+          expect(model?.kind, `${label}: a completion exists`).not.toBe('impossible');
+          if (model?.kind !== 'model') continue;
+          for (const completion of list) {
+            const letter = (g: number) => (completion[open.indexOf(g)] === HOME_WIN ? 'h' : completion[open.indexOf(g)] === AWAY_WIN ? 'a' : 't');
+            const fixed = model.games.map((g, k) => ` fix${k}: ${letter(g)}${k} = 1`).join('\n');
+            const status = highs.solve(model.lp.replace('\nBounds\n', `\n${fixed}\nBounds\n`), { output_flag: false, presolve: 'off' }).Status;
+            expect(status, `${label}: ${completion.join('')}`).not.toBe('Infeasible');
+            checked++;
+          }
         }
       }
     }
@@ -576,6 +611,81 @@ describe('exact clinch search', () => {
       const r = exactSearch(idx, s, rules, id(team), 'top_seed', 'eliminated', { solver: highs, solverFirst: true, maxNodes: 2_000 });
       expect(r.found, `${team} top seed`).toBe(false);
       expect(r.solver, `${team} proof`).toBe('infeasible');
+    }
+  });
+
+  it('proves the 2025 Giants out of the playoffs and the Commanders out of the top seed in week 12 as their lists need (D83)', () => {
+    // Combinations the two lists waited on past 10 s. The Giants': every solution of the full program fails once the
+    // NFC East goes on to common games after head-to-head and division record, which it now carries a tie of three or
+    // more to. The Commanders': the full program has no solution, but HiGHS takes about 5 s each way to say so; the
+    // smaller one, now with the row a third club's open game relaxes, says so in about 1 s and 2 s.
+    const full = JSON.parse(readFileSync(fileURLToPath(new URL('../fixtures/nfl/golden/2025.input.json', import.meta.url)), 'utf8')) as StandingsInput;
+    const opener = Math.min(...full.games.map((g) => Date.parse(g.start!)));
+    const input: StandingsInput = {
+      ...full,
+      games: full.games.map((g) => (weekOf(opener, Date.parse(g.start!)) < 12 ? g : { ...g, status: 'scheduled' as const, home_score: null, away_score: null })),
+    };
+    const { idx, baseline, rules } = prepareSeason(input);
+    const id = (ab: string) => idx.teamIndex.get(`nfl-${ab}`)!;
+    // Which program, on its own, has no solution: the full one for the Giants, the smaller one for the Commanders.
+    const cases: [string, ClinchTarget, boolean, string[]][] = [
+      ['nyg', 'playoffs', true, ['nyg@det det', 'min@gb gb', 'sea@ten ten', 'phi@dal dal', 'atl@no no']],
+      ['wsh', 'top_seed', false, ['pit@chi tie', 'nyg@det det', 'min@gb gb', 'sea@ten tie', 'phi@dal dal', 'atl@no atl', 'tb@lar tb', 'car@sf sf']],
+    ];
+    for (const [team, target, fullProgram, results] of cases) {
+      const s = new SeasonState(idx);
+      s.copyFrom(baseline);
+      for (const result of results) {
+        const [, away, home, winner] = /^(\w+)@(\w+) (\w+)$/.exec(result)!;
+        const g = idx.teamGames[id(home!)]!.find((x) => s.result[x] === 0 && idx.away[x] === id(away!))!;
+        s.apply(g, winner === 'tie' ? TIE : winner === home ? HOME_WIN : AWAY_WIN);
+      }
+      const model = eliminationModel(idx, s, rules, id(team), target, fullProgram);
+      expect(model?.kind === 'model' && highs.solve(model.lp, { output_flag: false }).Status, `${team} ${fullProgram ? 'full' : 'smaller'} program`).toBe('Infeasible');
+      const r = exactSearch(idx, s, rules, id(team), target, 'eliminated', { solver: highs, solverFirst: true, maxNodes: 2_000 });
+      expect(r.found, `${team} ${target}`).toBe(false);
+      expect(r.solver, `${team} proof`).toBe('infeasible');
+    }
+  }, 60_000);
+
+  it('gives the check with presolve off time of its own once presolve on finds no solution, within the deadline (D83)', () => {
+    // On a simulated clock, with solves that take all the time they're given (presolve on: up to 1.8 s), each saying
+    // there is no solution.
+    let now = 0;
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+    try {
+      const calls: { presolve: string; limit: number; at: number }[] = [];
+      const solver: IntegerSolver = {
+        solve(_lp, options) {
+          const limit = Number(options!.time_limit);
+          calls.push({ presolve: String(options!.presolve), limit, at: now });
+          now += (options!.presolve === 'on' ? Math.min(1.8, limit) : limit) * 1000;
+          return { Status: 'Infeasible' };
+        },
+      };
+      // Room to spare: the check gets its 5 s, not the 0.2 s its share of 2 s leaves.
+      expect(solveModel(solver, { lp: '', games: [] }, 2, { seconds: 5, until: 60_000 })).toBe('infeasible');
+      expect(calls.map((c) => c.limit)).toEqual([2, 5]);
+      // Little room: never past `until`, nor less than its share.
+      calls.length = 0;
+      now = 0;
+      expect(solveModel(solver, { lp: '', games: [] }, 2, { seconds: 5, until: 2900 })).toBe('infeasible');
+      expect(calls[1]!.limit).toBeCloseTo(1.1);
+      now = 0;
+      calls.length = 0;
+      expect(solveModel(solver, { lp: '', games: [] }, 2, { seconds: 5, until: 1000 })).toBe('infeasible');
+      expect(calls[1]!.limit).toBeCloseTo(0.2);
+      // The search passes its deadline (Codex's D83 review: a version granting the check time worked out before the
+      // first solve ran 1.7 s past a 3 s deadline here).
+      const { idx, baseline, rules } = prepareSeason(levelSeason(72, 6));
+      now = 0;
+      calls.length = 0;
+      const r = exactSearch(idx, baseline, rules, idx.teamIndex.get('e1')!, 'playoffs', 'eliminated', { deadline: 3000, solverFirst: true, maxNodes: 2_000, solver });
+      expect(r.solver).toBe('infeasible');
+      expect(calls).toHaveLength(2);
+      expect(now).toBeLessThanOrEqual(3000);
+    } finally {
+      clock.mockRestore();
     }
   });
 

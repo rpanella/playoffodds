@@ -1067,9 +1067,10 @@ export function exactSearch(
   const solve = (): boolean | undefined => {
     if (!opts.solver || opts.allTies) return undefined;
     if (make ? target !== 'top_seed' && target !== 'playoffs' : opts.winsOut) return undefined;
-    // For an elimination, the program without D79's rows first (smaller and faster), and with them only when its
-    // candidate fails. Each solve gets 2 s, or 45% of the time left up to 5 s once that's more (D80: some proofs take
-    // HiGHS 3–4.5 s, and a combination retried with a longer budget gets them).
+    // For an elimination, the program without most of D79's rows first (smaller and faster), and with them only when
+    // its candidate fails. Each solve gets 2 s, or 45% of the time left up to 5 s once that's more (D80: some proofs take
+    // HiGHS 3–4.5 s, and a combination retried with a longer budget gets them); its check with presolve off keeps its
+    // share of that and may run on, up to 5 s, to 0.1 s before the deadline (D83).
     for (const full of make ? [false, true] : [true]) {
       const remaining = (deadline - performance.now()) / 1000;
       const seconds = Math.min(5, Math.max(2, remaining * 0.45), remaining);
@@ -1077,7 +1078,7 @@ export function exactSearch(
       const model = make ? eliminationModel(idx, s, rules, team, target, full) : clinchModel(idx, s, rules, team, target);
       if (!model) return undefined;
       if (model.kind === 'impossible') return false;
-      const answer = solveModel(opts.solver, model, seconds);
+      const answer = solveModel(opts.solver, model, seconds, { seconds: 5, until: deadline - 100 });
       if (answer === 'infeasible') {
         solverAnswer = 'infeasible';
         return false;
