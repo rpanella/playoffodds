@@ -15,7 +15,11 @@
 // Those rows make the program two or three times the size and its solves slower, and they settle few cases, so the
 // search asks without them first (`full` false) and with them only when that one's candidate fails. Its round 6 (D83)
 // asks the smaller program, too, for the third club's sweep relaxed by its open games, and carries three or more clubs
-// of the team's division, level at head-to-head and division record, on to common games.
+// of the team's division, level at head-to-head and division record, on to common games. Its round 6 also gives a
+// level rival of a seeding or wild-card tie at most the team's strength of victory (D84, `withSov`, an exact product
+// form with the open games of every club whose record counts), and narrows which clubs a wild-card tie holds: a club
+// counted ahead of the team, or of a division whose first club is still unpicked, isn't in it, and one there with at
+// least the team's conference record is flagged so; with that, wild-card ties of two and three go to common games too.
 //
 // The solver (HiGHS) is passed in: the package doesn't depend on one, and without it nothing here runs. Its "no
 // solution" is trusted only when it says so with presolve on and with presolve off (owner, 2026-11-24).
@@ -99,6 +103,149 @@ function row(name: string, lin: Linear, op: '<=' | '>=' | '=', rhs: number): str
   return `${name}: ${parts.length > 0 ? parts.join(' ') : '0 z0'} ${op} ${rhs}`;
 }
 
+function gcd(a: number, b: number): number {
+  let x = Math.abs(a);
+  let y = Math.abs(b);
+  while (y !== 0) {
+    const t = x % y;
+    x = y;
+    y = t;
+  }
+  return x || 1;
+}
+
+/**
+ * Strength of victory against the team's, for a rival exactly level with it (D84, from Gemini's round 6). The team's
+ * games are decided (it wins out), so its denominator D_T is fixed and its numerator N_T is linear in the open games'
+ * results. For rival i, with `levelPoints` its points when level, the sign of SoV(i) − SoV(team) is that of
+ * D_T·N_i − D_i·N_T, here divided by a common factor of the denominators. Where `levelPoints` settles i's open wins
+ * (none from at most one point, all from two a game) that is linear; with one tie and the rest wins against opponents
+ * of equal schedules, D_i is still fixed; otherwise each open game's win w enters as w·(the opponent's points) and
+ * w·N_T, each an exact product of a binary and a bounded integer (four McCormick rows on a continuous variable, shared
+ * between rivals). Rows using it may assume i exactly level only when they hold just then. `big` bounds its absolute
+ * value under any results.
+ */
+function sovAgainstTeam(idx: SeasonIndex, s: SeasonState, team: number, column: Map<number, number>, points: Map<number, Linear>, rows: string[], bounds: string[]) {
+  const left = (c: number) => idx.teamGames[c]!.filter((g) => s.result[g] === UNPLAYED).length;
+  const opponent = (g: number, c: number) => (idx.home[g] === c ? idx.away[g]! : idx.home[g]!);
+  const full = (o: number) => 2 * idx.teamGames[o]!.length;
+  let tBase = 0;
+  let tDenRaw = 0;
+  let tHi = 0;
+  const tOpen: Linear = new Map();
+  for (const g of idx.teamGames[team]!) {
+    if (s.result[g] === UNPLAYED || s.gameResultFor(g, team) !== 1) continue;
+    const o = opponent(g, team);
+    tBase += s.pctNum(o);
+    tDenRaw += full(o);
+    tHi += s.pctNum(o) + 2 * left(o);
+    add(tOpen, points.get(o)!, 1);
+  }
+  const tDen = tDenRaw === 0 ? 1 : tDenRaw;
+  // w·(o's points) and w·N_T, for a win variable w.
+  const timesPoints = new Map<string, string>();
+  const winTimes = (w: string, o: number): string => {
+    const key = `${w}_${o}`;
+    const existing = timesPoints.get(key);
+    if (existing) return existing;
+    const name = `zv_${key}`;
+    timesPoints.set(key, name);
+    const lo = s.pctNum(o);
+    const hi = lo + 2 * left(o);
+    bounds.push(`0 <= ${name} <= ${hi}`);
+    rows.push(row(`${name}_1`, sum(term(name, 1), term(w, -lo)), '>=', 0));
+    rows.push(row(`${name}_2`, sum(term(name, 1), term(w, -hi)), '<=', 0));
+    rows.push(row(`${name}_3`, sum(term(name, 1), add(new Map(), points.get(o)!, -1), term(w, -hi)), '>=', lo - hi));
+    rows.push(row(`${name}_4`, sum(term(name, 1), add(new Map(), points.get(o)!, -1), term(w, -lo)), '<=', 0));
+    return name;
+  };
+  const timesTeam = new Map<string, string>();
+  const winTimesTeam = (w: string): string => {
+    const existing = timesTeam.get(w);
+    if (existing) return existing;
+    const name = `qv_${w}`;
+    timesTeam.set(w, name);
+    bounds.push(`0 <= ${name} <= ${tHi}`);
+    rows.push(row(`${name}_1`, sum(term(name, 1), term(w, -tBase)), '>=', 0));
+    rows.push(row(`${name}_2`, sum(term(name, 1), term(w, -tHi)), '<=', 0));
+    rows.push(row(`${name}_3`, sum(term(name, 1), add(new Map(), tOpen, -1), term(w, -tHi)), '>=', tBase - tHi));
+    rows.push(row(`${name}_4`, sum(term(name, 1), add(new Map(), tOpen, -1), term(w, -tBase)), '<=', 0));
+    return name;
+  };
+
+  return (i: number, levelPoints: number) => {
+    let iBase = 0;
+    let iDen = 0;
+    let iMax = 0;
+    const iOpen: Linear = new Map();
+    const open: number[] = [];
+    for (const g of idx.teamGames[i]!) {
+      if (s.result[g] === UNPLAYED) {
+        open.push(g);
+        continue;
+      }
+      if (s.gameResultFor(g, i) !== 1) continue;
+      const o = opponent(g, i);
+      iBase += s.pctNum(o);
+      iDen += full(o);
+      iMax += s.pctNum(o) + 2 * left(o);
+      add(iOpen, points.get(o)!, 1);
+    }
+    const need = levelPoints - s.pctNum(i);
+    let factor = tDen;
+    if (iDen > 0) factor = gcd(factor, iDen);
+    for (const g of open) factor = gcd(factor, full(opponent(g, i)));
+    const dt = tDen / factor;
+    const di = iDen / factor;
+    const lin: Linear = new Map();
+    let constant = dt * iBase - di * tBase;
+    add(lin, iOpen, dt);
+    add(lin, tOpen, -di);
+    let maxPos = dt * iMax;
+    let maxNeg = di * tHi;
+    if (open.length > 0 && need >= 2) {
+      if (need === 2 * open.length) {
+        // Every open game a win.
+        for (const g of open) {
+          const o = opponent(g, i);
+          const so = full(o) / factor;
+          constant += dt * s.pctNum(o) - so * tBase;
+          add(lin, points.get(o)!, dt);
+          add(lin, tOpen, -so);
+          maxPos += dt * (s.pctNum(o) + 2 * left(o));
+          maxNeg += so * tHi;
+        }
+      } else {
+        const s0 = full(opponent(open[0]!, i));
+        const fixedDen = need === 2 * open.length - 1 && open.every((g) => full(opponent(g, i)) === s0);
+        if (fixedDen) {
+          const extra = ((open.length - 1) * s0) / factor;
+          constant -= extra * tBase;
+          add(lin, tOpen, -extra);
+          maxNeg += extra * tHi;
+        }
+        for (const g of open) {
+          const o = opponent(g, i);
+          const k = column.get(g)!;
+          const w = idx.home[g] === i ? `h${k}` : `a${k}`;
+          const lo = s.pctNum(o);
+          const hi = lo + 2 * left(o);
+          if (lo === hi) add(lin, term(w, dt * lo));
+          else add(lin, term(winTimes(w, o), dt));
+          maxPos += dt * hi;
+          if (!fixedDen) {
+            const so = full(o) / factor;
+            if (tBase === tHi) add(lin, term(w, -so * tBase));
+            else add(lin, term(winTimesTeam(w), -so));
+            maxNeg += so * tHi;
+          }
+        }
+      }
+    }
+    return { lin, constant, big: Math.max(maxPos, maxNeg) + 10 };
+  };
+}
+
 /** The model for `team` reaching `target` from state `s`, or what can be said without one. */
 export type EliminationModel = { kind: 'model'; lp: string; games: number[] } | { kind: 'impossible' } | null;
 
@@ -106,7 +253,15 @@ export type EliminationModel = { kind: 'model'; lp: string; games: number[] } | 
  * Builds the model from `s`, the exact search's root: the team's own games already won. Null when it doesn't apply
  * (other targets, a club without games); `impossible` when a rival is already past the team (top seed).
  */
-export function eliminationModel(idx: SeasonIndex, base: SeasonState, rules: RulesModule, team: number, target: ClinchTarget, full = true): EliminationModel {
+export function eliminationModel(
+  idx: SeasonIndex,
+  base: SeasonState,
+  rules: RulesModule,
+  team: number,
+  target: ClinchTarget,
+  full = true,
+  withSov = false,
+): EliminationModel {
   if (target !== 'top_seed' && target !== 'playoffs') return null;
   const s = new SeasonState(idx);
   s.copyFrom(base);
@@ -135,9 +290,15 @@ export function eliminationModel(idx: SeasonIndex, base: SeasonState, rules: Rul
     wc.multiClub[0]?.id === 'head_to_head_sweep' &&
     wc.multiClub[1]?.id === 'conference_record';
   const wcCommonMin4Third = wcConfAfterH2h && wc.twoClub[2]?.id === 'common_games_min_4';
+  const wcSovFourth =
+    wcCommonMin4Third &&
+    wc.twoClub[3]?.id === 'strength_of_victory' &&
+    wc.multiClub[2]?.id === 'common_games_min_4' &&
+    wc.multiClub[3]?.id === 'strength_of_victory';
   const confAll = (c: number) => idx.teamGames[c]!.filter((g) => idx.conferenceGame[g]).length;
   const divAll = (c: number) => idx.teamGames[c]!.filter((g) => idx.divisionGame[g]).length;
   const oppSet = (c: number) => new Set(idx.teamGames[c]!.map((g) => (idx.home[g] === c ? idx.away[g]! : idx.home[g]!)));
+  const left = (c: number) => idx.teamGames[c]!.filter((g) => s.result[g] === UNPLAYED).length;
   const commonRec = (c: number, commonOps: Set<number>) => {
     let base = 0;
     let den = 0;
@@ -160,21 +321,48 @@ export function eliminationModel(idx: SeasonIndex, base: SeasonState, rules: Rul
   const tConfDen = 2 * confAll(team);
   const tConfNum = 2 * s.cw[team]! + s.ct[team]!;
 
-  // One variable per result of each open game touching the conference.
+  // With the strength-of-victory rows (D84), the open games of every opponent of the team and of each rival of another
+  // division that can finish level, inside the conference or not: their records make up those clubs' values.
+  const sovOpps = new Set<number>();
+  if (withSov && wcSovFourth) {
+    const addOpps = (c: number) => {
+      for (const g of idx.teamGames[c]!) {
+        sovOpps.add(idx.home[g] === c ? idx.away[g]! : idx.home[g]!);
+      }
+    };
+    let anyTarget = false;
+    for (const i of rivals) {
+      if (idx.divOf[i] === ownDiv) continue;
+      const gI = idx.teamGames[i]!.length;
+      const limit = tPts * gI;
+      const most = Math.floor(limit / tG);
+      if (limit % tG === 0 && s.pctNum(i) <= most && s.pctNum(i) + 2 * left(i) >= most) {
+        anyTarget = true;
+        addOpps(i);
+      }
+    }
+    if (anyTarget) addOpps(team);
+  }
+
+  // One variable per result of each open game touching the conference or one of those opponents.
   const games: number[] = [];
   const column = new Map<number, number>();
   for (let g = 0; g < idx.gameIds.length; g++) {
     if (s.result[g] !== UNPLAYED) continue;
-    if (idx.confOf[idx.home[g]!] !== conf && idx.confOf[idx.away[g]!] !== conf) continue;
+    const h = idx.home[g]!;
+    const a = idx.away[g]!;
+    if (idx.confOf[h] !== conf && idx.confOf[a] !== conf && !sovOpps.has(h) && !sovOpps.has(a)) continue;
     column.set(g, games.length);
     games.push(g);
   }
   if (games.length === 0) return null;
   const rows: string[] = [];
+  const bounds: string[] = ['z0 = 0'];
   const binaries = new Set<string>();
   const binary = (...names: string[]) => names.forEach((v) => binaries.add(v));
-  // Points each conference club takes from open games: overall, in division games, in conference games.
-  const points = new Map<number, Linear>(confTeams.map((i) => [i, new Map()]));
+  // Points each club takes from open games, and the conference's clubs' division and conference points.
+  const points = new Map<number, Linear>();
+  for (let i = 0; i < n; i++) points.set(i, new Map());
   const divPoints = new Map<number, Linear>(confTeams.map((i) => [i, new Map()]));
   const confPoints = new Map<number, Linear>(confTeams.map((i) => [i, new Map()]));
   games.forEach((g, k) => {
@@ -184,11 +372,10 @@ export function eliminationModel(idx: SeasonIndex, base: SeasonState, rules: Rul
       [idx.home[g]!, `h${k}`],
       [idx.away[g]!, `a${k}`],
     ] as const) {
-      if (!points.has(c)) continue;
       const got = sum(term(win, 2), term(`t${k}`, 1));
       add(points.get(c)!, got);
-      if (idx.divisionGame[g]) add(divPoints.get(c)!, got);
-      if (idx.conferenceGame[g]) add(confPoints.get(c)!, got);
+      if (divPoints.has(c) && idx.divisionGame[g]) add(divPoints.get(c)!, got);
+      if (confPoints.has(c) && idx.conferenceGame[g]) add(confPoints.get(c)!, got);
     }
   });
   // Head-to-head among `set` for club c: points so far, the full denominator, and the open games' points.
@@ -217,7 +404,76 @@ export function eliminationModel(idx: SeasonIndex, base: SeasonState, rules: Rul
   const beatOnly = (a: number, b: number) => s.h2hW[a * n + b]! > 0 && s.h2hW[b * n + a] === 0 && s.h2hT[a * n + b] === 0;
   const openBetween = (a: number, b: number) => idx.teamGames[a]!.some((g) => s.result[g] === UNPLAYED && (idx.home[g] === b || idx.away[g] === b));
   const divisions = idx.divsOfConf[conf]!;
-  const left = (c: number) => idx.teamGames[c]!.filter((g) => s.result[g] === UNPLAYED).length;
+  const sovOf = withSov && wcSovFourth ? sovAgainstTeam(idx, s, team, column, points, rows, bounds) : null;
+  // Strength of victory (D84). Rival i, of another division, level, never beaten by the team, and in the team's tie with
+  // at least its conference record (`active` reaches `activeCount`). No step before strength of victory drops i except
+  // common games of at least four each: the team can't win head-to-head or a sweep against i, i can't be swept, and
+  // the team needs i's conference record, so i's is the same. A restart drops no club the team needs dropped. So the
+  // team needs at least i's strength of victory unless it is strictly ahead of i at common games: of the two (in a
+  // two-club restart; not when i beat the team, which then wins it), of the three with a third club z in the tie, or
+  // of four (with two such clubs of different divisions; four clubs' common games are no more than any three's, so
+  // the first one's flag relaxes it).
+  const addSovRow = (prefix: string, i: number, active: Linear, activeCount: number, pool: readonly number[], d: number) => {
+    if (!sovOf) return;
+    const sov = sovOf(i, Math.floor((tPts * idx.teamGames[i]!.length) / tG));
+    const relax: Linear = new Map();
+    const opsT = oppSet(team);
+    const opsI = oppSet(i);
+    const common2 = new Set([...opsT].filter((o) => opsI.has(o)));
+    const ct2 = commonRec(team, common2);
+    const ci2 = commonRec(i, common2);
+    if (ct2.den >= 8 && ci2.den >= 8) {
+      if (!beatOnly(i, team)) {
+        const comgt2 = `${prefix}cgt2_${i}`;
+        binary(comgt2);
+        const bigC2 = ci2.den * ct2.den + 10;
+        const diff2 = sum(add(new Map(), ct2.open, ci2.den), add(new Map(), ci2.open, -ct2.den));
+        rows.push(row(`${comgt2}_lo`, sum(diff2, term(comgt2, -bigC2)), '>=', ci2.base * ct2.den - ct2.base * ci2.den + 1 - bigC2));
+        add(relax, term(comgt2, 1));
+      }
+      const common3Clubs: number[] = [];
+      for (const z of pool.filter((x) => idx.divOf[x] !== d)) {
+        const opsZ = oppSet(z);
+        const common3 = new Set([...common2].filter((o) => opsZ.has(o)));
+        const ct3 = commonRec(team, common3);
+        const ci3 = commonRec(i, common3);
+        const cz3 = commonRec(z, common3);
+        if (ct3.den < 8 || ci3.den < 8 || cz3.den < 8) continue;
+        common3Clubs.push(z);
+        const comgt3 = `${prefix}cgt3_${i}_${z}`;
+        binary(comgt3);
+        const bigC3 = ci3.den * ct3.den + 10;
+        const diff3 = sum(add(new Map(), ct3.open, ci3.den), add(new Map(), ci3.open, -ct3.den));
+        rows.push(row(`${comgt3}_z`, sum(term(comgt3, 1), term(`ceq_${z}`, -1)), '<=', 0));
+        rows.push(row(`${comgt3}_lo`, sum(diff3, term(comgt3, -bigC3)), '>=', ci3.base * ct3.den - ct3.base * ci3.den + 1 - bigC3));
+        add(relax, term(comgt3, 1));
+      }
+      const relaxed4 = new Set<number>();
+      for (let a = 0; a < common3Clubs.length; a++) {
+        const z1 = common3Clubs[a]!;
+        const opsZ1 = oppSet(z1);
+        for (let b = a + 1; b < common3Clubs.length; b++) {
+          const z2 = common3Clubs[b]!;
+          if (idx.divOf[z1] === idx.divOf[z2] || relaxed4.has(z1)) continue;
+          const opsZ2 = oppSet(z2);
+          const common4 = new Set([...common2].filter((o) => opsZ1.has(o) && opsZ2.has(o)));
+          if ([team, i, z1, z2].every((c) => commonRec(c, common4).den >= 8)) {
+            relaxed4.add(z1);
+            add(relax, term(`ceq_${z1}`, 1));
+          }
+        }
+      }
+    }
+    rows.push(
+      row(
+        `${prefix}sov_${i}`,
+        sum(add(new Map(), sov.lin, 1), add(new Map(), active, sov.big), add(new Map(), relax, -sov.big)),
+        '<=',
+        -sov.constant + sov.big * activeCount,
+      ),
+    );
+  };
+
   // A club's conference percentage at least the team's, when `flag` is 1: conf·tDen − big·flag ≥ tNum·cDen − big − base·tDen.
   const confAtLeast = (name: string, i: number, flag: string) => {
     const cDen = 2 * confAll(i);
@@ -661,7 +917,16 @@ export function eliminationModel(idx: SeasonIndex, base: SeasonState, rules: Rul
               add(zWinsI, term(idx.home[g] === z ? `h${k}` : `a${k}`, 1));
             }
             confAtMost(`swp3c_${i}_${z}`, i, sum(term(`dw_${i}`, 1), term(`dw_${z}`, 1)), 2, zWinsI, false);
+            // With the strength-of-victory rows, each one's flag for its conference record is exact (D84).
+            if (sovOf) {
+              ensureCeqHi(i);
+              ensureCeqHi(z);
+            }
           }
+        }
+        if (sovOf && s.h2hW[team * n + i] === 0) {
+          ensureCeqHi(i);
+          addSovRow('ts', i, term(`ceq_${i}`, 1), 1, seeded, d);
         }
       }
       // Two level winners of other divisions, i and z, both at the team's conference record, and no third one there:
@@ -960,9 +1225,14 @@ export function eliminationModel(idx: SeasonIndex, base: SeasonState, rules: Rul
         rows.push(row(`wcr3_${i}`, sum(term(`wcr_${i}`, 1), term(`rep_${i}`, -1), term(`wc2_${i}`, -1)), '<=', 0));
         rows.push(row(`wcr4_${i}`, sum(term(`wcr_${i}`, 1), term(`hgt_${d}`, -1), term(`wc2_${i}`, -1)), '<=', 0));
         // ceq_i: i, level and not d's winner, has at least the team's conference record. Any such club can be in a
-        // later round's tie (the fix above), not only d's first representative.
+        // later round's tie (the fix above), not only d's first representative; but not one counted ahead of the team,
+        // nor one whose division's first club in the tie is still unpicked then (D84).
         rows.push(row(`ceqlv_${i}`, sum(term(`ceq_${i}`, 1), term(`eq_${i}`, -1)), '<=', 0));
         rows.push(row(`ceqpool_${i}`, sum(term(`ceq_${i}`, 1), term(`rep_${i}`, 1), term(`hgt_${d}`, -1)), '<=', 1));
+        rows.push(row(`ceqcnt_${i}`, sum(term(`ceq_${i}`, 1), term(`cnt_${i}`, 1)), '<=', 1));
+        for (const r of level) {
+          if (r !== i) rows.push(row(`ceqord_${i}_${r}`, sum(term(`ceq_${i}`, 1), term(`wcr_${r}`, 1), term(`cnt_${r}`, -1)), '<=', 1));
+        }
         if (!withConf) continue;
         confAtLeast(`ceqlo_${i}`, i, `ceq_${i}`);
         pooled.push(i);
@@ -982,6 +1252,24 @@ export function eliminationModel(idx: SeasonIndex, base: SeasonState, rules: Rul
     // d's club in the team's tie that beat the team and isn't ahead of it: below it at conference record, unless a
     // third club with at least its record keeps the tie from coming down to the two (as for the top seed).
     if (withConf) {
+      // ceq_i is 1 whenever i is d's first club in the team's tie, not ahead of it, with at least its conference record
+      // (ceqlo has it 0 otherwise), for the rows on common games and strength of victory below; once per club (D84).
+      const ceqHiEmitted = new Set<number>();
+      const ensureCeqHi = (i: number) => {
+        if (ceqHiEmitted.has(i)) return;
+        ceqHiEmitted.add(i);
+        const cDen = 2 * confAll(i);
+        const cBase = 2 * s.cw[i]! + s.ct[i]!;
+        const bigC = cDen * tConfDen + 10;
+        rows.push(
+          row(
+            `ceqhi_${i}`,
+            sum(add(new Map(), confPoints.get(i)!, tConfDen), term(`ceq_${i}`, -bigC), term(`wcr_${i}`, bigC), term(`cnt_${i}`, -bigC)),
+            '<=',
+            tConfNum * cDen - 1 + bigC - cBase * tConfDen,
+          ),
+        );
+      };
       for (const i of pooled) {
         const d = idx.divOf[i]!;
         if (beatOnly(i, team)) {
@@ -990,6 +1278,35 @@ export function eliminationModel(idx: SeasonIndex, base: SeasonState, rules: Rul
           confAtMost(`swp1_${i}`, i, active, 1, notBeating, true);
           const notSwept = sum(...pooled.filter((z) => idx.divOf[z] !== d && !(beatOnly(i, z) && !openBetween(i, z))).map((z) => term(`ceq_${z}`, 1)));
           confAtMost(`swp2_${i}`, i, active, 1, notSwept, true);
+        } else if (wcCommonMin4Third && s.h2hW[team * n + i] === 0) {
+          // d's first club in the team's tie, not ahead of it, at least its conference record, never beaten by it and
+          // not beating it in every game, and no other club of another division in the tie with at least its record:
+          // the tie comes down to the two at conference record, and the team needs at least i's percentage in their
+          // common games (at least four each). As for the top seed (D84).
+          const opsT = oppSet(team);
+          const opsI = oppSet(i);
+          const commonOps = new Set([...opsT].filter((o) => opsI.has(o)));
+          const ct = commonRec(team, commonOps);
+          const ci = commonRec(i, commonOps);
+          if (ct.den >= 8 && ci.den >= 8) {
+            ensureCeqHi(i);
+            const others = pooled.filter((z) => idx.divOf[z] !== d);
+            const bigCom = ci.den * ct.den + 10;
+            const active2 = sum(term(`wcr_${i}`, 1), term(`cnt_${i}`, -1), term(`ceq_${i}`, 1));
+            rows.push(
+              row(
+                `wccom2_${i}`,
+                sum(
+                  add(new Map(), ci.open, ct.den),
+                  add(new Map(), ct.open, -ci.den),
+                  add(new Map(), active2, bigCom),
+                  ...others.map((z) => term(`ceq_${z}`, -bigCom)),
+                ),
+                '<=',
+                ct.base * ci.den - ci.base * ct.den + 2 * bigCom,
+              ),
+            );
+          }
         }
         // The team beat i, and z, another division's club in the team's tie and not ahead of it, is one the team
         // didn't beat in every game and that didn't beat i (relaxed when z wins an open game against i): no club of
@@ -1007,13 +1324,97 @@ export function eliminationModel(idx: SeasonIndex, base: SeasonState, rules: Rul
             }
             const active3 = sum(term(`wcr_${i}`, 1), term(`cnt_${i}`, -1), term(`wcr_${z}`, 1), term(`cnt_${z}`, -1));
             confAtMost(`swp3c_${i}_${z}`, i, active3, 2, zWinsI, false);
+            // With the strength-of-victory rows, each one's flag for its conference record is exact (D84).
+            if (sovOf) {
+              ensureCeqHi(i);
+              ensureCeqHi(z);
+            }
+          }
+        }
+        if (sovOf && s.h2hW[team * n + i] === 0) {
+          ensureCeqHi(i);
+          addSovRow('wc', i, sum(term(`wcr_${i}`, 1), term(`cnt_${i}`, -1), term(`ceq_${i}`, 1)), 2, pooled, d);
+        }
+      }
+      // Two clubs of other divisions, i and z, each its division's first in the team's tie, not ahead of it, with at
+      // least its conference record, and no third club of another division there: the three reach common games
+      // (at least four each, over opponents common to the three) unless a club sweeps or is swept, and the team needs
+      // at least each one's percentage. Skipped when the team beat both in every game or one could be swept out;
+      // relaxed when an open game could make one. As for the top seed (D84); with the larger program or the one with
+      // strength of victory.
+      if ((full || withSov) && wcCommonMin4Third && wc.multiClub[2]?.id === 'common_games_min_4') {
+        const opsT = oppSet(team);
+        const openWins = (a: number, b: number): Linear => {
+          const out: Linear = new Map();
+          for (const g of idx.teamGames[a]!) {
+            if (s.result[g] !== UNPLAYED) continue;
+            if (idx.home[g] !== b && idx.away[g] !== b) continue;
+            const k = column.get(g)!;
+            add(out, term(idx.home[g] === a ? `h${k}` : `a${k}`, 1));
+          }
+          return out;
+        };
+        for (let a = 0; a < pooled.length; a++) {
+          const i = pooled[a]!;
+          const di = idx.divOf[i]!;
+          const opsI = oppSet(i);
+          for (let b = a + 1; b < pooled.length; b++) {
+            const z = pooled[b]!;
+            const dz = idx.divOf[z]!;
+            if (dz === di) continue;
+            if (beatOnly(team, i) && beatOnly(team, z)) continue;
+            if (beatOnly(team, i) && s.h2hW[z * n + i]! > 0) continue;
+            if (beatOnly(team, z) && s.h2hW[i * n + z]! > 0) continue;
+            const opsZ = oppSet(z);
+            const common3 = new Set([...opsT].filter((o) => opsI.has(o) && opsZ.has(o)));
+            const ct = commonRec(team, common3);
+            const ci = commonRec(i, common3);
+            const cz = commonRec(z, common3);
+            if (ct.den < 8 || ci.den < 8 || cz.den < 8) continue;
+            ensureCeqHi(i);
+            ensureCeqHi(z);
+            const others = pooled.filter((u) => idx.divOf[u] !== di && idx.divOf[u] !== dz);
+            const sweepRel: Linear = new Map();
+            if (beatOnly(team, i)) add(sweepRel, openWins(z, i), 1);
+            if (beatOnly(team, z)) add(sweepRel, openWins(i, z), 1);
+            const actIZ = sum(term(`wcr_${i}`, 1), term(`cnt_${i}`, -1), term(`ceq_${i}`, 1), term(`wcr_${z}`, 1), term(`cnt_${z}`, -1), term(`ceq_${z}`, 1));
+            const bigI = ci.den * ct.den + 10;
+            rows.push(
+              row(
+                `pwccom3i_${i}_${z}`,
+                sum(
+                  add(new Map(), ci.open, ct.den),
+                  add(new Map(), ct.open, -ci.den),
+                  add(new Map(), actIZ, bigI),
+                  add(new Map(), sweepRel, -bigI),
+                  ...others.map((u) => term(`ceq_${u}`, -bigI)),
+                ),
+                '<=',
+                ct.base * ci.den - ci.base * ct.den + 4 * bigI,
+              ),
+            );
+            const bigZ = cz.den * ct.den + 10;
+            rows.push(
+              row(
+                `pwccom3z_${i}_${z}`,
+                sum(
+                  add(new Map(), cz.open, ct.den),
+                  add(new Map(), ct.open, -cz.den),
+                  add(new Map(), actIZ, bigZ),
+                  add(new Map(), sweepRel, -bigZ),
+                  ...others.map((u) => term(`ceq_${u}`, -bigZ)),
+                ),
+                '<=',
+                ct.base * cz.den - cz.base * ct.den + 4 * bigZ,
+              ),
+            );
           }
         }
       }
     }
   }
 
-  const lp = ['Minimize', ' obj: 0 z0', 'Subject To', ...rows.map((r) => ` ${r}`), 'Bounds', ' z0 = 0', 'Binary', ` ${[...binaries].join(' ')}`, 'End', ''].join('\n');
+  const lp = ['Minimize', ' obj: 0 z0', 'Subject To', ...rows.map((r) => ` ${r}`), 'Bounds', ...bounds.map((b) => ` ${b}`), 'Binary', ` ${[...binaries].join(' ')}`, 'End', ''].join('\n');
   return { kind: 'model', lp, games };
 }
 

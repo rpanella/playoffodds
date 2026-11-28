@@ -1064,18 +1064,29 @@ export function exactSearch(
   // candidate, judged by the search with the open games it sets (a short one, without the solver), and a witness only
   // if that finds one.
   let solverAnswer: 'infeasible' | 'candidate' | undefined;
-  const solve = (): boolean | undefined => {
+  // For an elimination, a deep search (a list's, `refineDepth` over 3) or one asking the program first also has the
+  // programs with strength of victory (D84): asked once, after the first round of turns below (the status-first search
+  // settles most combinations that reach it sooner), or straight after the others when the program goes first.
+  const sovTiers = make && (refineDepth > 3 || !!opts.solverFirst);
+  let sovAsked = false;
+  const solve = (phase: 'all' | 'base' | 'sov' = 'all'): boolean | undefined => {
+    if (phase !== 'base') sovAsked = true;
     if (!opts.solver || opts.allTies) return undefined;
     if (make ? target !== 'top_seed' && target !== 'playoffs' : opts.winsOut) return undefined;
     // For an elimination, the program without most of D79's rows first (smaller and faster), and with them only when
-    // its candidate fails. Each solve gets 2 s, or 45% of the time left up to 5 s once that's more (D80: some proofs take
-    // HiGHS 3–4.5 s, and a combination retried with a longer budget gets them); its check with presolve off keeps its
-    // share of that and may run on, up to 5 s, to 0.1 s before the deadline (D83).
-    for (const full of make ? [false, true] : [true]) {
+    // its candidate fails; then the two with strength of victory, in the same order. Each solve gets 2 s, or 45% of the
+    // time left up to 5 s once that's more (D80: some proofs take HiGHS 3–4.5 s, and a combination retried with a longer
+    // budget gets them); its check with presolve off keeps its share of that and may run on, up to 5 s, to 0.1 s before
+    // the deadline (D83). When the larger program without them runs out of time, the ones with them are still asked.
+    const programs = make
+      ? [{ full: false, sov: false }, { full: true, sov: false }, ...(sovTiers ? [{ full: false, sov: true }, { full: true, sov: true }] : [])]
+      : [{ full: true, sov: false }];
+    const tiers = programs.filter((t) => phase === 'all' || t.sov === (phase === 'sov'));
+    for (const { full, sov } of tiers) {
       const remaining = (deadline - performance.now()) / 1000;
       const seconds = Math.min(5, Math.max(2, remaining * 0.45), remaining);
       if (seconds < 0.05) return undefined;
-      const model = make ? eliminationModel(idx, s, rules, team, target, full) : clinchModel(idx, s, rules, team, target);
+      const model = make ? eliminationModel(idx, s, rules, team, target, full, sov) : clinchModel(idx, s, rules, team, target);
       if (!model) return undefined;
       if (model.kind === 'impossible') return false;
       const answer = solveModel(opts.solver, model, seconds, { seconds: 5, until: deadline - 100 });
@@ -1083,7 +1094,10 @@ export function exactSearch(
         solverAnswer = 'infeasible';
         return false;
       }
-      if (!answer) return undefined;
+      if (!answer) {
+        if (full && !sov && tiers.some((t) => t.sov)) continue;
+        return undefined;
+      }
       const candidate = new SeasonState(idx);
       candidate.copyFrom(s);
       model.games.forEach((g, k) => candidate.apply(g, answer[k]!));
@@ -2138,7 +2152,7 @@ export function exactSearch(
         }
         ownOrder();
       }
-      if (found === undefined && !opts.solverFirst) found = solve();
+      if (found === undefined && !opts.solverFirst) found = solve('base');
       if (found === undefined && canStatusFallback && maxNodes > 1000) {
         // Turns until one ends within its node limit (D80): the classic search (4,000 more nodes, then growing fourfold
         // from 8,000), the status-first search with level clubs' points conditioned (40,000, growing fourfold, so proofs
@@ -2157,8 +2171,13 @@ export function exactSearch(
             byFallback = true;
             break;
           }
+          if (!sovAsked && !opts.solverFirst) {
+            found = solve('sov');
+            if (found !== undefined) break;
+          }
         }
       }
+      if (found === undefined && !sovAsked && !opts.solverFirst) found = solve('sov');
       found ??= attempt(Infinity)!;
     }
     return {

@@ -349,15 +349,16 @@ describe('exact clinch search', () => {
     matchesOracle(input(), name);
   });
 
-  it('keeps every real completion feasible in the integer programs (D79, D83)', () => {
+  it('keeps every real completion feasible in the integer programs (D79, D83, D84)', () => {
     // A row that rules out a real completion is wrong even where another completion hides it from the answer. For
     // completions in which an AFC team reaches a target winning out (or misses it losing out), every way the unknowable
     // steps could go, the program with its open games set to them must have a solution. Seasons where a version of
-    // D79's own-division row without its guard failed this, the D78 regression seasons, and three built for D83's rows
-    // (random seasons almost never reach them), each failed by a version with one guard dropped.
+    // D79's own-division row without its guard failed this, the D78 regression seasons, three built for D83's rows and
+    // eight for D84's (random seasons almost never reach them), each failed by a version with one guard dropped.
     const filler = ['e3<xe1', 'e4<xe2', 's4<xs1', 'w1<xw1', 'w2<xw2', 'w3<xw3', 'w4<xw4'];
     // Four North clubs well above the East's, the division winner and every wild card: an East club gets in only by
     // winning the East.
+    const spread = ['e2>e3', 'e2>e4', 'e3>e4', 'n2>n3', 'n2>n4', 'n3>n4', 's2>s3', 's2>s4', 's3>s4', 'n2<xs2'];
     const north = ['n1', 'n2', 'n3', 'n4'].flatMap((c, i) => ['xe', 'xn', 'xs', 'xw'].flatMap((d) => [1, 2].map((k) => `${c}>${d}${((k + i) % 4) + 1}`)));
     let checked = 0;
     const seasons = [
@@ -389,6 +390,81 @@ describe('exact clinch search', () => {
         'e1>e2', 'e2<e1', 'e2>e3', 'e3<e2', 'e3>e1', 'e1<e3', 'e1>e4', 'e4>e1', 'e2>e4', 'e4>e2', 'e3>e4', 'e4>e3',
         'e1>w1', 'e2<w1', 'e3<w1', 'e2>n1', 'e3>n2', 'e1<n3', 'e4<xe1', 'e4<xe2',
         '?w3>w4', 's1<xs1', 's2<xs2', 's3<xs3', 's4<xs4', 'w2<xw2', ...north,
+      ]),
+      // D84, with the clubs behind the division winners at different records (`spread`), cutting the ties among them
+      // left to the unknowable steps, every way of which the check runs. e1, n1 and s1 win their divisions at 7-3,
+      // level at conference record; e1 is first at common games over the four NFC East clubs all three played, though
+      // n1 is ahead over the six e1 and n1 played, and at strength of victory. A version without the three clubs'
+      // common games ruled e1 out.
+      fullScenario([
+        'e1>e2', 'e1>e3', 'e1>e4', 'e1>xe1', 'e1>xe2', 'e1>xe3', 'e1<xe4', 'e1<xn1', 'e1<xn2', 'e1>xw1',
+        'n1>n2', 'n1>n3', 'n1>n4', 'n1>xe1', 'n1>xe2', 'n1<xe3', 'n1<xe4', 'n1>xn1', 'n1>xn2', 'n1<xs1',
+        's1>s2', 's1>s3', 's1>s4', 's1>xe1', 's1>xe2', 's1<xe3', 's1<xe4', 's1>xs2', 's1>xs3', 's1<xs4',
+        'w1>w2', 'w1>w3', 'w1>w4', 'w1<xw2', 'w1<xw3', 'w1<xw4', 'w1<xn3', 'w1<xn4', 'w1<xs1', 'xn1>xs2', 'xn2>xs3',
+        ...spread, 'w2>w4', 'w3>w4', 's2<xs3', 's2<xs4', '?w2>w3',
+      ]),
+      // The four division winners at 9-5: e1 first at common games over the NFC East clubs all four played, though n1 is
+      // ahead of it over the two's common opponents and over those of either three with both, and at strength of
+      // victory. A version without four clubs' common games ruled e1 out.
+      fullScenario([
+        'e1>e2', 'e1>e3', 'e1>e4', 'e1>xe1', 'e1>xe2', 'e1>xe3', 'e1<xe4', 'e1<xs1', 'e1<xs2', 'e1<xw1', 'e1<xw2', 'e1>xn1', 'e1>xn2', 'e1>xn3',
+        'n1>n2', 'n1>n3', 'n1>n4', 'n1>xe1', 'n1>xe2', 'n1<xe3', 'n1<xe4', 'n1>xs1', 'n1>xs2', 'n1>xw1', 'n1>xw2', 'n1<xn4', 'n1<xn4', 'n1<xs3',
+        's1>s2', 's1>s3', 's1>s4', 's1>xe1', 's1>xe2', 's1<xe3', 's1<xe4', 's1>xs1', 's1<xs2', 's1>xs4', 's1>xs4', 's1>xw3', 's1<xw3', 's1<xw3',
+        'w1>w2', 'w1>w3', 'w1>w4', 'w1>xe1', 'w1>xe2', 'w1<xe3', 'w1<xe4', 'w1>xw1', 'w1<xw2', 'w1>xw4', 'w1>xw4', 'w1>xw4', 'w1<xw4', 'w1<xw4',
+        ...spread, 'w2>w4', 's2<xs3', 's2<xs4', 'e2<xw4', '?w3>w4',
+      ]),
+      // e2, n2 and s2 at 7-3 for the last wild card: e2 beat n2, and s2 beats it too, so n2 is swept, and e2 beats s2
+      // at common games, though n2 is ahead of both over the opponents the three played. A version not relaxing that
+      // row by the game that sweeps ruled e2 out.
+      fullScenario([
+        'e1>e2', 'e1>e3', 'e1>e4', 'e1>xw1', 'e1>xw2', 'e1>xw3', 'e1>xw4', 'e1>xs1',
+        'e2>n2', 'e2>xe1', 'e2>xe2', 'e2>xe3', 'e2<xe4', 'e2>xn1', 'e2>xn2', 'e2>xn3', 'e2<xn4',
+        'n1>n2', 'n1>n3', 'n1>n4', 'n1>xw1', 'n1>xw2', 'n1>xw3', 'n1>xw4', 'n1>xs1', 'n2>n3', 'n2>n4', 'n2>w4', 'n2>xe1', 'n2>xe2', 'n2>xe3', 'n2>xe4',
+        's1>s2', 's1>s3', 's1>s4', 's1>xw1', 's1>xw2', 's1>xw3', 's1>xw4', 's1>xs1', 's2>xe1', 's2>xe2', 's2<xe3', 's2<xe4', 's2>xs1', 's2>xs2', 's2>xs3', 's2>xs4',
+        'w1>w2', 'w1>w3', 'w1>w4', 'w1>xw1', 'w1>xw2', 'w1>xw3', 'w1>xw4', 'w1>xs1', 'w1>xs2',
+        ...['xw1', 'xw2', 'xw3'].flatMap((x) => [`w2>${x}`, `w2>${x}`, `w2>${x}`]), ...Array.from({ length: 9 }, () => 'w3>xw4'), '?s2>n2',
+      ]),
+      // e1 at 5-1 and n1 at 4-0-2, level when n1 wins one of its two open games and ties the other; e1 ahead at
+      // strength of victory. A version counting n1's open games in its strength of victory as one win fewer, or without
+      // the products' exact bounds, ruled e1 out.
+      fullScenario([
+        'e1>e2', 'e1>xe1', 'e1>xe2', 'e1>xe3', 'e1>xe4', 'e1<xs4', 'n1>n2', 'n1>xn1', 'n1>xn2', 'n1=xn3', '?n1>xw1', '?n1>xw2',
+        'xe1>xs1', 'xe2>xs2', 'xe3>xs3', 'xe4<xs4', 'xn1>xs1', 'xn2>xs2', 'xw1<xs3', 'xw1<xs4', 'xw2<xs3', 'xw2<xs4',
+        's1>s2', 's1<xs1', 's1<xs2', 'w1>w2', 'w1<xs1', 'w1<xs2', 'e3<xs1', 'e4<xs2', 'n3<xs3', 'n4<xs1', 's3<xs2', 's4<xs3', 'w3<xs3', 'w4<xs4',
+      ]),
+      // e2, n2 and s2 at 6-3; n2 takes the wild card before e2 at conference record, and e2 the next one from n3 and s2
+      // at strength of victory, though s2 is ahead of it at common games. A version keeping n3 out of that tie while n2
+      // is the North's first club, even once picked, ruled e2 out (as did versions without the wild-card tie's flags).
+      fullScenario([
+        'e1>e2', 'e1>e3', 'e1>e4', 'e1>xs1', 'e1>xs2', 'e1>xn1', 'e1>xn2', 'e1>xe1', 'e2>xe1', 'e2>xe2', 'e2<xe3', 'e2<xe4', 'e2>xw1', 'e2>xw2', 'e2>xw3', 'e2>xw4',
+        'n1>n2', 'n1>n3', 'n1>n4', 'n1>xs3', 'n1>xs4', 'n1>xe2', 'n1>xe3', 'n1>xe4', 'n2>n3', 'n2>n4', 'n2>s4', 'n2>xs1', 'n2>xs2', 'n2>xs3', 'n2<xn3', 'n2<xn4',
+        'n3>xn1', 'n3>xn1', 'n3>xn2', 'n3>xn2', 'n3>xs1', 'n3>xs2', 'n3<xn3',
+        's1>s2', 's1>s3', 's1>s4', 's1>xw1', 's1>xw2', 's1>xw3', 's1>xw4', 's1>xe1', 's2>xe1', 's2>xe2', 's2>xe3', 's2>xe4', 's2>xs3', 's2>xs4', 's2<xn3', 's2<xn4',
+        'w1>w2', 'w1>w3', 'w1>w4', 'w1>xn1', 'w1>xn2', 'w1>xn3', 'w1>xn4', 'w1>xs1', 'w2>xs1', 'w2>xs2', 'w2>xs3', 'w2>xs4', 'w2>xn1', 'w2>xn2', 'w2>xe1', 'w2>xe2',
+        'xw1>e3', 'xw1>e4', 'xw2>n4', 'xw2>s3', 'xw3>s4', 'xw3>w3', 'xw4>w4', 'xw4>e3', '?w3>w4',
+      ]),
+      // e1, n1 and s1 at 6-2; s1, behind at conference record, drops out, and e1 beats n1 at common games, though both
+      // are behind at strength of victory. Versions without the two clubs' common games, or giving s1's row to every
+      // level division winner whatever its conference record, ruled e1 out.
+      fullScenario([
+        'e1>e2', 'e1>e3', 'e1>e4', 'e1>xe1', 'e1>xe2', 'e1>xe3', 'e1<xe4', 'e1<xw1', 'n1>n2', 'n1>n3', 'n1>n4', 'n1>xe1', 'n1>xe2', 'n1<xe3', 'n1<xe4', 'n1>xn1',
+        'xn1>xn2', 'xn1>xn3', 'xn1>xn4', 's1>s2', 's1<s3', 's1<s4', 's1>xs1', 's1>xs2', 's1>xs3', 's1>xs4', 's1>xw3', 'xs1>xn2', 'xs2>xn3', 'xs3>xn4', 'xs4>xw3',
+        'w1>w2', 'w1<xw2', 'w1<xw3', 'n2<xw4', 'w3<xw4', 'w4<xw4', 's3<xs1', 's3<xs2', 's4<xs3', 's4<xs4', '?xw2>xw3',
+      ]),
+      // e1 and n1 at 5-1, e1 ahead at strength of victory only when xe1, which it beat, wins its open game with xs1,
+      // outside the conference. A version without columns for the open games of the team's opponents ruled e1 out.
+      fullScenario([
+        'e1>e2', 'e1>e3', 'e1>e4', 'e1>xe1', 'e1>xe2', 'e1<xs4', 'n1>n2', 'n1>n3', 'n1>n4', 'n1>xn1', 'n1>xn2', 'n1<xs4',
+        'xe1>xs2', '?xe1>xs1', 'xe2>xs3', 'xn1>xs2', 'xn1>xs3', 'xn2>xs1', 'xn2<xs3', 's1>s2', 's1<xs3', 'w1>w2', 'w1<xs3', 's3<xs2', 's4<xs2', 'w3<xs2', 'w4<xs2', '?w3>w4',
+      ]),
+      // e2 and s2 at 4-1 for the last wild card: e2 ahead at conference record, s2 at strength of victory. A version
+      // giving s2's row to its division's club in the tie whatever its conference record ruled e2 out.
+      fullScenario([
+        'e1>e2', 'e1>e3', 'e1>e4', 'e1>xw1', 'e1>xw2', 'e1>xw3', 'e1>xw4', 'e1>xs1', 'e2>e3', 'e2>xe1', 'e2>xe2', 'e2>xe3',
+        'n1>n2', 'n1>n3', 'n1>n4', 'n1>xw1', 'n1>xw2', 'n1>xw3', 'n1>xw4', 'n1>xs1', 's1>s2', 's1>s3', 's1>s4', 's1>xw1', 's1>xw2', 's1>xw3', 's1>xw4', 's1>xs2',
+        's2>xn1', 's2>xn2', 's2>xn3', 's2>xn4', 'xn1>xs3', 'xn2>xs3', 'xn3>xs4', 'xn4>xs4', 'xn1>xs1', 'xn2>xs2',
+        'w1>w2', 'w1>w3', 'w1>w4', 'w1>xw1', 'w1>xw2', 'w1>xw3', 'w1>xw4', 'w1>xs1', 'w1>xs2',
+        ...['w2', 'w3'].flatMap((w) => [`${w}>xs1`, `${w}>xs2`, `${w}>xs3`, `${w}>xs4`, `${w}>xe4`, `${w}>xe4`]), '?n2>n3',
       ]),
     ];
     for (const input of seasons) {
@@ -451,12 +527,13 @@ describe('exact clinch search', () => {
       for (const [key, list] of samples) {
         const [t, target, question] = key.split('|') as [string, ClinchTarget, string];
         const team = Number(t);
-        // The elimination program in both sizes: the smaller one is asked first, and has rows of its own (D83).
+        // The elimination program in both sizes, without and with strength of victory: the smaller one is asked first,
+        // and has rows of its own (D83, D84).
         const programs = question === 'make'
-          ? [eliminationModel(idx, baseline, rules, team, target, true), eliminationModel(idx, baseline, rules, team, target, false)]
+          ? [false, true].flatMap((withSov) => [true, false].map((full) => eliminationModel(idx, baseline, rules, team, target, full, withSov)))
           : [clinchModel(idx, baseline, rules, team, target)];
         for (const [p, model] of programs.entries()) {
-          const label = `${idx.teamIds[team]} ${target} ${question}${p === 1 ? ' (smaller program)' : ''}`;
+          const label = `${idx.teamIds[team]} ${target} ${question}${p % 2 === 1 ? ' (smaller program)' : ''}${p >= 2 ? ' (strength of victory)' : ''}`;
           expect(model?.kind, `${label}: a completion exists`).not.toBe('impossible');
           if (model?.kind !== 'model') continue;
           for (const completion of list) {
@@ -647,6 +724,62 @@ describe('exact clinch search', () => {
       expect(r.solver, `${team} proof`).toBe('infeasible');
     }
   }, 60_000);
+
+  it('proves the 2023 Chargers out of the top seed and the 2025 Jets out of the playoffs by strength of victory, for a deep search (D84)', () => {
+    // Combinations the two lists waited on past 10 s: both programs without strength of victory have solutions, each
+    // failing on it (the Chargers' in the seeding tie of division winners, the Jets' in their wild-card tie); the
+    // smaller program with it has none (the Jets' only with the wild-card tie's flags and common games narrowed too).
+    const cases: [number, number, string, ClinchTarget, string[]][] = [
+      [2023, 14, 'lac', 'top_seed', ['ne@pit pit', 'tb@atl atl', 'det@chi det', 'ind@cin cin', 'jax@cle tie', 'car@no no', 'hou@nyj hou', 'lar@bal lar', 'min@lv tie', 'buf@kc kc', 'den@lac tie', 'ten@mia ten']],
+      [2025, 13, 'nyj', 'playoffs', ['kc@dal kc', 'cin@bal cin', 'sf@cle tie', 'jax@ten ten', 'hou@ind ind', 'no@mia mia', 'atl@nyj atl', 'min@sea min', 'buf@pit tie', 'lv@lac lac', 'nyg@ne tie']],
+    ];
+    for (const [season, week, team, target, results] of cases) {
+      const full = JSON.parse(readFileSync(fileURLToPath(new URL(`../fixtures/nfl/golden/${season}.input.json`, import.meta.url)), 'utf8')) as StandingsInput;
+      const opener = Math.min(...full.games.map((g) => Date.parse(g.start!)));
+      const input: StandingsInput = {
+        ...full,
+        games: full.games.map((g) => (weekOf(opener, Date.parse(g.start!)) < week ? g : { ...g, status: 'scheduled' as const, home_score: null, away_score: null })),
+      };
+      const { idx, baseline, rules } = prepareSeason(input);
+      const id = (ab: string) => idx.teamIndex.get(`nfl-${ab}`)!;
+      const s = new SeasonState(idx);
+      s.copyFrom(baseline);
+      for (const result of results) {
+        const [, away, home, winner] = /^(\w+)@(\w+) (\w+)$/.exec(result)!;
+        const g = idx.teamGames[id(home!)]!.find((x) => s.result[x] === 0 && idx.away[x] === id(away!))!;
+        s.apply(g, winner === 'tie' ? TIE : winner === home ? HOME_WIN : AWAY_WIN);
+      }
+      const status = (fullProgram: boolean, withSov: boolean) => {
+        const model = eliminationModel(idx, s, rules, id(team), target, fullProgram, withSov);
+        return model?.kind === 'model' ? highs.solve(model.lp, { output_flag: false }).Status : model?.kind;
+      };
+      expect(status(true, false), `${team}: the full program`).toBe('Optimal');
+      expect(status(false, true), `${team}: the smaller program with strength of victory`).toBe('Infeasible');
+      // A search asks those programs only when it refines deeply (a list's) or asks the program first, and a deep one
+      // only after the others and the first round of turns: 40,000 nodes run out in that round (Codex's D84 review: a
+      // version asking them straight after the others passed the earlier form of this test).
+      const asked: boolean[] = [];
+      const recording: IntegerSolver = {
+        solve(lp, options) {
+          asked.push(/\n (ts|wc)sov_/.test(lp));
+          return highs.solve(lp, options);
+        },
+      };
+      const search = (maxNodes: number, refineDepth?: number) => {
+        asked.length = 0;
+        return exactSearch(idx, s, rules, id(team), target, 'eliminated', { solver: recording, maxNodes, ...(refineDepth ? { refineDepth } : {}) });
+      };
+      expect(search(100_000).found, `${team}: a shallow search, past its first round of turns`).not.toBe(false);
+      expect(asked.length > 0 && !asked.some((x) => x), `${team}: a shallow search asks the others only`).toBe(true);
+      expect(search(40_000, 64).found, `${team}: a deep search within its first round of turns`).toBe(null);
+      expect(asked.length > 0 && !asked.some((x) => x), `${team}: the first round of turns comes before strength of victory`).toBe(true);
+      const deep = search(200_000, 64);
+      expect(deep.found, `${team}: a deep search`).toBe(false);
+      expect(deep.solver, `${team}: proof`).toBe('infeasible');
+      const first = asked.indexOf(true);
+      expect(first > 0 && asked.every((x, k) => x === k >= first), `${team}: the others, then strength of victory (${asked.join(' ')})`).toBe(true);
+    }
+  }, 120_000);
 
   it('gives the check with presolve off time of its own once presolve on finds no solution, within the deadline (D83)', () => {
     // On a simulated clock, with solves that take all the time they're given (presolve on: up to 1.8 s), each saying
