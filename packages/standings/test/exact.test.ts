@@ -725,7 +725,7 @@ describe('exact clinch search', () => {
     }
   }, 60_000);
 
-  it('proves the 2023 Chargers out of the top seed and the 2025 Jets out of the playoffs by strength of victory, for a deep search (D84)', () => {
+  it("proves the 2023 Chargers out of the top seed and the 2025 Jets out of the playoffs by strength of victory, for a deep search and a list's first one (D84, D85)", () => {
     // Combinations the two lists waited on past 10 s: both programs without strength of victory have solutions, each
     // failing on it (the Chargers' in the seeding tie of division winners, the Jets' in their wild-card tie); the
     // smaller program with it has none (the Jets' only with the wild-card tie's flags and common games narrowed too).
@@ -755,9 +755,10 @@ describe('exact clinch search', () => {
       };
       expect(status(true, false), `${team}: the full program`).toBe('Optimal');
       expect(status(false, true), `${team}: the smaller program with strength of victory`).toBe('Infeasible');
-      // A search asks those programs only when it refines deeply (a list's) or asks the program first, and a deep one
-      // only after the others and the first round of turns: 40,000 nodes run out in that round (Codex's D84 review: a
-      // version asking them straight after the others passed the earlier form of this test).
+      // A search asks those programs only when it refines deeply, is a list's first search on a cube (D85) or asks the
+      // program first, and the first two only after the others and the first round of turns: 40,000 nodes run out in
+      // that round (Codex's D84 review: a version asking them straight after the others passed the earlier form of this
+      // test).
       const asked: boolean[] = [];
       const recording: IntegerSolver = {
         solve(lp, options) {
@@ -765,19 +766,24 @@ describe('exact clinch search', () => {
           return highs.solve(lp, options);
         },
       };
-      const search = (maxNodes: number, refineDepth?: number) => {
+      const search = (maxNodes: number, opts: { refineDepth?: number; strengthOfVictory?: boolean } = {}) => {
         asked.length = 0;
-        return exactSearch(idx, s, rules, id(team), target, 'eliminated', { solver: recording, maxNodes, ...(refineDepth ? { refineDepth } : {}) });
+        return exactSearch(idx, s, rules, id(team), target, 'eliminated', { solver: recording, maxNodes, ...opts });
       };
       expect(search(100_000).found, `${team}: a shallow search, past its first round of turns`).not.toBe(false);
       expect(asked.length > 0 && !asked.some((x) => x), `${team}: a shallow search asks the others only`).toBe(true);
-      expect(search(40_000, 64).found, `${team}: a deep search within its first round of turns`).toBe(null);
-      expect(asked.length > 0 && !asked.some((x) => x), `${team}: the first round of turns comes before strength of victory`).toBe(true);
-      const deep = search(200_000, 64);
-      expect(deep.found, `${team}: a deep search`).toBe(false);
-      expect(deep.solver, `${team}: proof`).toBe('infeasible');
-      const first = asked.indexOf(true);
-      expect(first > 0 && asked.every((x, k) => x === k >= first), `${team}: the others, then strength of victory (${asked.join(' ')})`).toBe(true);
+      for (const [way, opts] of [
+        ['a deep search', { refineDepth: 64 }],
+        ["a list's first search", { strengthOfVictory: true }],
+      ] as const) {
+        expect(search(40_000, opts).found, `${team}: ${way} within its first round of turns`).toBe(null);
+        expect(asked.length > 0 && !asked.some((x) => x), `${team}: ${way}, the first round of turns before strength of victory`).toBe(true);
+        const r = search(200_000, opts);
+        expect(r.found, `${team}: ${way}`).toBe(false);
+        expect(r.solver, `${team}: ${way}, proof`).toBe('infeasible');
+        const first = asked.indexOf(true);
+        expect(first > 0 && asked.every((x, k) => x === k >= first), `${team}: ${way}, the others, then strength of victory (${asked.join(' ')})`).toBe(true);
+      }
     }
   }, 120_000);
 

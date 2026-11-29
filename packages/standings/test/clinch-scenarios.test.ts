@@ -4,9 +4,11 @@
 // must cover every combination that does, and no alternative may be wider or shorter and still decide it.
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import highsLoader from 'highs';
 import { describe, expect, it } from 'vitest';
 import { computeClinch, computeScenarios, InputError, prepareSeason, SeasonState, weekOf, type Scenario, type StandingsInput } from '../src';
 import { ANY, covers, irredundant, primeImplicants, type Cube } from '../src/clinch/implicants';
+import type { IntegerSolver } from '../src/clinch/milp';
 import { CLINCH_TARGETS, type ClinchTarget } from '../src/clinch/problem';
 import type { TieResolver } from '../src/core/context';
 import { computeSeeding } from '../src/core/seeding';
@@ -309,6 +311,30 @@ describe('clinching scenarios', () => {
     expect(words('nfl-den', 'playoffs', 'eliminate')).toEqual([['nfl-den loss', 'nfl-cin win'], ['nfl-den loss', 'nfl-mia win']]);
     expect(out.scenarios.every((sc) => sc.complete)).toBe(true);
   });
+
+  it('lists the 2025 Jets out of the playoffs if Kansas City wins, which only strength of victory proves (D85)', async () => {
+    // Week 13 with all but three games played as in a combination the Jets' list waited on past 10 s (D84). In each of
+    // the nine combinations with Kansas City winning at Dallas, the Jets are out only by strength of victory. A list
+    // has its first search on each cube ask the programs with it; without them, this list ends incomplete.
+    const highs = (await highsLoader()) as unknown as IntegerSolver;
+    const full = JSON.parse(readFileSync(fileURLToPath(new URL('../fixtures/nfl/golden/2025.input.json', import.meta.url)), 'utf8')) as StandingsInput;
+    const opener = Math.min(...full.games.map((g) => Date.parse(g.start!)));
+    const played = ['cin@bal cin', 'chi@phi phi', 'sf@cle tie', 'jax@ten ten', 'hou@ind ind', 'no@mia mia', 'atl@nyj atl', 'lar@car car', 'min@sea min', 'buf@pit tie', 'lv@lac lac', 'den@wsh den', 'nyg@ne tie'];
+    const games = full.games.map((g) => {
+      const week = weekOf(opener, Date.parse(g.start!));
+      if (week < 13) return { ...g, week };
+      const home = g.home.slice(4);
+      const winner = week === 13 ? played.find((r) => r.startsWith(`${g.away.slice(4)}@${home} `))?.split(' ')[1] : undefined;
+      if (winner === undefined) return { ...g, week, status: 'scheduled' as const, home_score: null, away_score: null };
+      return { ...g, week, status: 'final' as const, home_score: winner === 'tie' ? 17 : winner === home ? 20 : 10, away_score: winner === 'tie' ? 17 : winner === home ? 10 : 20 };
+    });
+    const out = computeScenarios({ ...full, games }, { teams: ['nfl-nyj'], maxNodes: 200_000, solver: highs });
+    expect(out.games).toHaveLength(3);
+    const sc = out.scenarios.find((x) => x.target === 'playoffs' && x.outcome === 'eliminate')!;
+    expect(sc.complete).toBe(true);
+    expect(sc.by_solver).toBe(true);
+    expect(sc.alternatives.map((alt) => alt.map((c) => `${c.team} ${c.result}`))).toEqual([['nfl-kc win']]);
+  }, 120_000);
 });
 
 describe('prime implicants', () => {

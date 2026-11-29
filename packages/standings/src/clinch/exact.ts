@@ -124,6 +124,8 @@ const REALISE_ROUNDS = 24;
  * @param opts.solver    An integer-program solver (HiGHS) for eliminations from the top seed or the playoffs that the
  *                       restarts leave open (D73); without one the search runs to the end on its own.
  * @param opts.solverFirst  Ask the solver before searching at all, for tests of its model.
+ * @param opts.strengthOfVictory  For an elimination, ask the programs with strength of victory (D84) as a deep search
+ *                       does, at any refine depth: a list's first search on a cube (D85).
  * @param opts.fallback  Take turns with the status-first search when the restarts and the solver leave the question
  *                       open (default true; D80).
  * @param opts.fallbackFirst  Run only the status-first search, for tests of it.
@@ -147,6 +149,7 @@ export function exactSearch(
     conditions?: boolean;
     solver?: IntegerSolver;
     solverFirst?: boolean;
+    strengthOfVictory?: boolean;
     fallback?: boolean;
     fallbackFirst?: boolean;
     fallbackConditional?: boolean;
@@ -1064,10 +1067,11 @@ export function exactSearch(
   // candidate, judged by the search with the open games it sets (a short one, without the solver), and a witness only
   // if that finds one.
   let solverAnswer: 'infeasible' | 'candidate' | undefined;
-  // For an elimination, a deep search (a list's, `refineDepth` over 3) or one asking the program first also has the
-  // programs with strength of victory (D84): asked once, after the first round of turns below (the status-first search
-  // settles most combinations that reach it sooner), or straight after the others when the program goes first.
-  const sovTiers = make && (refineDepth > 3 || !!opts.solverFirst);
+  // For an elimination, a deep search (`refineDepth` over 3), a list's first search on a cube (D85) or one asking the
+  // program first also has the programs with strength of victory (D84): asked once, after the first round of turns
+  // below (the status-first search settles most combinations that reach it sooner), or straight after the others when
+  // the program goes first.
+  const sovTiers = make && (refineDepth > 3 || !!opts.strengthOfVictory || !!opts.solverFirst);
   let sovAsked = false;
   const solve = (phase: 'all' | 'base' | 'sov' = 'all'): boolean | undefined => {
     if (phase !== 'base') sovAsked = true;

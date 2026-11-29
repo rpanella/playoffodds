@@ -671,9 +671,13 @@ class Explorer {
     return found === true;
   }
 
-  /** The exact search on the current cube: no witness means every combination in it decides it. */
+  /**
+   * The exact search on the current cube: no witness means every combination in it decides it. For an elimination it
+   * asks the programs with strength of victory too, as a deep search does (D85): a search that runs out leaves no time
+   * for a deep one, and some cubes only they settle.
+   */
   private decide(deadline: number): ExactResult {
-    const r = this.search('decide', this.s, this.question, { deadline, witness: true });
+    const r = this.search('decide', this.s, this.question, { deadline, witness: true, strengthOfVictory: true });
     if (r.found !== true || !r.unverified) return r;
     // A witness resting on an unrefined strength-of-victory choice may not be real; refine all the way.
     const deep = this.search('decide', this.s, this.question, { deadline, witness: true, refineDepth: DEEP_REFINEMENT });
