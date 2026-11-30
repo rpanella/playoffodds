@@ -73,6 +73,16 @@ return [
             'after_commit' => false,
         ],
 
+        // The long scenarios run (D86): hours a job, so a job is only handed out again long after its time is up.
+        'redis-long' => [
+            'driver' => 'redis',
+            'connection' => env('REDIS_QUEUE_CONNECTION', 'default'),
+            'queue' => env('SNAPSHOT_LONG_SCENARIOS_QUEUE', 'scenarios-long'),
+            'retry_after' => (int) env('REDIS_LONG_QUEUE_RETRY_AFTER', 14 * 3600),
+            'block_for' => null,
+            'after_commit' => false,
+        ],
+
         'deferred' => [
             'driver' => 'deferred',
         ],

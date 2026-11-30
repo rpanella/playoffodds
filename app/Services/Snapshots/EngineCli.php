@@ -2,7 +2,9 @@
 
 namespace App\Services\Snapshots;
 
+use Closure;
 use Illuminate\Support\Facades\Process;
+use Illuminate\Support\Sleep;
 
 /**
  * Runs the engine's bundled command-line tools (02 §3 step 6): JSON in on stdin, JSON out on stdout,
@@ -42,15 +44,71 @@ class EngineCli
     }
 
     /**
-     * This week's clinching and elimination scenarios (features/14 §5). The input carries the clinch statuses for
-     * the same results (`clinch_statuses`), so settled targets are skipped.
+     * This week's clinching and elimination scenarios (features/14 §5), for `snapshots.scenarios.total_ms`. The input
+     * carries the clinch statuses for the same results (`clinch_statuses`), so settled targets are skipped, and
+     * optionally earlier runs to start from (`earlier_scenarios`, D86).
      *
      * @param  array<string, mixed>  $input
      * @return array<string, mixed>
      */
     public function scenarios(array $input): array
     {
-        return $this->run('scenarios', [config()->string('snapshots.engine.standings'), 'scenarios'], $input);
+        $totalMs = (string) config()->integer('snapshots.scenarios.total_ms');
+
+        return $this->run('scenarios', [config()->string('snapshots.engine.standings'), 'scenarios', '--total-ms', $totalMs], $input);
+    }
+
+    /**
+     * The week's long scenarios run (D86): without caps, for up to `$totalMs`, at the lowest priority, with a heap of
+     * `$memoryMb`. Its input and output go through files, since a run of hours reads and writes only at its start
+     * and end, and the output comes back as JSON text with the engine's summary of it: decoded, a long run's lists
+     * can take more memory than PHP has. Every `$checkSeconds` it asks `$stopIf`, and stops the run when that gives a
+     * reason.
+     *
+     * @param  array<string, mixed>  $input
+     * @param  Closure(): ?string  $stopIf
+     * @return array{summary: array<string, mixed>, json: string}|string The output, or the reason the run was stopped.
+     */
+    public function scenariosLong(array $input, int $totalMs, int $memoryMb, int $checkSeconds, Closure $stopIf): array|string
+    {
+        $in = tempnam(sys_get_temp_dir(), 'podds-scenarios-');
+        if ($in === false || file_put_contents($in, InputBuilder::json($input)) === false) {
+            throw new SnapshotException('Could not write the input of the long scenarios run');
+        }
+        $out = "{$in}.out";
+        $command = [config()->string('snapshots.engine.node'), "--max-old-space-size={$memoryMb}", config()->string('snapshots.engine.standings'),
+            'scenarios', '--uncapped', '--total-ms', (string) $totalMs, '--in', $in, '--out', $out];
+        if (PHP_OS_FAMILY !== 'Windows') {
+            $command = ['nice', '-n', '19', ...$command]; // the site and the other jobs come first
+        }
+        try {
+            // The run stops itself at `$totalMs`; the timeout is for one that doesn't.
+            $process = Process::timeout(intdiv($totalMs, 1000) + 1800)->start($command);
+            while ($process->running()) {
+                Sleep::for($checkSeconds)->seconds();
+                $reason = $stopIf();
+                if ($reason !== null) {
+                    $process->stop();
+
+                    return $reason;
+                }
+                $process->ensureNotTimedOut();
+            }
+            $result = $process->wait();
+            if ($result->failed()) {
+                throw new SnapshotException("Engine scenarios (long) failed (exit {$result->exitCode()}): {$this->errorMessage($result->errorOutput())}");
+            }
+            $summary = json_decode($result->output(), true);
+            $json = is_file($out) ? file_get_contents($out) : false;
+            if (! is_array($summary) || $json === false || $json === '') {
+                throw new SnapshotException('Engine scenarios (long) wrote no JSON result');
+            }
+
+            return ['summary' => $summary, 'json' => $json];
+        } finally {
+            @unlink($in);
+            @unlink($out);
+        }
     }
 
     /**
@@ -99,9 +157,7 @@ class EngineCli
             ->run([config()->string('snapshots.engine.node'), ...$args]);
 
         if ($result->failed()) {
-            $error = json_decode($result->errorOutput(), true);
-            $message = is_array($error) && is_string($error['message'] ?? null) ? $error['message'] : trim($result->errorOutput());
-            throw new SnapshotException("Engine {$tool} failed (exit {$result->exitCode()}): {$message}");
+            throw new SnapshotException("Engine {$tool} failed (exit {$result->exitCode()}): {$this->errorMessage($result->errorOutput())}");
         }
         $output = json_decode($result->output(), true);
         if (! is_array($output)) {
@@ -109,5 +165,13 @@ class EngineCli
         }
 
         return $output;
+    }
+
+    /** The CLI's JSON error message, or its stderr as it is. */
+    private function errorMessage(string $stderr): string
+    {
+        $error = json_decode($stderr, true);
+
+        return is_array($error) && is_string($error['message'] ?? null) ? $error['message'] : trim($stderr);
     }
 }

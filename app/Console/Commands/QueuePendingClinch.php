@@ -6,6 +6,7 @@ use App\Jobs\ComputeClinch;
 use App\Models\CurrentSnapshot;
 use App\Models\Snapshot;
 use App\Services\Snapshots\ClinchRunner;
+use App\Services\Snapshots\LongScenarioRunner;
 use App\Services\Snapshots\ScenarioRunner;
 use App\Services\Snapshots\SolverReproof;
 use Illuminate\Console\Attributes\Description;
@@ -21,7 +22,7 @@ class QueuePendingClinch extends Command
      * already queued or running holds its uniqueness lock, so this doesn't add a second one. The scenarios likewise,
      * once the snapshot's clinch statuses are settled.
      */
-    public function handle(ClinchRunner $runner, ScenarioRunner $scenarios): int
+    public function handle(ClinchRunner $runner, ScenarioRunner $scenarios, LongScenarioRunner $longRunner): int
     {
         // Published by a run from before the clinch job (a deploy mid-run): its statuses are written.
         $legacy = Snapshot::where('status', Snapshot::STATUS_PUBLISHED)
@@ -58,6 +59,23 @@ class QueuePendingClinch extends Command
             }
         }
         $this->components->info("{$queued} pending scenario lists queued (once their statuses are in), {$skipped} no longer current skipped");
+
+        // The week's long scenarios runs (D86): those still waiting, should a dispatch have been lost (one whose week
+        // has passed skips itself when it starts); those whose worker was lost, queued again once; then a current
+        // snapshot not yet started from the week's finished run, should its refresh have been lost, or still waiting
+        // for a run of its own because the one it waited on failed or was lost.
+        $long = Snapshot::where('long_scenarios_status', Snapshot::LONG_SCENARIOS_PENDING)->get();
+        foreach ($long as $snapshot) {
+            LongScenarioRunner::dispatch($snapshot);
+        }
+        $stale = $longRunner->retryStale();
+        if ($long->isNotEmpty() || $stale > 0) {
+            $this->components->info("{$long->count()} pending long scenario runs queued (unless already queued), {$stale} lost ones queued again or marked failed");
+        }
+        foreach (Snapshot::whereIn('id', $current->keys())->get() as $snapshot) {
+            $scenarios->refreshIfBehind($snapshot);
+            LongScenarioRunner::queueIfWanted($snapshot);
+        }
 
         // The solver's eliminations not yet searched again without it (D73), should a dispatch have been lost.
         foreach (Snapshot::whereIn('id', $current->keys())->get() as $snapshot) {

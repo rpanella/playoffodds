@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import highsLoader from 'highs';
 import { describe, expect, it } from 'vitest';
-import { computeClinch, computeScenarios, InputError, prepareSeason, SeasonState, weekOf, type Scenario, type StandingsInput } from '../src';
+import { computeClinch, computeScenarios, InputError, prepareSeason, SeasonState, weekOf, type Scenario, type ScenariosOutput, type StandingsInput } from '../src';
 import { ANY, covers, irredundant, primeImplicants, type Cube } from '../src/clinch/implicants';
 import type { IntegerSolver } from '../src/clinch/milp';
 import { CLINCH_TARGETS, type ClinchTarget } from '../src/clinch/problem';
@@ -335,6 +335,122 @@ describe('clinching scenarios', () => {
     expect(sc.by_solver).toBe(true);
     expect(sc.alternatives.map((alt) => alt.map((c) => `${c.team} ${c.result}`))).toEqual([['nfl-kc win']]);
   }, 120_000);
+});
+
+describe('earlier runs carried in (D86)', () => {
+  /** The input with game `id` final: a home win, an away win or a tie by `kind`. */
+  const play = (input: StandingsInput, id: string, kind: number): StandingsInput => ({
+    ...input,
+    games: input.games.map((g) =>
+      g.id !== id ? g : { ...g, status: 'final' as const, home_score: kind % 3 === 2 ? 17 : kind % 3 === 0 ? 20 : 10, away_score: kind % 3 === 2 ? 17 : kind % 3 === 0 ? 10 : 20 },
+    ),
+  });
+  const lists = (out: ReturnType<typeof computeScenarios>) => out.scenarios.map((sc) => ({ team: sc.team, target: sc.target, outcome: sc.outcome, complete: sc.complete, alternatives: sc.alternatives }));
+  const opts = { maxNodes: 1_000_000, maxCubes: 100_000 };
+
+  it.each(SEASONS.slice(0, 12))('give the lists a fresh run gives once a game is played (seed $seed)', ({ seed, perTeam, unplayed, nfc, same, now }) => {
+    const before = season(seed, perTeam, unplayed, nfc, same, now);
+    const earlier = computeScenarios(before, opts);
+    // Also from a run cut short: what it listed still holds.
+    const short = computeScenarios(before, { maxNodes: 1_000_000, maxCubes: 2 });
+    expect(short.scenarios.some((sc) => !sc.complete)).toBe(true);
+    const input = play(before, earlier.games[seed % earlier.games.length]!, seed);
+    const fresh = computeScenarios(input, opts);
+    expect(fresh.scenarios.every((sc) => sc.complete)).toBe(true);
+    for (const from of [earlier, short]) {
+      const carried = computeScenarios(input, { ...opts, earlier: [{ input: before, output: from }] });
+      expect(carried.earlier).toEqual([{ as_of: null, used: true, ways: expect.any(Number) }]);
+      expect(lists(carried)).toEqual(lists(fresh));
+    }
+  });
+
+  it('keep every way of a complete list carried in, past the cap on the length of a list', () => {
+    const before = season(7001, 10, 7, 0, 0.75, 4);
+    const earlier = computeScenarios(before, { ...opts, uncapped: true });
+    const input = play(before, earlier.games[0]!, 1);
+    const fresh = computeScenarios(input, { ...opts, uncapped: true });
+    const long = fresh.scenarios.filter((sc) => sc.alternatives.length > 1);
+    expect(long.length).toBeGreaterThan(0);
+    // Capped at one way, a fresh run cuts those lists; one carrying the earlier ways keeps them complete.
+    expect(computeScenarios(input, { ...opts, maxAlternatives: 1 }).scenarios.filter((sc) => !sc.complete).length).toBeGreaterThanOrEqual(long.length);
+    const carried = computeScenarios(input, { ...opts, maxAlternatives: 1, earlier: [{ input: before, output: earlier }] });
+    const carriedLong = carried.scenarios.filter((sc) => (sc.earlier_ways ?? 0) > 0 && sc.alternatives.length > 1);
+    expect(carriedLong.length).toBeGreaterThan(0);
+    const byKey = new Map(lists(fresh).map((l) => [`${l.team}|${l.target}|${l.outcome}`, l]));
+    for (const sc of carriedLong) expect({ complete: sc.complete, alternatives: sc.alternatives }).toEqual({ complete: true, alternatives: byKey.get(`${sc.team}|${sc.target}|${sc.outcome}`)!.alternatives });
+    // A run cut short before it settles the rest still lists every way carried in.
+    const short = computeScenarios(input, { maxNodes: 1_000_000, maxCubes: 1, maxAlternatives: 1, earlier: [{ id: 'long', input: before, output: earlier }] });
+    expect(short.earlier).toEqual([{ id: 'long', as_of: null, used: true, ways: expect.any(Number) }]);
+    for (const sc of short.scenarios.filter((x) => (x.earlier_ways ?? 0) > 1)) {
+      const all = byKey.get(`${sc.team}|${sc.target}|${sc.outcome}`)!.alternatives;
+      expect(sc.alternatives.length, `${sc.team} ${sc.target} ${sc.outcome}`).toBeGreaterThanOrEqual(Math.min(all.length, sc.earlier_ways!));
+      expect(sc.alternatives.length).toBeGreaterThan(1);
+    }
+    expect(short.scenarios.some((x) => (x.earlier_ways ?? 0) > 1 && !x.complete)).toBe(true);
+  });
+
+  it('carry the 2024 week 18 lists past its first game', () => {
+    const full = JSON.parse(readFileSync(fileURLToPath(new URL('../fixtures/nfl/golden/2024.input.json', import.meta.url)), 'utf8')) as StandingsInput;
+    const opener = Math.min(...full.games.map((g) => Date.parse(g.start!)));
+    const games = full.games.map((g) => ({ ...g, week: weekOf(opener, Date.parse(g.start!)) }));
+    const before = { ...full, games: games.map((g) => (g.week < 18 ? g : { ...g, status: 'scheduled' as const, home_score: null, away_score: null })) };
+    const earlier = computeScenarios(before, { maxNodes: 1_000_000 });
+    // The week's first game as it ended.
+    const first = earlier.games[0]!;
+    const input = { ...before, games: before.games.map((g) => (g.id === first ? games.find((x) => x.id === first)! : g)) };
+    const fresh = computeScenarios(input, { maxNodes: 1_000_000 });
+    const carried = computeScenarios(input, { maxNodes: 1_000_000, earlier: [{ input: before, output: earlier }] });
+    expect(carried.games).toEqual(earlier.games.slice(1));
+    expect(lists(carried)).toEqual(lists(fresh));
+    expect(carried.scenarios.some((sc) => (sc.earlier_ways ?? 0) > 0)).toBe(true);
+    expect(fresh.scenarios.every((sc) => sc.complete)).toBe(true);
+    // A list whose earlier ways rest on the integer program does too, so they are searched again without it.
+    const solved = { ...earlier, scenarios: earlier.scenarios.map((sc) => ({ ...sc, by_solver: true })) };
+    const resting = computeScenarios(input, { maxNodes: 1_000_000, earlier: [{ input: before, output: solved }] });
+    expect(resting.scenarios.filter((sc) => (sc.earlier_ways ?? 0) > 0).every((sc) => sc.by_solver)).toBe(true);
+    expect(carried.scenarios.some((sc) => sc.by_solver)).toBe(false);
+  });
+
+  it('leave out an earlier run unless results were only added, by this engine', () => {
+    const before = season(7000, 9, 6, 0, 0.75, 3);
+    const earlier = computeScenarios(before, opts);
+    const input = play(before, earlier.games[0]!, 0);
+    const fresh = lists(computeScenarios(input, opts));
+    const final = before.games.find((g) => g.status === 'final')!;
+    const rescored = { ...before, games: before.games.map((g) => (g === final ? { ...g, home_score: g.home_score! + 1 } : g)) };
+    const moved = { ...before, games: before.games.filter((g) => g.id !== before.games.find((x) => x.status === 'scheduled' && !earlier.games.includes(x.id))!.id) };
+    // A result the earlier run had that this input doesn't.
+    const ahead = play(before, earlier.games[1]!, 0);
+    const cases: [string, StandingsInput, ScenariosOutput][] = [
+      ['changed', rescored, earlier],
+      ['another schedule', moved, earlier],
+      ['changed', ahead, earlier],
+      ['another engine', before, { ...earlier, engine_version: '0.0.0' }],
+      ['another league or season', { ...before, season: before.season - 1 }, { ...earlier, season: before.season - 1 }],
+    ];
+    for (const [reason, from, output] of cases) {
+      // Each the other way round from `input`: `from` is what the earlier run was given.
+      const out = computeScenarios(input, { ...opts, earlier: [{ input: from, output }] });
+      expect(out.earlier, reason).toEqual([{ as_of: null, used: false, reason: expect.stringContaining(reason), ways: 0 }]);
+      expect(lists(out)).toEqual(fresh);
+    }
+  });
+
+  it('drop a way a result since then breaks, and the conditions results meet', () => {
+    const before = season(7004, 10, 6, 0, 0.75, 3);
+    const earlier = computeScenarios(before, opts);
+    // A list with a way that sets the first game, and its result against that way.
+    const g = earlier.games[0]!;
+    const sc = earlier.scenarios.find((x) => x.alternatives.some((alt) => alt.some((c) => c.game === g && c.results.length === 1)))!;
+    expect(sc).toBeDefined();
+    const way = sc.alternatives.find((alt) => alt.some((c) => c.game === g && c.results.length === 1))!;
+    const against = (['home', 'away', 'tie'] as const).find((r) => r !== way.find((c) => c.game === g)!.results[0])!;
+    const input = play(before, g, against === 'home' ? 0 : against === 'away' ? 1 : 2);
+    const carried = computeScenarios(input, { ...opts, earlier: [{ input: before, output: earlier }] });
+    expect(lists(carried)).toEqual(lists(computeScenarios(input, opts)));
+    // No way names a game already played.
+    expect(carried.scenarios.every((x) => x.alternatives.every((alt) => alt.every((c) => c.game !== g)))).toBe(true);
+  });
 });
 
 describe('prime implicants', () => {

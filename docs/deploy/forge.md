@@ -63,6 +63,9 @@ REDIS_PORT=6379
 # Laravel re-runs a queued job it thinks has died after this many seconds. The default (90) is shorter than
 # the after-finals job's 10-minute limit, so a slow SportsCrunch call could start a duplicate run.
 REDIS_QUEUE_RETRY_AFTER=660   # also above the clinch job's 6-minute limit
+# The week's long scenarios run (D86) takes hours, so it has its own connection, `redis-long`, whose retry_after
+# (REDIS_LONG_QUEUE_RETRY_AFTER, 14 hours by default) outlasts its 12-hour limit (SNAPSHOT_LONG_SCENARIOS_TOTAL_MS).
+SNAPSHOT_LONG_SCENARIOS_CONNECTION=redis-long
 
 FILESYSTEM_DISK=local
 MAIL_MAILER=log
@@ -118,7 +121,8 @@ Set these up after the first deploy, once the site's `current` directory exists.
 - **Scheduler:** turn on Forge's Laravel scheduler for the site (`php artisan schedule:run` every minute). It runs the
   daily snapshot at 9:00 ET, the `snapshot:watch` poll every 10 minutes and the `snapshot:clinch` check every 5
   minutes (`php artisan schedule:list` shows all three).
-- **Queue workers:** add two workers (Forge daemons), each with connection `redis`, sleep `3` and 1 process:
+- **Queue workers:** add three workers (Forge daemons), each with sleep `3` and 1 process; the first two with
+  connection `redis`:
   - queue `default`, timeout `600`: the after-finals checks queued by webhooks and polls, which publish odds and standings.
   - queue `clinch`, timeout `420`: the clinch searches queued after a publish with new results (02 §3 step 8), and
     then that snapshot's clinching scenarios (step 9), then, when any of its eliminations rest on the HiGHS solver,
@@ -127,6 +131,14 @@ Set these up after the first deploy, once the site's `current` directory exists.
     dependency, loaded at run time); the clinch diagnostics record `solver: false` if it failed to load. On the t3.small the two workers can run at once, one vCPU each; watch the
     CPU credit balance on game days. A job that failed twice shows in `php artisan queue:failed`;
     `php artisan queue:retry all` runs it again.
+  - connection `redis-long`, queue `scenarios-long`, timeout `45600`: the week's long scenarios run (D86), queued
+    when a snapshot's scenarios job leaves a list incomplete, one a week. It runs the engine for up to 12 hours at the
+    lowest priority (`nice -n 19`) with a 1 GB heap (`SNAPSHOT_LONG_SCENARIOS_MEMORY_MB`), so the site and the other
+    workers come first, then has the clinch worker compute the current snapshot's lists again from it.
+    `SNAPSHOT_LONG_SCENARIOS=false` turns it off. Its outcome is in the snapshot's `long_scenarios_status` and
+    diagnostics (`long_scenarios`). One left `running` after a restart is queued again once by `snapshot:clinch`
+    (after its limit and two hours), then marked failed; a failed one isn't retried, and the next snapshot with an
+    incomplete list takes another.
 - **After a deploy that adds or changes the scenarios:** snapshots published before it have none, and pages say
   they're being worked out until the next run with a new engine build publishes. Start one with
   `php artisan snapshot:run nfl`; the clinch worker then computes the statuses and the scenarios.

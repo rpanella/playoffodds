@@ -40,6 +40,26 @@ return [
     // minutes never holds up the next odds run.
     'clinch_queue' => env('SNAPSHOT_CLINCH_QUEUE', 'clinch'),
 
+    // Clinching scenarios (features/14 §5). `total_ms`: the scenarios job's run, within the engine's `timeout`. With
+    // `carry`, each run starts from the last lists of the season whose results it only adds to (D86): their ways
+    // still decide, so a list another run finished stays complete as the week's games are played.
+    'scenarios' => [
+        'total_ms' => (int) env('SNAPSHOT_SCENARIOS_TOTAL_MS', 240000),
+        'carry' => (bool) env('SNAPSHOT_SCENARIOS_CARRY', true),
+        // When the job leaves a list incomplete, one run of hours for the week (D86), at low priority, on its own
+        // queue and worker; its connection's retry_after must outlast it (config/queue.php `redis-long`). It stops
+        // after `total_ms`, or when the week's scenarios move on to the next week; checked every `check_seconds`.
+        'long' => [
+            'enabled' => (bool) env('SNAPSHOT_LONG_SCENARIOS', true),
+            'connection' => env('SNAPSHOT_LONG_SCENARIOS_CONNECTION'),
+            'queue' => env('SNAPSHOT_LONG_SCENARIOS_QUEUE', 'scenarios-long'),
+            'total_ms' => (int) env('SNAPSHOT_LONG_SCENARIOS_TOTAL_MS', 12 * 3600 * 1000),
+            'check_seconds' => (int) env('SNAPSHOT_LONG_SCENARIOS_CHECK_SECONDS', 60),
+            // The run's heap limit (node --max-old-space-size), for a server with little memory.
+            'memory_mb' => (int) env('SNAPSHOT_LONG_SCENARIOS_MEMORY_MB', 1024),
+        ],
+    ],
+
     // Eliminations the integer program proved (D73), searched again by the exact search alone after a snapshot's
     // scenarios: per search, and for the whole run (within the engine's `timeout`).
     'reproof' => [

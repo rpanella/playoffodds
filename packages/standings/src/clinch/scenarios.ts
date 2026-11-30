@@ -44,6 +44,7 @@ import { prepareSeason } from '../standings';
 import { AWAY_WIN, HOME_WIN, TIE, UNPLAYED, type Outcome, type StandingsInput } from '../types';
 import { STANDINGS_VERSION } from '../version';
 import type { ClinchState } from './compute';
+import { earlierWays, listKey, type EarlierReport, type EarlierScenarios } from './earlier';
 import { exactSearch, type ExactResult } from './exact';
 import { ANY, covers, irredundant, meets, primeImplicants, type Cube } from './implicants';
 import type { IntegerSolver } from './milp';
@@ -88,6 +89,8 @@ export interface Scenario {
   searches?: Record<SearchKind, [number, number]>;
   /** With `opts.diagnostics`: cubes kept without a search, because a stronger list for the team had kept them. */
   borrowed?: number;
+  /** Ways an earlier run listed that still decide it, taken as decided without a search (D86), when there are any. */
+  earlier_ways?: number;
   /**
    * Some way listed rests on the integer program (D73): an exact search it settled for this list, or for a stronger
    * one it shares kept cubes with. Re-proved in the background.
@@ -117,6 +120,8 @@ export interface ScenariosOutput {
   scenarios: Scenario[];
   /** Whether an integer-program solver was given (D73). */
   solver: boolean;
+  /** With `opts.earlier`: what became of each earlier run (D86). */
+  earlier?: EarlierReport[];
   runtime_ms: number;
 }
 
@@ -164,6 +169,12 @@ export interface ScenarioOptions {
   diagnostics?: boolean;
   /** An integer-program solver (HiGHS) for eliminations from the top seed or the playoffs (D73). */
   solver?: IntegerSolver;
+  /**
+   * Earlier runs on this season (D86): when results have only been added since, each way they listed, with the results
+   * since applied, is taken as decided without a search, and the rest of each list is searched as before. Their
+   * engine must be this one. A run that doesn't qualify is left out (`ScenariosOutput.earlier` says why).
+   */
+  earlier?: readonly EarlierScenarios[];
 }
 
 /** What every question shares. */
@@ -226,6 +237,9 @@ class Explorer {
   readonly searches: Record<SearchKind, [number, number]> = { out_of_reach: [0, 0], decide: [0, 0], rule_out: [0, 0], transfer: [0, 0], widen: [0, 0], learn: [0, 0] };
   /** Some search here was settled by the integer program (D73). */
   bySolver = false;
+  /** Ways an earlier run listed that still decide it (D86), and whether that run's list rested on the integer program. */
+  given: Cube[] = [];
+  givenBySolver = false;
   /** Regions of this week's results where nothing decides it (each game a mask of results, `ANY` for any), learned. */
   private readonly regions: Cube[] = [];
   private readonly witnesses: Int8Array[] = [];
@@ -333,6 +347,14 @@ class Explorer {
     const s = this.s;
     // A region learned on the way may narrow the cube, or drop it, so this repeats until the cube is settled or split.
     for (;;) {
+      // Inside a way an earlier run listed (D86), or one a stronger list's earlier run did: decided.
+      if (this.given.some((m) => insideWay(cube, m))) return;
+      const carried = this.stronger.find((e) => e.given.some((m) => insideWay(cube, m)));
+      if (carried !== undefined) {
+        this.given.push(carried.given.find((m) => insideWay(cube, m))!);
+        if (carried.givenBySolver) this.givenBySolver = true;
+        return;
+      }
       const region = this.narrow(cube);
       if (region === 'inside') return;
       // Inside a cube this list keeps already: widened, a kept cube reaches across cubes split off elsewhere.
@@ -887,6 +909,15 @@ function within(a: Int8Array, b: Int8Array): boolean {
   return true;
 }
 
+/** Whether every combination in cube `a` is in the masks `m`: `m` allows any result on each game `a` leaves open, and `a`'s on the others. */
+function insideWay(a: Int8Array, m: Cube): boolean {
+  for (let v = 0; v < m.length; v++) {
+    if (m[v] === ANY) continue;
+    if (a[v] === 0 || (m[v]! & (1 << (a[v]! - 1))) === 0) return false;
+  }
+  return true;
+}
+
 const RESULT_BITS: readonly [GameResult, number][] = [['home', 1], ['away', 2], ['tie', 4]];
 
 /**
@@ -1000,6 +1031,17 @@ export function computeScenarios(input: StandingsInput, opts: ScenarioOptions = 
   // top-seed elimination is the slowest list and the least read); within each, stronger targets first, so that
   // what they keep is there for the weaker ones. If the first pass runs out of time, the lists left unexamined are
   // the last of these.
+  // What earlier runs listed (D86), with this week's results since then applied.
+  let earlier: EarlierReport[] | undefined;
+  if (opts.earlier !== undefined) {
+    const carried = earlierWays(opts.earlier, input, idx, baseline, { rulesId: rules.id, method: SCENARIO_METHOD }, games);
+    earlier = carried.reports;
+    for (const e of explorers) {
+      const key = listKey(idx.teamIds[e.team]!, e.target, e.outcome);
+      e.given = carried.ways.get(key) ?? [];
+      e.givenBySolver = carried.bySolver.has(key);
+    }
+  }
   const rank = (e: Explorer) => (e.outcome === 'clinch' ? 0 : e.target === 'top_seed' ? 2 : 1);
   explorers.sort((x, y) => rank(x) - rank(y) || strongestFirst(x).indexOf(x.target) - strongestFirst(y).indexOf(y.target));
 
@@ -1047,25 +1089,31 @@ export function computeScenarios(input: StandingsInput, opts: ScenarioOptions = 
     // How far a club's winning percentage so far is above the team's.
     const pct = (i: number) => (baseline.pctDen(i) === 0 ? 0.5 : baseline.pctNum(i) / baseline.pctDen(i));
     const distance = (i: number) => pct(i) - pct(e.team);
-    const masks = e.kept.map(toMask);
+    const masks = [...e.kept.map(toMask), ...e.given];
     let complete = e.complete;
+    // A list with ways an earlier run listed keeps them all, as a run without caps does: they were proved, by a long
+    // run perhaps, and cutting the list would undo that run's work (D86). Complete, it merges as a run without caps
+    // does too; still incomplete, it merges with no limit on the number of ways but within its time.
+    const carried = e.given.length > 0;
+    const keepsAll = opts.uncapped || carried;
+    const mergesAll = opts.uncapped || (carried && complete);
     // Merging is quick for lists of a readable length; one of hundreds of cubes gets a few seconds, and none past
     // the run's end by more than a little (the CLI's caller has its own limit).
     const merging = performance.now();
-    const deadline = onePass || opts.uncapped || masks.length <= MERGE_ALWAYS ? Infinity : Math.min(merging + MERGE_MS, end + MERGE_GRACE_MS);
-    let cubes: Cube[] | null = primeImplicants(masks, opts.uncapped ? Infinity : 2000, deadline);
+    const deadline = onePass || mergesAll || masks.length <= MERGE_ALWAYS ? Infinity : Math.min(merging + (carried ? 10 : 1) * MERGE_MS, end + MERGE_GRACE_MS);
+    let cubes: Cube[] | null = primeImplicants(masks, keepsAll ? Infinity : 2000, deadline);
     if (cubes === null) {
       cubes = masks; // too many to merge: the cubes found, each still deciding it
       complete = false;
     }
     // A minimal list (D70): ways the others cover between them are left out, the longest first.
-    cubes = irredundant(cubes, opts.uncapped ? Infinity : undefined);
+    cubes = irredundant(cubes, mergesAll ? Infinity : undefined);
     e.ms += performance.now() - merging;
     const size =(c: Cube) => c.reduce((n, m) => n + (m === ANY ? 0 : 1), 0);
     const ownGame = games.findIndex((g) => idx.home[g] === e.team || idx.away[g] === e.team);
     const key = (c: Cube) => Array.from(c, (m) => m).join(',');
     cubes.sort((x, y) => size(x) - size(y) || (ownGame >= 0 ? (x[ownGame] === ANY ? 1 : 0) - (y[ownGame] === ANY ? 1 : 0) : 0) || key(x).localeCompare(key(y)));
-    if (cubes.length > maxAlternatives) {
+    if (cubes.length > maxAlternatives && !keepsAll) {
       cubes = cubes.slice(0, maxAlternatives);
       complete = false;
     }
@@ -1077,8 +1125,9 @@ export function computeScenarios(input: StandingsInput, opts: ScenarioOptions = 
     const searches = opts.diagnostics
       ? { searches: Object.fromEntries(Object.entries(e.searches).map(([k, [n, ms]]) => [k, [n, Math.round(ms)]])) as Scenario['searches'], borrowed: e.borrowed }
       : {};
-    const bySolver = e.bySolver || e.stronger.some((x) => x.bySolver);
-    return { team: idx.teamIds[e.team]!, target: e.target, outcome: e.outcome, complete, alternatives, cubes: e.cubes, runtime_ms: Math.round(e.ms), by_solver: bySolver, ...searches };
+    const bySolver = e.bySolver || (e.givenBySolver && e.given.length > 0) || e.stronger.some((x) => x.bySolver);
+    const given = e.given.length > 0 ? { earlier_ways: e.given.length } : {};
+    return { team: idx.teamIds[e.team]!, target: e.target, outcome: e.outcome, complete, alternatives, cubes: e.cubes, runtime_ms: Math.round(e.ms), by_solver: bySolver, ...searches, ...given };
   });
 
   return {
@@ -1094,6 +1143,7 @@ export function computeScenarios(input: StandingsInput, opts: ScenarioOptions = 
     carried: carried.map((g) => idx.gameIds[g]!),
     scenarios,
     solver: opts.solver !== undefined,
+    ...(earlier !== undefined ? { earlier } : {}),
     runtime_ms: Math.round(performance.now() - started),
   };
 }

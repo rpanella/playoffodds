@@ -1,0 +1,45 @@
+<?php
+
+namespace App\Jobs;
+
+use App\Models\Snapshot;
+use App\Services\Snapshots\ScenarioRunner;
+use Illuminate\Contracts\Queue\ShouldBeUnique;
+use Illuminate\Contracts\Queue\ShouldQueue;
+use Illuminate\Foundation\Queue\Queueable;
+
+/**
+ * A snapshot's scenarios computed again once the week's long run is done (D86), starting from its lists, on the clinch
+ * queue and worker like the scenarios job. Its lists stay as they are if this fails.
+ */
+class RefreshScenarios implements ShouldBeUnique, ShouldQueue
+{
+    use Queueable;
+
+    public int $tries = 2;
+
+    public int $backoff = 60;
+
+    /** The standings tool's own limit (`snapshots.engine.timeout`, 300 s) and the time to load the input. */
+    public int $timeout = 360;
+
+    public int $uniqueFor = 3600;
+
+    public function __construct(public string $snapshotId)
+    {
+        $this->onQueue(config()->string('snapshots.clinch_queue'));
+    }
+
+    public function uniqueId(): string
+    {
+        return $this->snapshotId;
+    }
+
+    public function handle(ScenarioRunner $runner): void
+    {
+        $snapshot = Snapshot::find($this->snapshotId);
+        if ($snapshot !== null) {
+            $runner->refresh($snapshot);
+        }
+    }
+}

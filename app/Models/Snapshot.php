@@ -23,6 +23,8 @@ use Illuminate\Support\Carbon;
  * @property string|null $clinch_status pending, done, skipped or failed; null before publish (02 §3 step 8).
  * @property string|null $clinch_fallback_id While pending, an earlier snapshot whose statuses still hold for this one.
  * @property string|null $scenarios_status pending, done, skipped or failed (features/14 §5); null before publish.
+ * @property string|null $long_scenarios_status pending, running, done, skipped or failed: the week's long scenarios run
+ *                                              started from this snapshot (D86); null when none was.
  * @property string|null $input_path
  * @property string|null $input_sha256
  * @property string|null $content_sha256
@@ -44,7 +46,7 @@ use Illuminate\Support\Carbon;
  * @property Carbon|null $updated_at
  */
 #[Fillable([
-    'id', 'league_id', 'season_id', 'as_of', 'trigger', 'origin', 'status', 'clinch_status', 'clinch_fallback_id', 'scenarios_status', 'input_path',
+    'id', 'league_id', 'season_id', 'as_of', 'trigger', 'origin', 'status', 'clinch_status', 'clinch_fallback_id', 'scenarios_status', 'long_scenarios_status', 'input_path',
     'input_sha256', 'content_sha256', 'results_sha256', 'standings_sha256', 'scenarios_sha256', 'engine_build', 'seed', 'sims', 'engine_version', 'standings_version', 'rules_id', 'runtime_ms',
     'diagnostics', 'error', 'superseded_by_id', 'published_at',
 ])]
@@ -80,6 +82,20 @@ class Snapshot extends Model
     public const SCENARIOS_SKIPPED = 'skipped';
 
     public const SCENARIOS_FAILED = 'failed';
+
+    /**
+     * The week's long scenarios run (`long_scenarios_status`, D86): pending (`ComputeLongScenarios`), running, done
+     * (its output stored), skipped (the week moved on or the tool changed), failed.
+     */
+    public const LONG_SCENARIOS_PENDING = 'pending';
+
+    public const LONG_SCENARIOS_RUNNING = 'running';
+
+    public const LONG_SCENARIOS_DONE = 'done';
+
+    public const LONG_SCENARIOS_SKIPPED = 'skipped';
+
+    public const LONG_SCENARIOS_FAILED = 'failed';
 
     /** @return BelongsTo<League, $this> */
     public function league(): BelongsTo

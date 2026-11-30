@@ -6,7 +6,7 @@ import { availableParallelism } from 'node:os';
 import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads';
 import { InputError } from '@playoffodds/standings';
 import { emptyTallies, mergeTallies, prepareRun, simulateRange, summarize, type SimInput, type Tallies } from '@playoffodds/engine';
-import { readStdinJson, run } from './io';
+import { readInputJson, run } from './io';
 
 interface Job {
   input: SimInput;
@@ -36,7 +36,7 @@ function runInWorker(job: Job): Promise<Tallies> {
 
 if (isMainThread) {
   await run(async () => {
-    const input = await readStdinJson<SimInput>();
+    const input = await readInputJson<SimInput>();
     const threads = threadCount();
     const started = performance.now();
     const prepared = prepareRun(input); // validates before any worker starts
