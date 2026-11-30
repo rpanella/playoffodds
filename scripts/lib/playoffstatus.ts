@@ -32,7 +32,22 @@ export interface Condition {
   opponent: string | null;
 }
 
-export interface Case { number: number | null; conditions: Condition[] }
+/** The line closing a range of cases: how many outcomes of which games the strength tiebreakers need, not which. */
+export interface Tiebreak {
+  /** As shown, e.g. "SOV/SOS TB(s) requiring 2 - 3 game outcomes using the following 3 games - Broncos/Dolphins, ...". */
+  raw: string;
+  outcomes: { min: number; max: number };
+  /** The games as shown, e.g. "Broncos/Dolphins", "Pats/Bills". */
+  games: string[];
+}
+
+export interface Case {
+  number: number | null;
+  /** The last number of a range ("Case 15 - 17"): cases listed once, told apart by the tiebreak games' outcomes. */
+  last?: number;
+  conditions: Condition[];
+  tiebreak?: Tiebreak;
+}
 
 export type SpotState = 'cannot_win' | 'clinched' | 'eliminated' | 'no_cases' | 'cases' | 'unknown';
 
@@ -55,8 +70,8 @@ export interface ScenarioPage {
   week: number | null;
   weeks: number | null;
   gamesConsidered: number | null;
-  /** The week the considered games are from (normally the same as week). */
-  gamesWeek: number | null;
+  /** The weeks the considered games are from: the page's week, and once its Sunday games are played the next too. */
+  gamesWeeks: number[];
   /** The intro paragraph, which states what the list does and does not contain. */
   description: string | null;
   /** The lists with tie outcomes included (the page's default view). */
@@ -89,6 +104,16 @@ export function parseCondition(line: string): Condition {
   return m ? { raw, team: m[1], verb: m[2], opponent: m[3] } : { raw, team: null, verb: null, opponent: null };
 }
 
+const TIEBREAK = /^SOV\/SOS TB\(s\) requiring (\d+)(?:\s*-\s*(\d+))? game outcomes? using the following (?:(\d+) )?games? - (.+)$/i;
+
+function parseTiebreak(line: string, where: string, warnings: string[]): Tiebreak | null {
+  const m = TIEBREAK.exec(line);
+  if (!m) return null;
+  const games = m[4].split(/\s*,\s*and\s+|\s*,\s*|\s+and\s+/).filter((g) => g !== '');
+  if (m[3] !== undefined && Number(m[3]) !== games.length) warnings.push(`${where}: ${m[3]} tiebreak games stated, ${games.length} listed`);
+  return { raw: line, outcomes: { min: Number(m[1]), max: Number(m[2] ?? m[1]) }, games };
+}
+
 function statementState(statement: string): SpotState {
   if (/cannot win/i.test(statement)) return 'cannot_win';
   if (/\bno\b.*\bcases\b.*\bfound\b/i.test(statement)) return 'no_cases';
@@ -115,14 +140,17 @@ function parseSpots(html: string, where: string, warnings: string[]): Spot[] {
     for (const p of paragraphs) {
       const lines = p.split(/<br\s*\/?>/i).map(text).filter((l) => l !== '');
       if (lines.length === 0) continue;
-      const c = /^Case (\d+)$/i.exec(lines[0]);
+      const c = /^Case (\d+)(?:\s*-\s*(\d+))?$/i.exec(lines[0]);
       if (c) {
-        const conditions = lines.slice(1).map(parseCondition);
+        const name = `${where} spot ${spot.number} case ${c[2] === undefined ? c[1] : `${c[1]}-${c[2]}`}`;
+        const last = lines.length > 1 ? parseTiebreak(lines[lines.length - 1], name, warnings) : null;
+        const conditions = lines.slice(1, last ? -1 : undefined).map(parseCondition);
         for (const condition of conditions) {
-          if (condition.verb === null) warnings.push(`${where} spot ${spot.number} case ${c[1]}: unrecognized condition "${condition.raw}"`);
+          if (condition.verb === null) warnings.push(`${name}: unrecognized condition "${condition.raw}"`);
         }
-        if (conditions.length === 0) warnings.push(`${where} spot ${spot.number} case ${c[1]}: no conditions`);
-        spot.cases.push({ number: Number(c[1]), conditions });
+        if (conditions.length === 0) warnings.push(`${name}: no conditions`);
+        if ((c[2] === undefined) !== (last === null)) warnings.push(`${name}: ${last ? 'a tiebreak line on a single case' : 'a range without a tiebreak line'}`);
+        spot.cases.push({ number: Number(c[1]), ...(c[2] === undefined ? {} : { last: Number(c[2]) }), conditions, ...(last ? { tiebreak: last } : {}) });
       } else {
         statements.push(lines.join(' '));
       }
@@ -165,7 +193,7 @@ export function parseScenarioPage(html: string): ScenarioPage {
   const week = weekInfo ? /Week (\d+) of (\d+)/i.exec(weekInfo) : null;
   const title = first(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
   const description = first(/<div class="description">[\s\S]*?<p[^>]*>([\s\S]*?)<\/p>/i);
-  const games = description ? /A total of (\d+) games? from week (\d+) (?:was|were) considered/i.exec(description) : null;
+  const games = description ? /A total of (\d+) games? from weeks? (\d+(?:(?:\s*,\s*and\s+|\s*,\s*|\s+and\s+)\d+)*) (?:was|were) considered/i.exec(description) : null;
 
   const heading = title ? /^(.+?) (?:Playoff Spot )?(Clinch|Eliminat)\w* Options$/i.exec(title) : null;
   const kind: PageKind | null = heading ? (heading[2].toLowerCase() === 'clinch' ? 'clinch' : 'eliminate') : null;
@@ -193,7 +221,7 @@ export function parseScenarioPage(html: string): ScenarioPage {
     week: week ? Number(week[1]) : null,
     weeks: week ? Number(week[2]) : null,
     gamesConsidered: games ? Number(games[1]) : null,
-    gamesWeek: games ? Number(games[2]) : null,
+    gamesWeeks: games ? (games[2].match(/\d+/g) ?? []).map(Number) : [],
     description,
     withTies,
     withoutTies,

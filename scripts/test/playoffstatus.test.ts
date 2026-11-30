@@ -16,8 +16,35 @@ describe('PAGES', () => {
 describe('parseScenarioPage', () => {
   it('reads the header of an elimination page', () => {
     const page = fixture('cardinalseliminate');
-    expect(page).toMatchObject({ team: 'Cardinals', kind: 'eliminate', asOf: 'Sun Nov 29 4:30 pm', week: 12, weeks: 18, gamesConsidered: 5, gamesWeek: 12, warnings: [] });
+    expect(page).toMatchObject({ team: 'Cardinals', kind: 'eliminate', asOf: 'Sun Nov 29 4:30 pm', week: 12, weeks: 18, gamesConsidered: 5, gamesWeeks: [12], warnings: [] });
     expect(page.description).toContain('The list may not contain all possible combinations.');
+  });
+
+  // Captured Mon Nov 30 2026, 12:55 am ET, after Sunday night's game: Monday night's game and week 13.
+  it('reads games considered from two weeks', () => {
+    const page = fixture('buccaneerseliminate-w13');
+    expect(page).toMatchObject({ asOf: 'Sun Nov 29 11:30 pm', week: 12, gamesConsidered: 15, gamesWeeks: [12, 13], warnings: [] });
+  });
+
+  it('reads a range of cases told apart by tiebreak games', () => {
+    const page = fixture('buccaneerseliminate-w13');
+    expect(page.withTies[0].cases.find((c) => c.number === 15)).toEqual({
+      number: 15,
+      last: 17,
+      conditions: [
+        { raw: 'Lions beat the Falcons', team: 'Lions', verb: 'beat', opponent: 'Falcons' },
+        { raw: 'Packers beat the Saints', team: 'Packers', verb: 'beat', opponent: 'Saints' },
+        { raw: 'Seahawks tie the Cowboys', team: 'Seahawks', verb: 'tie', opponent: 'Cowboys' },
+        { raw: 'Bears beat the Jaguars', team: 'Bears', verb: 'beat', opponent: 'Jaguars' },
+      ],
+      tiebreak: {
+        raw: 'SOV/SOS TB(s) requiring 2 - 3 game outcomes using the following 3 games - Broncos/Dolphins, Pats/Bills, and Steelers/Texans',
+        outcomes: { min: 2, max: 3 },
+        games: ['Broncos/Dolphins', 'Pats/Bills', 'Steelers/Texans'],
+      },
+    });
+    expect(page.withTies[1].cases.find((c) => c.number === 41)?.tiebreak).toMatchObject({ outcomes: { min: 2, max: 2 }, games: ['Rams/Chiefs', 'Broncos/Dolphins'] });
+    expect(page.withTies[0].cases.find((c) => c.number === 14)).not.toHaveProperty('last');
   });
 
   it('reads each spot with its label and state', () => {
