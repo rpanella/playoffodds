@@ -22,6 +22,22 @@ class EngineCli
     }
 
     /**
+     * Paired runs (features/13 §2): each of `$gameIds` forced both ways on the same `$sims` sims of the input.
+     *
+     * @param  array<string, mixed>  $input
+     * @param  list<string>  $gameIds  engine game IDs, all still to play
+     * @return array<string, mixed>
+     */
+    public function paired(array $input, array $gameIds, int $sims): array
+    {
+        return $this->run('simulate', [
+            config()->string('snapshots.engine.simulate'),
+            '--paired-games='.implode(',', $gameIds),
+            "--paired-sims={$sims}",
+        ], $input);
+    }
+
+    /**
      * Standings and seeds if the season ended at the input's `as_of`.
      *
      * @param  array<string, mixed>  $input

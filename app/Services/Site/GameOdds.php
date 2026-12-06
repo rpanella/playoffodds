@@ -4,6 +4,7 @@ namespace App\Services\Site;
 
 use App\Models\Game;
 use App\Models\GameConditional;
+use App\Models\GamePairedOdds;
 use App\Models\Season;
 use App\Models\SeasonTeam;
 use App\Models\Snapshot;
@@ -12,12 +13,13 @@ use App\Models\TeamOdds;
 use Illuminate\Database\Eloquent\Collection;
 
 /**
- * Odds by the result of each game still to play (features/13), from the current snapshot's counts: this week's games
- * with each team's odds if it wins or loses, a team's rooting guide for the week and what each of its games is worth.
+ * Odds by the result of each game still to play (features/13), from the current snapshot: this week's games with each
+ * team's odds if it wins or loses, a team's rooting guide for the week and what each of its games is worth.
  *
- * A swing (odds if the home team wins minus odds if the away team wins) comes from two sets of sims, so it carries
- * their sampling noise. One under a point, or within two standard errors, is reported as not mattering; with too few
- * sims for either result there's no swing at all (null), which is not the same as one that doesn't matter.
+ * This week's games come from the paired runs once written (each game forced both ways on the same sims, D88), the
+ * rest from the run's counts (the worlds where the game went each way, D87). A swing (odds if the home team wins minus
+ * if the away team wins) carries sampling noise either way: one under a point, or within two standard errors, is
+ * reported as not mattering; with too few sims for a result there's no swing at all (null), which is not the same.
  */
 class GameOdds
 {
@@ -48,32 +50,35 @@ class GameOdds
         if ($window === null) {
             return self::counted($snapshot) ? ['week' => null, 'games' => []] : null;
         }
-        $counts = GameConditional::where('snapshot_id', $snapshot->id)->whereIn('game_id', $window['games']->modelKeys())
-            ->with('seasonTeam.team')->get()->groupBy('game_id');
+        $ids = $window['games']->modelKeys();
+        $counts = GameConditional::where('snapshot_id', $snapshot->id)->whereIn('game_id', $ids)->with('seasonTeam.team')->get()->groupBy('game_id');
+        $paired = GamePairedOdds::where('snapshot_id', $snapshot->id)->whereIn('game_id', $ids)->with('seasonTeam.team')->get()->groupBy('game_id');
         $now = TeamOdds::where('snapshot_id', $snapshot->id)->get()->keyBy('season_team_id');
         $tz = $season->league->timezone;
 
-        $games = $window['games']->map(function (Game $g) use ($counts, $now, $tz): array {
-            $rows = $counts[$g->id];
+        $games = $window['games']->map(function (Game $g) use ($counts, $paired, $now, $tz): array {
+            $rows = $paired[$g->id] ?? $counts[$g->id];
             $byTeam = $rows->keyBy('season_team_id');
-            $side = function (int $seasonTeamId, Team $team, bool $home) use ($byTeam, $rows, $now): array {
-                $c = self::row($byTeam[$seasonTeamId] ?? null, $rows->first());
+            $estimate = fn (int $seasonTeamId): array => self::estimate($byTeam[$seasonTeamId] ?? null, $rows->first());
+            $side = function (int $seasonTeamId, Team $team, bool $home) use ($estimate, $now): array {
+                $e = $estimate($seasonTeamId);
                 $o = $now[$seasonTeamId] ?? null;
 
                 return self::team($team) + [
                     'now' => $o === null ? null : ['playoffs' => $o->p_playoffs, 'division' => $o->p_division, 'top_seed' => $o->p_top_seed],
-                    'win' => self::odds($c, $home ? 'home' : 'away'),
-                    'lose' => self::odds($c, $home ? 'away' : 'home'),
+                    'win' => $home ? $e['if_home'] : $e['if_away'],
+                    'lose' => $home ? $e['if_away'] : $e['if_home'],
                 ];
             };
             $others = $byTeam->except([$g->home_season_team_id, $g->away_season_team_id])
-                ->map(fn (GameConditional $c): array => ['row' => $c, 'swing' => self::swing($c)])
+                ->map(fn (GameConditional|GamePairedOdds $row): array => ['row' => $row, 'swing' => self::estimate($row, $row)['swing']])
                 ->filter(fn (array $x): bool => $x['swing'] !== null && $x['swing']['matters'])
                 ->sortByDesc(fn (array $x): float => abs($x['swing']['value']))
                 ->take(3)
                 ->map(fn (array $x): array => self::team($x['row']->seasonTeam->team) + ['swing' => $x['swing'], 'root_for' => self::rootFor($g, $x['swing'])]);
 
             return self::gameInfo($g, $tz) + [
+                'forced' => isset($paired[$g->id]),
                 'home' => $side($g->home_season_team_id, $g->homeTeam->team, true),
                 'away' => $side($g->away_season_team_id, $g->awayTeam->team, false),
                 'others' => array_values($others->all()),
@@ -99,35 +104,52 @@ class GameOdds
         }
         $tz = $season->league->timezone;
         $mine = GameConditional::where('snapshot_id', $snapshot->id)->where('season_team_id', $team->id)->get()->keyBy('game_id');
-        // Each game's sims by result, the same on all its rows: for a game where the team has none (0 everywhere).
+        // Each game's sims by result (counted) or per forced result (paired), the same on all its rows: for a game
+        // where the team has none (0 everywhere).
         $sims = GameConditional::where('snapshot_id', $snapshot->id)
             ->select('game_id')
             ->selectRaw('max(sims_home) as sims_home, max(sims_away) as sims_away, max(sims_tie) as sims_tie')
             ->groupBy('game_id')
             ->get()
             ->keyBy('game_id');
-        $rowOf = fn (Game $g): GameConditional => self::row($mine[$g->id] ?? null, $sims[$g->id]);
+        $pairedSims = GamePairedOdds::where('snapshot_id', $snapshot->id)
+            ->select('game_id')
+            ->selectRaw('max(sims) as sims')
+            ->groupBy('game_id')
+            ->get()
+            ->keyBy('game_id');
+        // Read after which games are paired: a batch is written in one transaction, so a game seen paired above has all
+        // its rows here. Read before, a batch landing between the two would show the team at 0 in those games.
+        $minePaired = GamePairedOdds::where('snapshot_id', $snapshot->id)->where('season_team_id', $team->id)->get()->keyBy('game_id');
+        $estimateOf = fn (Game $g): array => isset($pairedSims[$g->id])
+            ? self::estimate($minePaired[$g->id] ?? null, $pairedSims[$g->id])
+            : self::estimate($mine[$g->id] ?? null, $sims[$g->id]);
         $isOwn = fn (Game $g): bool => in_array($team->id, [$g->home_season_team_id, $g->away_season_team_id], true);
-        $byGame = fn (Game $g): array => self::gameInfo($g, $tz) + self::effect($g, $rowOf($g)) + ['own' => $isOwn($g)];
+        $byGame = function (Game $g) use ($tz, $estimateOf, $isOwn): array {
+            $e = $estimateOf($g);
+
+            return self::gameInfo($g, $tz) + $e + ['root_for' => $e['swing'] === null ? null : self::rootFor($g, $e['swing']), 'own' => $isOwn($g)];
+        };
         $matters = fn (array $x): bool => $x['swing'] !== null && $x['swing']['matters'];
 
         $windowIds = $window['games']->modelKeys();
         $rooting = $games->filter(fn (Game $g): bool => in_array($g->id, $windowIds, true))->map($byGame)
             ->sortBy(fn (array $x): array => $matters($x) ? [0, -abs($x['swing']['value'])] : [1, 0]);
 
-        $schedule = $games->filter($isOwn)->map(function (Game $g) use ($team, $rowOf, $tz): array {
+        $schedule = $games->filter($isOwn)->map(function (Game $g) use ($team, $estimateOf, $tz): array {
             $home = $g->home_season_team_id === $team->id;
-            $c = $rowOf($g);
-            $swing = self::swing($c);
+            $e = $estimateOf($g);
+            $swing = $e['swing'];
 
             return self::gameInfo($g, $tz) + [
                 'opponent' => self::team($home ? $g->awayTeam->team : $g->homeTeam->team),
                 'at_home' => $home,
                 'p_win' => $g->p_home === null ? null : ($home ? $g->p_home : 1 - $g->p_home),
-                'win' => self::odds($c, $home ? 'home' : 'away'),
-                'lose' => self::odds($c, $home ? 'away' : 'home'),
+                'win' => $home ? $e['if_home'] : $e['if_away'],
+                'lose' => $home ? $e['if_away'] : $e['if_home'],
                 // The swing from the team's side: what winning is worth over losing.
                 'swing' => $swing === null ? null : ['value' => $home ? $swing['value'] : -$swing['value']] + $swing,
+                'forced' => $e['forced'],
             ];
         });
 
@@ -142,6 +164,16 @@ class GameOdds
             'schedule' => array_values($schedule->all()),
             'others' => array_values($others->all()),
         ];
+    }
+
+    /**
+     * This week's games among those the snapshot counted, by kickoff: the games its paired runs force (D88).
+     *
+     * @return Collection<int, Game>
+     */
+    public function thisWeek(Snapshot $snapshot): Collection
+    {
+        return $this->window($this->countedGames($snapshot))['games'] ?? new Collection;
     }
 
     /**
@@ -186,81 +218,97 @@ class GameOdds
         ];
     }
 
-    /** A team's counts for a game: its row, or none reached (the engine leaves such teams out) over the game's sims. */
-    private static function row(?GameConditional $c, GameConditional $sims): GameConditional
+    /**
+     * What a game says about one team, from its row (counted or paired), or, when the team has none (it reaches no
+     * target either way, so the engine left it out), from zeros over the game's sims, read off `$sims` (any row of the
+     * game). Its odds if the home or the away team wins (null with too few sims), the swing, and whether the result
+     * was forced (paired) or counted.
+     *
+     * @return array{if_home: array<string, float>|null, if_away: array<string, float>|null, swing: array{target: string, value: float, se: float, matters: bool}|null, forced: bool}
+     */
+    private static function estimate(GameConditional|GamePairedOdds|null $row, GameConditional|GamePairedOdds $sims): array
     {
-        if ($c !== null) {
-            return $c;
-        }
-        $row = ['sims_home' => $sims->sims_home, 'sims_away' => $sims->sims_away, 'sims_tie' => $sims->sims_tie];
-        foreach (GameConditional::TARGETS as $target) {
-            $row += ["{$target}_home" => 0, "{$target}_away" => 0, "{$target}_tie" => 0];
+        if ($sims instanceof GamePairedOdds) {
+            return self::paired($row instanceof GamePairedOdds ? $row : null, $sims->sims);
         }
 
-        return new GameConditional($row);
+        return self::countedEstimate($row instanceof GameConditional ? $row : null, $sims);
+    }
+
+    /** @return array{if_home: array<string, float>|null, if_away: array<string, float>|null, swing: array{target: string, value: float, se: float, matters: bool}|null, forced: bool} */
+    private static function countedEstimate(?GameConditional $c, GameConditional $sims): array
+    {
+        [$simsHome, $simsAway] = [$sims->sims_home, $sims->sims_away];
+        $count = fn (string $target, string $result): int => $c === null ? 0 : $c->{"{$target}_{$result}"};
+        $odds = function (string $result, int $n) use ($count): ?array {
+            if ($n < self::MIN_SIMS) {
+                return null;
+            }
+            $odds = [];
+            foreach (GameConditional::TARGETS as $target) {
+                $odds[$target] = fdiv($count($target, $result), $n);
+            }
+
+            return $odds;
+        };
+        $swing = null;
+        if ($simsHome >= self::MIN_SIMS && $simsAway >= self::MIN_SIMS) {
+            $swings = [];
+            foreach (GameConditional::TARGETS as $target) {
+                $home = fdiv($count($target, 'home'), $simsHome);
+                $away = fdiv($count($target, 'away'), $simsAway);
+                $swings[] = self::swingOf($target, $home - $away, sqrt($home * (1 - $home) / $simsHome + $away * (1 - $away) / $simsAway));
+            }
+            $swing = self::largest($swings);
+        }
+
+        return ['if_home' => $odds('home', $simsHome), 'if_away' => $odds('away', $simsAway), 'swing' => $swing, 'forced' => false];
     }
 
     /**
-     * A team's odds if the game has `$result`, or null with too few sims to say.
+     * From paired runs: the odds with each side's win forced, and the swing with the standard error of a paired
+     * difference, from the sims where the two forced runs disagree.
      *
-     * @return array{playoffs: float, division: float, top_seed: float}|null
+     * @return array{if_home: array<string, float>|null, if_away: array<string, float>|null, swing: array{target: string, value: float, se: float, matters: bool}|null, forced: bool}
      */
-    private static function odds(GameConditional $c, string $result): ?array
+    private static function paired(?GamePairedOdds $p, int $sims): array
     {
-        $sims = $c->{"sims_{$result}"};
         if ($sims < self::MIN_SIMS) {
-            return null;
+            return ['if_home' => null, 'if_away' => null, 'swing' => null, 'forced' => true];
         }
-        $odds = [];
-        foreach (GameConditional::TARGETS as $target) {
-            $odds[$target] = fdiv($c->{"{$target}_{$result}"}, $sims);
-        }
-
-        return $odds;
-    }
-
-    /**
-     * How much the game moves the team's odds (if the home team wins minus if the away team wins), for the target it
-     * moves most beyond the noise, or, when it moves none beyond it, the target it moves most. Null when either result
-     * has too few sims to say.
-     *
-     * @return array{target: string, value: float, se: float, matters: bool}|null
-     */
-    private static function swing(GameConditional $c): ?array
-    {
-        $simsHome = $c->sims_home;
-        $simsAway = $c->sims_away;
-        if ($simsHome < self::MIN_SIMS || $simsAway < self::MIN_SIMS) {
-            return null;
-        }
+        $count = fn (string $target, string $what): int => $p === null ? 0 : $p->{"{$target}_{$what}"};
+        $ifHome = [];
+        $ifAway = [];
         $swings = [];
         foreach (GameConditional::TARGETS as $target) {
-            $home = fdiv($c->{"{$target}_home"}, $simsHome);
-            $away = fdiv($c->{"{$target}_away"}, $simsAway);
-            $value = $home - $away;
-            $se = sqrt($home * (1 - $home) / $simsHome + $away * (1 - $away) / $simsAway);
-            $swings[] = ['target' => $target, 'value' => $value, 'se' => $se, 'matters' => abs($value) >= self::MIN_SWING && abs($value) > 2 * $se];
+            $ifHome[$target] = fdiv($count($target, 'home'), $sims);
+            $ifAway[$target] = fdiv($count($target, 'away'), $sims);
+            // From the whole counts, so a swing of exactly a point is one.
+            $value = fdiv($count($target, 'home') - $count($target, 'away'), $sims);
+            $variance = max(0.0, fdiv($count($target, 'discordant'), $sims) - $value * $value);
+            $swings[] = self::swingOf($target, $value, sqrt($variance / $sims));
         }
+
+        return ['if_home' => $ifHome, 'if_away' => $ifAway, 'swing' => self::largest($swings), 'forced' => true];
+    }
+
+    /** @return array{target: string, value: float, se: float, matters: bool} */
+    private static function swingOf(string $target, float $value, float $se): array
+    {
+        return ['target' => $target, 'value' => $value, 'se' => $se, 'matters' => abs($value) >= self::MIN_SWING && abs($value) > 2 * $se];
+    }
+
+    /**
+     * The swing for the target the game moves most beyond the noise, or, when it moves none beyond it, most.
+     *
+     * @param  list<array{target: string, value: float, se: float, matters: bool}>  $swings
+     * @return array{target: string, value: float, se: float, matters: bool}
+     */
+    private static function largest(array $swings): array
+    {
         usort($swings, fn (array $a, array $b): int => [$b['matters'], abs($b['value'])] <=> [$a['matters'], abs($a['value'])]);
 
         return $swings[0];
-    }
-
-    /**
-     * What a game means for one team: its odds under each side winning, the swing, and whom to root for.
-     *
-     * @return array{if_home: array<string, float>|null, if_away: array<string, float>|null, swing: array<string, mixed>|null, root_for: array<string, string>|null}
-     */
-    private static function effect(Game $g, GameConditional $c): array
-    {
-        $swing = self::swing($c);
-
-        return [
-            'if_home' => self::odds($c, 'home'),
-            'if_away' => self::odds($c, 'away'),
-            'swing' => $swing,
-            'root_for' => $swing === null ? null : self::rootFor($g, $swing),
-        ];
     }
 
     /**

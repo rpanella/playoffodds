@@ -124,7 +124,7 @@ Treat the drifted probability as expected home win credit `m`. With tie probabil
 
 `tie_rate = 0.00373` is PoolCrunch's measured NFL rate.
 
-**No scores at launch (D47).** The simulator doesn't generate scores. Late NFL tiebreak steps use points (conference and league points rankings, net points, net touchdowns). If a tie in a simulated world reaches one of those steps, the standings engine resolves it with a seeded draw and increments a counter. Standings built from real results always use real scores. If the counter shows that the draw decides a playoff spot or seed often enough to matter, add a score model.
+**No scores at launch (D47).** The simulator doesn't generate scores. Late NFL tiebreak steps use points (conference and league points rankings, net points, net touchdowns). If a tie in a simulated world reaches one of those steps, the standings engine resolves it with a seeded draw and increments a counter. The draw is keyed by the tie it settles (its kind, the clubs in it, and how often that tie came up before in the sim), not by its place in a sequence, so a tie that comes out the same in two worlds of a sim is drawn the same way (D88's paired runs). Standings built from real results always use real scores. If the counter shows that the draw decides a playoff spot or seed often enough to matter, add a score model.
 
 ## 6. Output
 

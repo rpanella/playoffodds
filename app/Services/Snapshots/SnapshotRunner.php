@@ -138,6 +138,10 @@ class SnapshotRunner
                 report($e);
             }
         }
+        // This week's games forced each way, for the pages' swings (D88); behind the clinch search on its queue.
+        if ($current) {
+            PairedOddsRunner::queue($snapshot);
+        }
         // With the statuses copied, the scenarios can start now; otherwise the clinch job queues them.
         ScenarioRunner::queueIfReady($snapshot);
 
@@ -321,18 +325,6 @@ class SnapshotRunner
         foreach (array_chunk($rows, 500) as $chunk) {
             GameConditional::insert($chunk);
         }
-
-        // The latest published snapshots, those with no games left among them, and always this one (it may share its
-        // as_of with earlier ones). IDs are ULIDs, so they break ties in the order the runs started.
-        $keep = Snapshot::where('season_id', $season->id)
-            ->where('status', Snapshot::STATUS_PUBLISHED)
-            ->orderByDesc('as_of')
-            ->orderByDesc('id')
-            ->limit(GameConditional::KEEP_SNAPSHOTS)
-            ->pluck('id')
-            ->push($snapshot->id);
-        GameConditional::whereIn('snapshot_id', Snapshot::where('season_id', $season->id)->select('id'))
-            ->whereNotIn('snapshot_id', $keep)
-            ->delete();
+        GameConditional::prune($snapshot);
     }
 }

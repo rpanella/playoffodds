@@ -3,6 +3,7 @@
 // Runs the real engine CLI (packages/cli/dist) on the 2024 season with the last week unplayed.
 
 use App\Jobs\ComputeClinch;
+use App\Jobs\ComputePairedOdds;
 use App\Models\ClinchStatus;
 use App\Models\CurrentSnapshot;
 use App\Models\Game;
@@ -181,7 +182,8 @@ it('copies standings and clinch statuses when only the odds moved', function () 
     expect($moved->clinch_status)->toBe(Snapshot::CLINCH_DONE)
         ->and($moved->standings_sha256)->toBe($first->standings_sha256)
         ->and($moved->diagnostics['clinch'])->toMatchArray(['method' => 'exact-tiebreaks@1', 'copied_from' => $first->id]);
-    Queue::assertNothingPushed();
+    Queue::assertNotPushed(ComputeClinch::class);
+    Queue::assertPushed(ComputePairedOdds::class, fn (ComputePairedOdds $job): bool => $job->snapshotId === $moved->id);
     $rows = fn (Snapshot $s, string $model, array $columns) => $model::where('snapshot_id', $s->id)->get($columns)->sortBy(fn ($r): string => $r->season_team_id.($r->target ?? ''))->values()->toArray();
     $clinch = ['season_team_id', 'target', 'status', 'controls_destiny', 'timed_out', 'method_version'];
     expect($rows($moved, ClinchStatus::class, $clinch))->toBe($rows($first, ClinchStatus::class, $clinch))->toHaveCount(96);

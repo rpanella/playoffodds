@@ -3,7 +3,7 @@ import { Head, Link } from '@inertiajs/vue3';
 import { computed } from 'vue';
 import SiteLayout from '@/layouts/SiteLayout.vue';
 import { pct } from '@/lib/format';
-import { points, TARGET_LABELS } from '@/types/gameOdds';
+import { pointsWithError, TARGET_LABELS } from '@/types/gameOdds';
 import type { Target, WeekOdds, WeekSide } from '@/types/gameOdds';
 import type { League, Meta } from '@/types/odds';
 
@@ -42,9 +42,10 @@ const sides = (g: NonNullable<WeekOdds>['games'][number]): WeekSide[] => [
         <template v-else>
             <p class="mb-4">
                 Each team's odds now, if it wins this week's game and if it
-                loses, from the simulations in which the game went that way.
-                Other teams are listed when the game moves their odds by at
-                least a point, beyond the simulations' noise.
+                loses: from the same simulated seasons played with each result
+                (marked "paired"), or else from the simulations in which the
+                game went that way. Other teams are listed when the game moves
+                their odds by at least a point, beyond the simulations' noise.
             </p>
             <section v-for="g in week.games" :key="g.id" class="mb-6">
                 <h2 class="font-bold">
@@ -52,7 +53,8 @@ const sides = (g: NonNullable<WeekOdds>['games'][number]): WeekSide[] => [
                     {{ g.neutral ? 'vs' : 'at' }} {{ g.home_team.name }}
                     <span class="font-normal text-gray-600"
                         >· week {{ g.week }}, {{ g.date }}
-                        {{ g.kickoff ?? '(time TBD)' }}</span
+                        {{ g.kickoff ?? '(time TBD)'
+                        }}<template v-if="g.forced">, paired</template></span
                     >
                 </h2>
                 <div class="overflow-x-auto">
@@ -113,7 +115,7 @@ const sides = (g: NonNullable<WeekOdds>['games'][number]): WeekSide[] => [
                             >{{ o.name }}</Link
                         >
                         ({{ TARGET_LABELS[o.swing.target] }}
-                        {{ points(o.swing.value) }}, roots for
+                        {{ pointsWithError(o.swing) }}, roots for
                         {{ o.root_for?.name }})</template
                     >.
                 </p>

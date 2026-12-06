@@ -3,17 +3,24 @@
 // Odds by each remaining game's result on the pages (features/13): the 2024 season with its last two weeks (32 games)
 // left, run through the engine.
 
+use App\Jobs\ComputePairedOdds;
 use App\Models\CurrentSnapshot;
 use App\Models\Game;
 use App\Models\GameConditional;
+use App\Models\GamePairedOdds;
 use App\Models\SeasonTeam;
 use App\Services\Site\GameOdds;
+use App\Services\Snapshots\EngineCli;
+use App\Services\Snapshots\PairedOddsRunner;
 use App\Services\Snapshots\SnapshotRunner;
 use Carbon\CarbonImmutable;
+use Illuminate\Database\Events\QueryExecuted;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Process;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Storage;
 use Inertia\Testing\AssertableInertia as Assert;
+use Mockery\MockInterface;
 
 require_once __DIR__.'/../Snapshots/helpers.php';
 
@@ -155,4 +162,128 @@ it('shows nothing by game result for a snapshot from before the counts', functio
 
     $this->get('/nfl/week')->assertOk()->assertInertia(fn (Assert $page) => $page->where('week', null));
     $this->get('/nfl/buffalo-bills')->assertOk()->assertInertia(fn (Assert $page) => $page->where('game_odds', null));
+});
+
+describe('paired runs for this week\'s games', function () {
+    beforeEach(function () {
+        config(['snapshots.paired.sims' => 400]);
+        ($this->run)(CarbonImmutable::parse(Game::where('status', 'scheduled')->min('start_at'))->subHour());
+        $this->snapshot = CurrentSnapshot::find($this->season->id)->snapshot;
+    });
+
+    it('are queued for a snapshot that becomes current, and force each of this week\'s games both ways', function () {
+        Queue::assertPushed(ComputePairedOdds::class, fn (ComputePairedOdds $job): bool => $job->snapshotId === $this->snapshot->id);
+
+        app(PairedOddsRunner::class)->run($this->snapshot);
+
+        $week = Game::where('week', $this->firstWeek)->orderBy('id')->pluck('id')->all();
+        expect(GamePairedOdds::distinct()->orderBy('game_id')->pluck('game_id')->all())->toBe($week)
+            ->and(GamePairedOdds::where('sims', '!=', 400)->exists())->toBeFalse()
+            ->and($this->snapshot->refresh()->diagnostics['paired'])->toMatchArray(['sims' => 400, 'games' => 16]);
+        // Forced both ways, every row's disagreements cover its difference.
+        foreach (GamePairedOdds::all() as $row) {
+            foreach (GameConditional::TARGETS as $target) {
+                expect($row->{"{$target}_discordant"})->toBeGreaterThanOrEqual(abs($row->{"{$target}_home"} - $row->{"{$target}_away"}));
+            }
+        }
+
+        $this->get('/nfl/week')->assertOk()->assertInertia(fn (Assert $page) => $page
+            ->where('week.games', fn ($games) => collect($games)->every(fn ($g) => $g['forced'])));
+        $this->get('/nfl/buffalo-bills')->assertOk()->assertInertia(fn (Assert $page) => $page
+            ->where('game_odds.rooting', fn ($games) => collect($games)->every(fn ($g) => $g['forced']))
+            ->where('game_odds.schedule', fn ($games) => collect($games)->every(fn ($g) => $g['forced'] === ($g['week'] === $this->firstWeek))));
+    });
+
+    it('are skipped once the snapshot is no longer current', function () {
+        fakeOdds(pHome: 0.62);
+        ($this->run)(CarbonImmutable::parse(Game::where('status', 'scheduled')->min('start_at'))->subMinutes(30));
+
+        app(PairedOddsRunner::class)->run($this->snapshot);
+
+        expect(GamePairedOdds::count())->toBe(0);
+    });
+
+    it('never show a team at 0 in games whose paired runs land while its page is being read', function () {
+        $team = SeasonTeam::whereRelation('team', 'slug', 'buffalo-bills')->firstOrFail();
+        $landed = false;
+        DB::listen(function (QueryExecuted $query) use (&$landed): void {
+            if (! $landed && str_contains($query->sql, 'game_paired_odds')) {
+                $landed = true;
+                app(PairedOddsRunner::class)->run($this->snapshot);
+            }
+        });
+
+        $odds = app(GameOdds::class)->forTeam($this->season, $this->snapshot, $team);
+
+        expect($landed)->toBeTrue()->and(GamePairedOdds::exists())->toBeTrue();
+        // The batch landed after the read of which games are paired, so this read uses the counts throughout.
+        $own = collect($odds['rooting'])->firstWhere('own', true);
+        expect($own['forced'])->toBeFalse()
+            ->and($own['if_home']['playoffs'] + $own['if_away']['playoffs'])->toBeGreaterThan(0.0);
+    });
+
+    it('are written once when two deliveries of the job overlap', function () {
+        $real = app(EngineCli::class);
+        $nested = false;
+        $this->partialMock(EngineCli::class, function (MockInterface $engine) use ($real, &$nested): void {
+            $engine->shouldReceive('paired')->andReturnUsing(function (...$args) use ($real, &$nested): array {
+                if (! $nested) {
+                    $nested = true; // the second delivery runs and writes while the first is still in the engine
+                    app(PairedOddsRunner::class)->run($this->snapshot);
+                }
+
+                return $real->paired(...$args);
+            });
+        });
+
+        app(PairedOddsRunner::class)->run($this->snapshot);
+
+        expect($nested)->toBeTrue()
+            ->and(GamePairedOdds::distinct()->count('game_id'))->toBe(16);
+    });
+
+    it('count a swing of exactly a point, either way, as a point', function () {
+        app(PairedOddsRunner::class)->run($this->snapshot);
+        [$first, $second] = Game::where('week', $this->firstWeek)->orderBy('start_at')->orderBy('sc_game_id')->take(2)->get();
+        $team = SeasonTeam::whereNotIn('id', [$first->home_season_team_id, $first->away_season_team_id, $second->home_season_team_id, $second->away_season_team_id])->orderBy('id')->first();
+        GamePairedOdds::where('season_team_id', $team->id)->whereIn('game_id', [$first->id, $second->id])->delete();
+        GamePairedOdds::whereIn('game_id', [$first->id, $second->id])->update(['sims' => 20000]);
+        foreach ([[$first, 5800, 5600], [$second, 5600, 5800]] as [$game, $home, $away]) {
+            GamePairedOdds::create([
+                'snapshot_id' => $this->snapshot->id, 'game_id' => $game->id, 'season_team_id' => $team->id, 'sims' => 20000,
+                'playoffs_home' => $home, 'playoffs_away' => $away, 'playoffs_discordant' => 200,
+                'division_home' => 0, 'division_away' => 0, 'division_discordant' => 0,
+                'top_seed_home' => 0, 'top_seed_away' => 0, 'top_seed_discordant' => 0,
+            ]);
+        }
+
+        $rooting = collect(app(GameOdds::class)->forTeam($this->season, $this->snapshot, $team)['rooting'])->keyBy('id');
+
+        expect($rooting[$first->id]['swing'])->toMatchArray(['value' => 0.01, 'matters' => true])
+            ->and($rooting[$second->id]['swing'])->toMatchArray(['value' => -0.01, 'matters' => true]);
+    });
+
+    it('measure a swing with the paired standard error, small enough to show a point', function () {
+        app(PairedOddsRunner::class)->run($this->snapshot);
+        $game = Game::where('week', $this->firstWeek)->orderBy('start_at')->orderBy('sc_game_id')->first();
+        $team = SeasonTeam::whereNotIn('id', [$game->home_season_team_id, $game->away_season_team_id])->orderBy('id')->first();
+        GamePairedOdds::where('game_id', $game->id)->update(['sims' => 1000]);
+        GamePairedOdds::where('game_id', $game->id)->where('season_team_id', $team->id)->delete();
+        // 1.2 points, the two runs disagreeing in 12 of 1,000 sims: about ±0.34, where counting would give ±2.2.
+        GamePairedOdds::create([
+            'snapshot_id' => $this->snapshot->id, 'game_id' => $game->id, 'season_team_id' => $team->id, 'sims' => 1000,
+            'playoffs_home' => 512, 'playoffs_away' => 500, 'playoffs_discordant' => 12,
+            'division_home' => 0, 'division_away' => 0, 'division_discordant' => 0,
+            'top_seed_home' => 0, 'top_seed_away' => 0, 'top_seed_discordant' => 0,
+        ]);
+
+        $rooting = collect(app(GameOdds::class)->forTeam($this->season, $this->snapshot, $team)['rooting'])->keyBy('id');
+
+        expect($rooting[$game->id]['forced'])->toBeTrue()
+            ->and($rooting[$game->id]['swing'])->toMatchArray(['target' => 'playoffs', 'matters' => true])
+            ->and($rooting[$game->id]['swing']['value'])->toEqualWithDelta(0.012, 1e-9)
+            ->and($rooting[$game->id]['swing']['se'])->toEqualWithDelta(sqrt((0.012 - 0.012 ** 2) / 1000), 1e-9)
+            ->and($rooting[$game->id]['if_home']['playoffs'])->toEqualWithDelta(0.512, 1e-9)
+            ->and($rooting[$game->id]['root_for']['slug'])->toBe($game->homeTeam->team->slug);
+    });
 });

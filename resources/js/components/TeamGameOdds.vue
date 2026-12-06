@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { Link } from '@inertiajs/vue3';
 import { pct } from '@/lib/format';
-import { points, TARGET_LABELS } from '@/types/gameOdds';
+import { pointsWithError, TARGET_LABELS } from '@/types/gameOdds';
 import type {
     GameEffect,
     GameInfo,
@@ -44,7 +44,11 @@ const unmeasured = (games: GameEffect[]) =>
         </h2>
         <p class="mb-1">
             Every game this week by how much it moves the {{ teamName }}' odds,
-            for whichever of playoffs, division or No. 1 seed it moves most.
+            for whichever of playoffs, division or No. 1 seed it moves
+            most<template v-if="odds.rooting.some((g) => g.forced)"
+                >, each game played both ways on the same simulated
+                seasons</template
+            >.
         </p>
         <table
             v-if="mattering(odds.rooting).length"
@@ -86,7 +90,7 @@ const unmeasured = (games: GameEffect[]) =>
                         {{ pct(p) }}
                     </td>
                     <td class="border px-2 text-right">
-                        {{ points(g.swing.value) }}
+                        {{ pointsWithError(g.swing) }}
                     </td>
                 </tr>
             </tbody>
@@ -158,7 +162,7 @@ const unmeasured = (games: GameEffect[]) =>
                         </template>
                         <td class="border px-2 text-right">
                             <template v-if="g.swing?.matters"
-                                >{{ points(g.swing.value) }}
+                                >{{ pointsWithError(g.swing) }}
                                 {{ TARGET_LABELS[g.swing.target] }}</template
                             >
                             <span v-else-if="g.swing" class="text-gray-600"
@@ -197,7 +201,7 @@ const unmeasured = (games: GameEffect[]) =>
                             >
                         </td>
                         <td class="border px-2 text-right">
-                            {{ points(g.swing.value) }}
+                            {{ pointsWithError(g.swing) }}
                             {{ TARGET_LABELS[g.swing.target] }}
                         </td>
                     </tr>

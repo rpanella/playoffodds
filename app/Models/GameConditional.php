@@ -44,6 +44,25 @@ class GameConditional extends Model
     /** How many of the season's latest published snapshots keep their rows, so a page mid-switch still finds them. */
     public const KEEP_SNAPSHOTS = 3;
 
+    /**
+     * Deletes a season's odds by game result, counted and paired, for snapshots no longer among its latest published
+     * ones (those with no games left among them, so a finished season's go too). `$current` always keeps its own: it
+     * may share its as_of with earlier ones. IDs are ULIDs, so they break ties in the order the runs started.
+     */
+    public static function prune(Snapshot $current): void
+    {
+        $keep = Snapshot::where('season_id', $current->season_id)
+            ->where('status', Snapshot::STATUS_PUBLISHED)
+            ->orderByDesc('as_of')
+            ->orderByDesc('id')
+            ->limit(self::KEEP_SNAPSHOTS)
+            ->pluck('id')
+            ->push($current->id);
+        $season = Snapshot::where('season_id', $current->season_id)->select('id');
+        self::whereIn('snapshot_id', $season)->whereNotIn('snapshot_id', $keep)->delete();
+        GamePairedOdds::whereIn('snapshot_id', $season)->whereNotIn('snapshot_id', $keep)->delete();
+    }
+
     /** @return BelongsTo<Game, $this> */
     public function game(): BelongsTo
     {

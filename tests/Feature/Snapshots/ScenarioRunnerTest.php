@@ -93,7 +93,7 @@ it('copies the scenarios when only the odds moved', function () {
     expect($moved->scenarios_status)->toBe(Snapshot::SCENARIOS_DONE)
         ->and($moved->scenarios_sha256)->toBe($first->scenarios_sha256)
         ->and($moved->diagnostics['scenarios'])->toMatchArray(['week' => 17, 'copied_from' => $first->id]);
-    Queue::assertNothingPushed();
+    Queue::assertNotPushed(ComputeScenarios::class);
     $rows = fn (Snapshot $s) => ClinchScenario::where('snapshot_id', $s->id)->orderBy('season_team_id')->orderBy('target')->orderBy('outcome')
         ->get(['season_team_id', 'target', 'outcome', 'week', 'complete', 'alternatives', 'method_version'])->toArray();
     expect($rows($moved))->toBe($rows($first))->not->toBeEmpty();

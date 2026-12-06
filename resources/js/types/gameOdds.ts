@@ -38,6 +38,8 @@ export interface WeekSide extends TeamRef {
 }
 
 export interface WeekGame extends GameInfo {
+    /** From paired runs (each result forced on the same sims) rather than counted in the main run. */
+    forced: boolean;
     home: WeekSide;
     away: WeekSide;
     /** The other teams the game matters most to. */
@@ -53,6 +55,8 @@ export interface GameEffect extends GameInfo {
     swing: Swing | null;
     root_for: TeamRef | null;
     own: boolean;
+    /** From paired runs (each result forced on the same sims) rather than counted in the main run. */
+    forced: boolean;
 }
 
 /** One of the team's own games; the swing is what winning is worth over losing. */
@@ -63,6 +67,7 @@ export interface ScheduleGame extends GameInfo {
     win: TargetOdds | null;
     lose: TargetOdds | null;
     swing: Swing | null;
+    forced: boolean;
 }
 
 export type TeamGameOdds = {
@@ -82,4 +87,9 @@ export const TARGET_LABELS: Record<Target, string> = {
 /** A swing in percentage points, unsigned, e.g. "12.3 pts". */
 export function points(value: number): string {
     return `${(Math.abs(value) * 100).toFixed(1)} pts`;
+}
+
+/** A swing with its standard error, e.g. "12.3 pts ±0.35". */
+export function pointsWithError(swing: Swing): string {
+    return `${points(swing.value)} ±${(swing.se * 100).toFixed(2)}`;
 }

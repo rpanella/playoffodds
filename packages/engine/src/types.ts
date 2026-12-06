@@ -68,6 +68,37 @@ export interface GameConditionals {
   teams: Record<string, TargetCounts>;
 }
 
+/** A paired run's counts for one team and target: [reached with the home win forced, with the away win forced, in exactly one of the two]. */
+export type Paired = [number, number, number];
+
+export interface PairedCounts {
+  playoffs: Paired;
+  division: Paired;
+  top_seed: Paired;
+}
+
+/** One paired game: its teams' counts, a team at 0 under both forced results left out. */
+export interface PairedGame {
+  teams: Record<string, PairedCounts>;
+}
+
+/**
+ * `paired-output/1` (features/13 §2): for each game asked, every sim run twice with the same draws, once with each side
+ * winning the game. A swing is (home − away) / sims, with standard error sqrt((discordant / sims − swing²) / sims).
+ */
+export interface PairedOutput {
+  schema: 'paired-output/1';
+  engine_version: string;
+  standings_version: string;
+  rules_id: string;
+  sims: number;
+  seed: string;
+  runtime_ms: number;
+  /** By game ID. */
+  games: Record<string, PairedGame>;
+  diagnostics: { tiebreak_draws: { count: number; by_reason: Record<string, number>; by_kind: Record<string, number> } };
+}
+
 /** `sim-output/1` (01 §6). */
 export interface SimOutput {
   schema: 'sim-output/1';

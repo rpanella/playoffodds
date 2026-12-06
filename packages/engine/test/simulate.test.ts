@@ -1,6 +1,22 @@
 import { AWAY_WIN, computeStandings, HOME_WIN, InputError, STANDINGS_VERSION, TIE } from '@playoffodds/standings';
 import { describe, expect, it } from 'vitest';
-import { DRIFT_MODELS, drawWalks, ENGINE_VERSION, KeyedRng, mergeTallies, prepareRun, simulate, simulateRange, stepScales, summarize } from '../src';
+import {
+  DRIFT_MODELS,
+  drawWalks,
+  ENGINE_VERSION,
+  KeyedRng,
+  mergePairedTallies,
+  mergeTallies,
+  pairedGames,
+  prepareRun,
+  simulate,
+  simulatePaired,
+  simulatePairedRange,
+  simulateRange,
+  stepScales,
+  summarize,
+  summarizePaired,
+} from '../src';
 import { outcomeFor } from '../src/simulate';
 import { goldenSeeds, goldenStandings, simInputFrom } from './helpers';
 
@@ -271,6 +287,91 @@ describe('odds by each remaining game’s result', () => {
 
   it('are empty once every game is final', () => {
     expect(simulate(simInputFrom(2024, { sims: 50 })).conditionals).toEqual({});
+  });
+});
+
+describe('paired runs (each game forced both ways on the same sims)', () => {
+  const input = simInputFrom(2024, { unplayed: 32, sims: 1000 });
+  const ids = input.games.filter((g) => g.status === 'scheduled').slice(0, 4).map((g) => g.id);
+  const out = simulatePaired(input, ids, 400);
+
+  it("cover the games asked, each team's disagreements at least its difference", () => {
+    expect(Object.keys(out.games)).toEqual(ids);
+    expect(out.sims).toBe(400);
+    for (const game of Object.values(out.games)) {
+      for (const counts of Object.values(game.teams)) {
+        for (const [home, away, discordant] of [counts.playoffs, counts.division, counts.top_seed]) {
+          expect(discordant).toBeGreaterThanOrEqual(Math.abs(home - away));
+          expect(discordant).toBeLessThanOrEqual(Math.min(home + away, 2 * 400 - home - away));
+          expect((discordant - Math.abs(home - away)) % 2).toBe(0);
+        }
+      }
+    }
+  });
+
+  it('give identical counts however the sims are split, and change with the seed', () => {
+    const run = prepareRun(input);
+    const games = pairedGames(run, ids);
+    const merged = mergePairedTallies(simulatePairedRange(run, games, 0, 150), simulatePairedRange(run, games, 150, 400));
+    expect(summarizePaired(run, games, merged)).toEqual(out);
+    expect(simulatePaired({ ...input, params: { ...input.params, seed: 'other' } }, ids, 400)).not.toEqual(out);
+  });
+
+  it("with one game left, count each forced result's seeds in every sim", () => {
+    for (const season of [2020, 2024]) {
+      const base = goldenStandings(season);
+      const week = simInputFrom(season, { unplayed: 16, sims: 50 });
+      const game = week.games.find((g) => g.status === 'scheduled')!;
+      const played = new Map(base.games.map((g) => [g.id, g]));
+      const one = { ...week, games: week.games.map((g) => (g.status === 'scheduled' && g.id !== game.id ? { ...played.get(g.id)!, week: undefined } : g)) };
+      const seedsWith = ([home, away]: [number, number]) => Object.values(
+        computeStandings({ ...base, games: base.games.map((g) => (g.id === game.id ? { ...g, home_score: home, away_score: away } : g)) }).seeds,
+      );
+      const [homeSeeds, awaySeeds] = [seedsWith([24, 17]), seedsWith([17, 24])];
+      const reach = (seeds: string[][], team: string) => ({
+        playoffs: seeds.flat().includes(team),
+        division: seeds.some((c) => c.slice(0, 4).includes(team)),
+        top_seed: seeds.some((c) => c[0] === team),
+      });
+      const paired = simulatePaired(one, [game.id]).games[game.id]!;
+      for (const t of one.teams) {
+        const [h, a] = [reach(homeSeeds, t.id), reach(awaySeeds, t.id)];
+        for (const x of ['playoffs', 'division', 'top_seed'] as const) {
+          expect(paired.teams[t.id]?.[x] ?? [0, 0, 0], `${season} ${t.id} ${x}`).toEqual([h[x] ? 50 : 0, a[x] ? 50 : 0, h[x] !== a[x] ? 50 : 0]);
+        }
+      }
+    }
+  });
+
+  it("draw an unchanged tie the same way in both forced worlds, whatever ties the forced game changes elsewhere", () => {
+    // Two games in all: every NFC club is 0-0, so its ties go to draws that nothing forced in the AFC can change.
+    const base = simInputFrom(2024, { sims: 300 });
+    const kcBal = base.games.find((g) => g.id === 'sc-1')!;
+    const input = {
+      ...base,
+      current_week: 1,
+      games: [
+        { ...kcBal, week: undefined },
+        { id: 'x-1', week: 1, start: '2024-09-12T17:00:00Z', home: 'nfl-buf', away: 'nfl-bal', season_type: 'regular' as const, status: 'scheduled' as const, p_home: 0.5, p_source: 'market' as const },
+      ],
+      params: { ...base.params, tie_rate: 0 },
+    };
+    const paired = simulatePaired(input, ['x-1']).games['x-1']!;
+    const nfc = new Set(input.teams.filter((t) => t.conference === 'NFC').map((t) => t.id));
+    let afcDisagreements = 0;
+    for (const [team, counts] of Object.entries(paired.teams)) {
+      for (const x of ['playoffs', 'division', 'top_seed'] as const) {
+        if (nfc.has(team)) expect(counts[x][2], `${team} ${x}`).toBe(0);
+        else afcDisagreements += counts[x][2];
+      }
+    }
+    expect(afcDisagreements).toBeGreaterThan(0);
+  });
+
+  it("refuse a game that is not still to play, and a sim count outside params.sims's range", () => {
+    const final = input.games.find((g) => g.status === 'final')!;
+    expect(() => simulatePaired(input, [final.id], 10)).toThrow(InputError);
+    for (const sims of [0, 1.5, -3, Number.NaN, 10_000_001]) expect(() => simulatePaired(input, ids, sims)).toThrow(InputError);
   });
 });
 

@@ -1,6 +1,6 @@
 # Features 13 — Leverage, Tonight, and Rooting Guides
 
-**Status: first part built (D87, 2026-12-05).** All values are simulation estimates. Built: counts in the main run for every game still to play (§2), a league "this week" page (`/nfl/week`) and, on team pages, a rooting guide for the week, what each of the team's games left is worth and the biggest other games after this week, all as wireframe sections. Next: paired runs with this week's results forced (§2).
+**Status: built (D87, D88, 2026-12-05).** All values are simulation estimates. Built: counts in the main run for every game still to play, paired runs forcing each of this week's games both ways (§2), a league "this week" page (`/nfl/week`) and, on team pages, a rooting guide for the week, what each of the team's games left is worth and the biggest other games after this week, all as wireframe sections.
 
 ## 1. What it shows
 
@@ -23,7 +23,7 @@ Store the results in a `game_conditionals` table per snapshot with the counts, s
 
 **Counted, not forced.** These are the odds in the worlds where the game went that way. A team that wins was on average a little stronger in that world (the drift walk), so its other games went a little better too; forcing the result, as the picker will, leaves everything else alone. The difference should be small (D60: tripling the drift barely widens win totals).
 
-**Next: paired runs for this week's games.** Run each of this week's games twice with the same random numbers, once with each side winning, so the two runs differ only in the worlds where the game changes something. That measures small swings almost exactly (about ±0.03 points from 20,000 sims, against ±0.3 counted), gives every team's three odds under both results, and shows the counted-versus-forced difference. It needs the picker's forced results (`pins`); about a minute a run on the server for 16 games.
+**Paired runs for this week's games (D88).** Each of this week's games (the scenarios' window) is played twice on each of 20,000 sims, with the same drift and every other game's result, once with each side winning; the bracket isn't played. Per team and target: the sims it reached the target in with the home win forced, with the away win forced, and in exactly one of the two. The swing is (home − away) / sims, with standard error √((disagreements / sims − swing²) / sims), which shrinks with how rarely the game changes the outcome rather than with how many sims had each result. A job on the clinch queue runs them once a snapshot is current (`game_paired_odds`, kept like the counts); pages use them for this week's games once written and the counts until then. On the 2026 week-13 input (15 games): 11 s on 2 threads here (about 19 s on the server), a median standard error of 0.01 points against 0.18 counted; the counted swing for a team's own game ran on average 0.6 points larger than the forced one (at most 1.8), the strength a win implies in the counted worlds.
 
 ## 3. Surfaces
 

@@ -60,6 +60,13 @@ return [
         ],
     ],
 
+    // This week's games forced each way on the same sims (features/13 §2, D88), in a job on the clinch queue once a
+    // snapshot is current: swings for the rooting guide to a few hundredths of a point. `sims`: per game and result.
+    'paired' => [
+        'enabled' => (bool) env('SNAPSHOT_PAIRED', true),
+        'sims' => (int) env('SNAPSHOT_PAIRED_SIMS', 20000),
+    ],
+
     // Eliminations the integer program proved (D73), searched again by the exact search alone after a snapshot's
     // scenarios: per search, and for the whole run (within the engine's `timeout`).
     'reproof' => [

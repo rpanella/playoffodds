@@ -2,20 +2,47 @@ import {
   AWAY_WIN,
   createSimEvaluator,
   HOME_WIN,
+  InputError,
   newTiebreakStats,
   STANDINGS_VERSION,
   TIE,
+  type DrawInt,
   type SimEvaluator,
   type TiebreakStats,
 } from '@playoffodds/standings';
 import { DRIFT_MODELS, drawWalks, stepScales, type DriftParams } from './drift';
 import { BRACKETS, regularSeasonWeeks, type BracketFormat } from './leagues';
-import { KeyedRng, Purpose, RNG_ID, type Stream } from './rng';
-import type { ByResult, GameConditionals, SimInput, SimOutput, TargetCounts, TeamOdds } from './types';
+import { KeyedRng, Purpose, RNG_ID } from './rng';
+import type { ByResult, GameConditionals, Paired, PairedCounts, PairedGame, PairedOutput, SimInput, SimOutput, TargetCounts, TeamOdds } from './types';
 import { validateAgainstSeason, validateSimInput } from './validate';
 import { ENGINE_VERSION } from './version';
 
 const logit = (p: number) => Math.log(p / (1 - p));
+
+/** FNV-1a, 32 bits: a key's entity number for the keyed randomness. */
+function fnv1a(text: string): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 0x01000193);
+  return h >>> 0;
+}
+
+/**
+ * A sim's tiebreak draws, each keyed by the tie it settles: its kind, the clubs in it, and how many times that tie came
+ * up before in the same resolve. A tie that comes out the same in two worlds of a sim is drawn the same way however the
+ * ties before it differ, so paired runs differ only where the forced game makes them (D88). The pick is among the clubs
+ * in index order, whatever order they come in.
+ */
+function tiebreakDraws(rng: KeyedRng, sim: number): DrawInt {
+  const seen = new Map<string, number>();
+  return (n, clubs, kind) => {
+    const sorted = [...clubs].sort((a, b) => a - b);
+    const tie = `${kind}|${sorted.join(',')}`;
+    const nth = seen.get(tie) ?? 0;
+    seen.set(tie, nth + 1);
+    const pick = sorted[rng.stream(sim, Purpose.tiebreak, fnv1a(`${tie}#${nth}`)).int(n)]!;
+    return clubs.indexOf(pick);
+  };
+}
 const sigmoid = (x: number) => 1 / (1 + Math.exp(-x));
 
 /**
@@ -190,8 +217,7 @@ export function simulateRange(run: PreparedRun, from: number, to: number): Talli
       results[k] = RESULT_INDEX[outcome]!;
     }
 
-    let tiebreaks: Stream | null = null;
-    const result = world.resolve((k) => (tiebreaks ??= rng.stream(sim, Purpose.tiebreak, 0)).int(k), tallies.stats);
+    const result = world.resolve(tiebreakDraws(rng, sim), tallies.stats);
 
     let reachedCount = 0;
     const champions: number[] = [];
@@ -322,4 +348,141 @@ export function summarize(run: PreparedRun, tallies: Tallies): Omit<SimOutput, '
 export function simulate(input: SimInput): Omit<SimOutput, 'runtime_ms'> {
   const run = prepareRun(input);
   return summarize(run, simulateRange(run, 0, input.params.sims));
+}
+
+/**
+ * Paired runs (features/13 §2): every sim of a range played twice for each paired game, with the same drift and every
+ * other game's result as the sim had, once with the home team winning it and once with the away team winning it. Per
+ * game j, team t and target x (TARGETS order), at ((j * n + t) * 3 + x) * 3: sims it reached x in with the home win
+ * forced, with the away win forced, and in exactly one of the two (the paired difference's spread). Additive.
+ */
+export interface PairedTallies {
+  sims: number;
+  counts: Int32Array;
+  stats: TiebreakStats;
+}
+
+/** A paired run's sim count, held to the same range as `params.sims`. */
+export function validatePairedSims(sims: number): void {
+  if (!Number.isInteger(sims) || sims < 1 || sims > 10_000_000) throw new InputError('paired sims must be an integer in 1..10,000,000');
+}
+
+/** The remaining-game indices of `ids`, which must all be games still to play. */
+export function pairedGames(run: PreparedRun, ids: string[]): number[] {
+  const { evaluator } = run;
+  const byId = new Map(evaluator.remaining.map((g, k) => [evaluator.index.gameIds[g]!, k]));
+  return ids.map((id) => byId.get(id) ?? (() => { throw new InputError(`paired game ${id} is not a game still to play`); })());
+}
+
+export function emptyPairedTallies(run: PreparedRun, games: number[]): PairedTallies {
+  return { sims: 0, counts: new Int32Array(games.length * run.n * TARGETS.length * 3), stats: newTiebreakStats() };
+}
+
+export function mergePairedTallies(into: PairedTallies, from: PairedTallies): PairedTallies {
+  into.sims += from.sims;
+  for (let i = 0; i < into.counts.length; i++) into.counts[i]! += from.counts[i]!;
+  into.stats.draws += from.stats.draws;
+  for (const k of Object.keys(into.stats.byReason) as (keyof TiebreakStats['byReason'])[]) into.stats.byReason[k] += from.stats.byReason[k];
+  for (const k of Object.keys(into.stats.byKind) as (keyof TiebreakStats['byKind'])[]) into.stats.byKind[k] += from.stats.byKind[k];
+  return into;
+}
+
+/** Paired runs of sims [from, to) for `games` (remaining-game indices, from `pairedGames`). */
+export function simulatePairedRange(run: PreparedRun, games: number[], from: number, to: number): PairedTallies {
+  const { input, evaluator, drift, n, gameLogit, gameH, maxH } = run;
+  const idx = evaluator.index;
+  const remaining = evaluator.remaining;
+  const tieRate = input.params.tie_rate;
+  const conferences = idx.conferenceNames.length;
+  const X = TARGETS.length;
+  const tallies = emptyPairedTallies(run, games);
+
+  const width = maxH + 1;
+  const scales = stepScales(drift, maxH);
+  const walks = new Float64Array(n * width);
+  const clip = drift.clip_logits;
+  const driftBetween = (a: number, b: number, h: number): number =>
+    Math.max(-clip, Math.min(clip, walks[a * width + h]! - walks[b * width + h]!));
+
+  const rng = new KeyedRng(input.params.seed);
+  const world = evaluator.newWorld();
+  /** This sim's result of each remaining game, as the main run draws it. */
+  const outcomes: ReturnType<typeof outcomeFor>[] = new Array(remaining.length);
+  /** Per team and target, whether it was reached with the home win forced (index 0) and the away win (index 1). */
+  const reached = [new Uint8Array(n * X), new Uint8Array(n * X)];
+
+  for (let sim = from; sim < to; sim++) {
+    drawWalks(rng, sim, n, maxH, drift, scales, walks);
+    for (let k = 0; k < remaining.length; k++) {
+      const g = remaining[k]!;
+      const m = sigmoid(gameLogit[k]! + driftBetween(idx.home[g]!, idx.away[g]!, gameH[k]!));
+      outcomes[k] = outcomeFor(m, tieRate, rng.uniform(sim, Purpose.outcome, g));
+    }
+
+    games.forEach((forced, j) => {
+      for (const side of [0, 1]) {
+        world.reset();
+        for (let k = 0; k < remaining.length; k++) {
+          world.apply(remaining[k]!, k === forced ? (side === 0 ? HOME_WIN : AWAY_WIN) : outcomes[k]!);
+        }
+        // Draws keyed by the tie, so both sides draw an unchanged tie alike.
+        const result = world.resolve(tiebreakDraws(rng, sim), tallies.stats);
+        const hit = reached[side]!;
+        hit.fill(0);
+        for (let c = 0; c < conferences; c++) {
+          result.seeds[c]!.forEach((team, i) => {
+            hit[team * X + PLAYOFFS] = 1;
+            if (i === 0) hit[team * X + TOP_SEED] = 1;
+          });
+        }
+        for (let t = 0; t < n; t++) if (result.divisionWinner[t]) hit[t * X + DIVISION] = 1;
+      }
+      const [home, away] = reached as [Uint8Array, Uint8Array];
+      const base = j * n * X * 3;
+      for (let s = 0; s < n * X; s++) {
+        const at = base + s * 3;
+        tallies.counts[at]! += home[s]!;
+        tallies.counts[at + 1]! += away[s]!;
+        if (home[s] !== away[s]) tallies.counts[at + 2]!++;
+      }
+    });
+  }
+  tallies.sims = to - from;
+  return tallies;
+}
+
+export function summarizePaired(run: PreparedRun, games: number[], tallies: PairedTallies): Omit<PairedOutput, 'runtime_ms'> {
+  const { evaluator, n, input } = run;
+  const X = TARGETS.length;
+  const out: Record<string, PairedGame> = {};
+  games.forEach((k, j) => {
+    const teams: Record<string, PairedCounts> = {};
+    evaluator.index.teamIds.forEach((id, t) => {
+      const at = (x: number): Paired => {
+        const i = ((j * n + t) * X + x) * 3;
+        return [tallies.counts[i]!, tallies.counts[i + 1]!, tallies.counts[i + 2]!];
+      };
+      const counts = { playoffs: at(PLAYOFFS), division: at(DIVISION), top_seed: at(TOP_SEED) };
+      if (TARGETS.some((x) => counts[x][0] > 0 || counts[x][1] > 0)) teams[id] = counts;
+    });
+    out[evaluator.index.gameIds[evaluator.remaining[k]!]!] = { teams };
+  });
+  return {
+    schema: 'paired-output/1',
+    engine_version: ENGINE_VERSION,
+    standings_version: STANDINGS_VERSION,
+    rules_id: evaluator.rules.id,
+    sims: tallies.sims,
+    seed: input.params.seed,
+    games: out,
+    diagnostics: { tiebreak_draws: { count: tallies.stats.draws, by_reason: { ...tallies.stats.byReason }, by_kind: { ...tallies.stats.byKind } } },
+  };
+}
+
+/** Paired runs of `sims` sims (the input's own count by default) for the games `ids`. Pure: the caller does I/O and timing. */
+export function simulatePaired(input: SimInput, ids: string[], sims = input.params.sims): Omit<PairedOutput, 'runtime_ms'> {
+  validatePairedSims(sims);
+  const run = prepareRun(input);
+  const games = pairedGames(run, ids);
+  return summarizePaired(run, games, simulatePairedRange(run, games, 0, sims));
 }

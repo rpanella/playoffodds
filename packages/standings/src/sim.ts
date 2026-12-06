@@ -5,8 +5,12 @@ import { computeSeeding } from './core/seeding';
 import { prepareSeason } from './standings';
 import { UNPLAYED, type Outcome, type StandingsInput, type TieReason } from './types';
 
-/** Draws an integer in [0, n). Supplied by the simulator from its keyed random stream. */
-export type DrawInt = (n: number) => number;
+/**
+ * Draws an integer in [0, n): the index in `clubs` of the club a tie no result can settle goes to. Supplied by the
+ * simulator from its keyed randomness; `clubs` and `kind` say which tie it is, so the simulator can draw the same tie the
+ * same way in worlds that differ elsewhere (paired runs, D88).
+ */
+export type DrawInt = (n: number, clubs: readonly number[], kind: TieKind) => number;
 
 export interface TiebreakStats {
   draws: number;
@@ -74,7 +78,7 @@ export function createSimEvaluator(input: StandingsInput): SimEvaluator {
                 stats.byReason[reason]++;
                 stats.byKind[ctx.kind]++;
               }
-              return clubs[draw(clubs.length)]!;
+              return clubs[draw(clubs.length, clubs, ctx.kind)]!;
             },
           };
           const { seeds, divisionWinner } = computeSeeding(state, rules, resolver, null, false);
