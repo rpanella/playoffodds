@@ -6,6 +6,7 @@ use App\Jobs\ComputeClinch;
 use App\Models\ClinchStatus;
 use App\Models\CurrentSnapshot;
 use App\Models\Game;
+use App\Models\GameConditional;
 use App\Models\Snapshot;
 use App\Models\SnapshotStanding;
 use App\Models\TeamOdds;
@@ -41,7 +42,7 @@ it('publishes a snapshot, makes it current and writes the current game probabili
     $snapshot = $outcome->snapshot;
     expect($outcome->current)->toBeTrue()
         ->and($snapshot->status)->toBe(Snapshot::STATUS_PUBLISHED)
-        ->and($snapshot)->toMatchArray(['sims' => 300, 'seed' => $snapshot->id, 'rules_id' => 'nfl@2020', 'engine_version' => '0.1.0', 'standings_version' => '0.1.0']);
+        ->and($snapshot)->toMatchArray(['sims' => 300, 'seed' => $snapshot->id, 'rules_id' => 'nfl@2020', 'engine_version' => '0.2.0', 'standings_version' => '0.1.0']);
     expect(CurrentSnapshot::find($this->season->id)->snapshot_id)->toBe($snapshot->id);
     Storage::disk('local')->assertExists($snapshot->input_path);
 
@@ -99,6 +100,71 @@ it('publishes an older backfilled snapshot without making it current', function 
     expect($backfilled->snapshot->clinch_status)->toBe(Snapshot::CLINCH_SKIPPED)
         ->and(ClinchStatus::where('snapshot_id', $backfilled->snapshot->id)->count())->toBe(0);
     Queue::assertNothingPushed();
+});
+
+it('writes the current snapshot\'s odds by each remaining game\'s result, adding up to its team odds', function () {
+    $snapshot = ($this->run)()->snapshot;
+
+    $rows = GameConditional::where('snapshot_id', $snapshot->id)->get();
+    expect($rows->pluck('game_id')->unique()->sort()->values()->all())
+        ->toBe(Game::where('status', 'scheduled')->orderBy('id')->pluck('id')->all());
+    foreach ($rows as $row) {
+        expect($row->sims_home + $row->sims_away + $row->sims_tie)->toBe(300);
+    }
+    foreach (TeamOdds::where('snapshot_id', $snapshot->id)->get() as $odds) {
+        foreach ($rows->groupBy('game_id') as $byGame) {
+            $row = $byGame->firstWhere('season_team_id', $odds->season_team_id);
+            $total = fn (string $target): float => $row === null ? 0.0 : ($row->{"{$target}_home"} + $row->{"{$target}_away"} + $row->{"{$target}_tie"}) / 300;
+            expect($total('playoffs'))->toEqualWithDelta($odds->p_playoffs, 1e-6)
+                ->and($total('division'))->toEqualWithDelta($odds->p_division, 1e-6)
+                ->and($total('top_seed'))->toEqualWithDelta($odds->p_top_seed, 1e-6);
+        }
+    }
+});
+
+it('keeps game odds for the latest current snapshots only, and writes none for an older backfilled one', function () {
+    $snapshots = [];
+    foreach ([0.52, 0.55, 0.58, 0.61] as $i => $p) {
+        fakeOdds(pHome: $p);
+        $snapshots[] = ($this->run)($this->asOf->addMinutes(10 * $i))->snapshot;
+    }
+    fakeOdds(pHome: 0.64);
+    Queue::fake();
+    $backfilled = ($this->run)($this->asOf->subDays(7), 'backfill')->snapshot;
+
+    $kept = GameConditional::distinct()->pluck('snapshot_id')->sort()->values()->all();
+    expect($kept)->toBe(collect($snapshots)->slice(-GameConditional::KEEP_SNAPSHOTS)->pluck('id')->sort()->values()->all())
+        ->and(GameConditional::where('snapshot_id', $backfilled->id)->exists())->toBeFalse();
+});
+
+it('keeps the current snapshot\'s game odds when earlier runs share its as_of', function () {
+    Queue::fake();
+    $snapshots = [];
+    foreach ([0.52, 0.55, 0.58, 0.61] as $p) {
+        fakeOdds(pHome: $p);
+        $snapshots[] = ($this->run)()->snapshot;
+    }
+
+    $current = CurrentSnapshot::find($this->season->id)->snapshot_id;
+    expect($current)->toBe(end($snapshots)->id)
+        ->and(GameConditional::where('snapshot_id', $current)->exists())->toBeTrue()
+        ->and(GameConditional::distinct()->count('snapshot_id'))->toBe(GameConditional::KEEP_SNAPSHOTS);
+});
+
+it('counts snapshots with no games left among the latest, so older game odds go', function () {
+    Queue::fake();
+    $snapshots = [];
+    foreach ([0.52, 0.55, 0.58] as $i => $p) {
+        fakeOdds(pHome: $p);
+        $snapshots[] = ($this->run)($this->asOf->addMinutes(10 * $i))->snapshot;
+    }
+    Game::where('status', 'scheduled')->update(['status' => 'final', 'home_score' => 24, 'away_score' => 17]);
+
+    $final = ($this->run)(CarbonImmutable::parse(Game::max('start_at'))->addHours(4))->snapshot;
+
+    expect(GameConditional::where('snapshot_id', $final->id)->exists())->toBeFalse()
+        ->and(GameConditional::distinct()->pluck('snapshot_id')->sort()->values()->all())
+        ->toBe(collect([$snapshots[1]->id, $snapshots[2]->id])->sort()->values()->all());
 });
 
 it('copies standings and clinch statuses when only the odds moved', function () {

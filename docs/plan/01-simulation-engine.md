@@ -144,9 +144,14 @@ Treat the drifted probability as expected home win credit `m`. With tie probabil
       "wins": { "mean": 11.4, "p10": 9, "p50": 11, "p90": 13, "hist": { "8": 0.03, "9": 0.08 } }
     }
   },
+  "conditionals": {
+    "sc-158790": { "sims": [56120, 43510, 370], "teams": { "nfl-buf": { "playoffs": [55980, 40102, 361], "division": [41200, 23011, 250], "top_seed": [9120, 3402, 51] } } }
+  },
   "diagnostics": { "tiebreak_draws": { "count": 412, "affected_playoff_spot": 37 }, "drift_clipped": 0, "warnings": [] }
 }
 ```
+
+`conditionals` (D87, [features/13](features/13-leverage-rooting.md) §2): for every game still to play, the sims with each result (home win, away win, tie) and, for each team, how many of those it made the playoffs, won its division and took the No. 1 seed in. A team at 0 under every result is left out.
 
 `p_seed` has one entry per seed (NFL: 1–7), and a team's `p_seed` sums to `p_playoffs`. Probabilities are decimals in [0, 1]. Rule IDs are illustrative until the standings package defines them.
 

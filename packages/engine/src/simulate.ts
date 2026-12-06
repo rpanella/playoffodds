@@ -11,7 +11,7 @@ import {
 import { DRIFT_MODELS, drawWalks, stepScales, type DriftParams } from './drift';
 import { BRACKETS, regularSeasonWeeks, type BracketFormat } from './leagues';
 import { KeyedRng, Purpose, RNG_ID, type Stream } from './rng';
-import type { SimInput, SimOutput, TeamOdds } from './types';
+import type { ByResult, GameConditionals, SimInput, SimOutput, TargetCounts, TeamOdds } from './types';
 import { validateAgainstSeason, validateSimInput } from './validate';
 import { ENGINE_VERSION } from './version';
 
@@ -36,9 +36,24 @@ export interface Tallies {
   /** Per team, index r: reached round r (0 = made the playoffs); the last index is champion. */
   reached: Int32Array;
   winsHist: Int32Array;
+  /** Per remaining game k and result r (RESULTS order): sims with that result, at k * 3 + r. */
+  condSims: Int32Array;
+  /**
+   * Per remaining game k, result r, team t and target x (TARGETS order): sims with that result in which t reached x,
+   * at ((k * 3 + r) * n + t) * 3 + x.
+   */
+  cond: Int32Array;
   clipped: number;
   stats: TiebreakStats;
 }
+
+/** A game's results in the order of `ByResult`. */
+const RESULT_INDEX: Record<number, number> = { [HOME_WIN]: 0, [AWAY_WIN]: 1, [TIE]: 2 };
+/** The targets counted per game result, in the order of a team's slot in `Tallies.cond`. */
+const TARGETS = ['playoffs', 'division', 'top_seed'] as const;
+const PLAYOFFS = 0;
+const DIVISION = 1;
+const TOP_SEED = 2;
 
 /** Everything derived once from the input; each sim range only reads it. */
 export interface PreparedRun {
@@ -105,6 +120,7 @@ export function prepareRun(input: SimInput): PreparedRun {
 
 export function emptyTallies(run: PreparedRun): Tallies {
   const { n, bracket, maxGames } = run;
+  const games = run.gameLogit.length;
   return {
     sims: 0,
     playoffs: new Int32Array(n),
@@ -112,6 +128,8 @@ export function emptyTallies(run: PreparedRun): Tallies {
     seedCount: new Int32Array(n * bracket.seedsPerConference),
     reached: new Int32Array(n * (bracket.rounds.length + 1)),
     winsHist: new Int32Array(n * (maxGames + 1)),
+    condSims: new Int32Array(games * 3),
+    cond: new Int32Array(games * 3 * n * TARGETS.length),
     clipped: 0,
     stats: newTiebreakStats(),
   };
@@ -119,7 +137,7 @@ export function emptyTallies(run: PreparedRun): Tallies {
 
 export function mergeTallies(into: Tallies, from: Tallies): Tallies {
   into.sims += from.sims;
-  for (const key of ['playoffs', 'divisions', 'seedCount', 'reached', 'winsHist'] as const) {
+  for (const key of ['playoffs', 'divisions', 'seedCount', 'reached', 'winsHist', 'condSims', 'cond'] as const) {
     const a = into[key];
     const b = from[key];
     for (let i = 0; i < a.length; i++) a[i]! += b[i]!;
@@ -155,6 +173,10 @@ export function simulateRange(run: PreparedRun, from: number, to: number): Talli
 
   const rng = new KeyedRng(input.params.seed);
   const world = evaluator.newWorld();
+  /** This sim's result of each remaining game, as a RESULT_INDEX. */
+  const results = new Int8Array(remaining.length);
+  /** This sim's team-and-target slots (t * 3 + x) reached, the first `reachedCount` of them. */
+  const reachedSlots = new Int32Array(n * TARGETS.length);
 
   for (let sim = from; sim < to; sim++) {
     world.reset();
@@ -163,12 +185,15 @@ export function simulateRange(run: PreparedRun, from: number, to: number): Talli
     for (let k = 0; k < remaining.length; k++) {
       const g = remaining[k]!;
       const m = sigmoid(gameLogit[k]! + driftBetween(idx.home[g]!, idx.away[g]!, gameH[k]!));
-      world.apply(g, outcomeFor(m, tieRate, rng.uniform(sim, Purpose.outcome, g)));
+      const outcome = outcomeFor(m, tieRate, rng.uniform(sim, Purpose.outcome, g));
+      world.apply(g, outcome);
+      results[k] = RESULT_INDEX[outcome]!;
     }
 
     let tiebreaks: Stream | null = null;
     const result = world.resolve((k) => (tiebreaks ??= rng.stream(sim, Purpose.tiebreak, 0)).int(k), tallies.stats);
 
+    let reachedCount = 0;
     const champions: number[] = [];
     for (let c = 0; c < conferences; c++) {
       const seeds = result.seeds[c]!;
@@ -176,6 +201,8 @@ export function simulateRange(run: PreparedRun, from: number, to: number): Talli
         tallies.playoffs[team]!++;
         tallies.seedCount[team * S + i]!++;
         tallies.reached[team * (R + 1)]!++;
+        reachedSlots[reachedCount++] = team * TARGETS.length + PLAYOFFS;
+        if (i === 0) reachedSlots[reachedCount++] = team * TARGETS.length + TOP_SEED;
       });
       // Alive teams as 0-based seed numbers, kept in seed order; the bracket reseeds every round.
       let alive = seeds.map((_, i) => i);
@@ -207,6 +234,16 @@ export function simulateRange(run: PreparedRun, from: number, to: number): Talli
     for (let t = 0; t < n; t++) {
       tallies.winsHist[t * (maxGames + 1) + w[t]!]!++;
       tallies.divisions[t]! += result.divisionWinner[t]!;
+      if (result.divisionWinner[t]) reachedSlots[reachedCount++] = t * TARGETS.length + DIVISION;
+    }
+
+    // Odds by each remaining game's result: this sim counts under the result each game had in it.
+    const perResult = n * TARGETS.length;
+    for (let k = 0; k < remaining.length; k++) {
+      const kr = k * 3 + results[k]!;
+      tallies.condSims[kr]!++;
+      const base = kr * perResult;
+      for (let j = 0; j < reachedCount; j++) tallies.cond[base + reachedSlots[j]!]!++;
     }
   }
   tallies.sims = to - from;
@@ -249,6 +286,19 @@ export function summarize(run: PreparedRun, tallies: Tallies): Omit<SimOutput, '
     };
   });
 
+  const { n } = run;
+  const conditionals: Record<string, GameConditionals> = {};
+  evaluator.remaining.forEach((g, k) => {
+    const byResult = (at: (r: number) => number): ByResult => [at(0), at(1), at(2)];
+    const gameTeams: Record<string, TargetCounts> = {};
+    evaluator.index.teamIds.forEach((id, t) => {
+      const count = (x: number) => byResult((r) => tallies.cond[((k * 3 + r) * n + t) * TARGETS.length + x]!);
+      const counts = { playoffs: count(PLAYOFFS), division: count(DIVISION), top_seed: count(TOP_SEED) };
+      if (TARGETS.some((x) => counts[x].some((c) => c > 0))) gameTeams[id] = counts;
+    });
+    conditionals[evaluator.index.gameIds[g]!] = { sims: byResult((r) => tallies.condSims[k * 3 + r]!), teams: gameTeams };
+  });
+
   return {
     schema: 'sim-output/1',
     engine_version: ENGINE_VERSION,
@@ -259,6 +309,7 @@ export function summarize(run: PreparedRun, tallies: Tallies): Omit<SimOutput, '
     sims,
     seed: input.params.seed,
     teams,
+    conditionals,
     diagnostics: {
       tiebreak_draws: { count: tallies.stats.draws, by_reason: { ...tallies.stats.byReason }, by_kind: { ...tallies.stats.byKind } },
       drift_clipped: tallies.clipped,

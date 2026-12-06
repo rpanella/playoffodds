@@ -184,7 +184,7 @@ it('lists the current run on the methodology page and every page in the sitemap'
         ->where('current.0.clinch_method', 'exact-tiebreaks@1'));
 
     $xml = $this->get('/sitemap.xml')->assertOk()->assertHeader('Content-Type', 'application/xml')->getContent();
-    expect(substr_count($xml, '<loc>'))->toBe(2 + 3 + 32)->and($xml)->toContain('/nfl/buffalo-bills')->and($xml)->toContain('/nfl/scenarios');
+    expect(substr_count($xml, '<loc>'))->toBe(2 + 4 + 32)->and($xml)->toContain('/nfl/buffalo-bills')->and($xml)->toContain('/nfl/scenarios')->and($xml)->toContain('/nfl/week');
 });
 
 it('flags stale odds a day after the last run, or hours after a result it has not counted', function () {

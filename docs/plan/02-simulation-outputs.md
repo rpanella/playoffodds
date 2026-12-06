@@ -95,7 +95,7 @@ Runs hold a cache lock per season, so two runs can't race on the current pointer
 
 ## 7. Later
 
-- `game_conditionals` for "if X wins" splits, accumulated by the engine during the normal run ([features/13](features/13-leverage-rooting.md)).
+- `game_conditionals` for "if X wins" splits, accumulated by the engine during the normal run and written for a snapshot that becomes current and kept while it is one of the season's three latest published snapshots (D87, [features/13](features/13-leverage-rooting.md) §2).
 - Per-sim outcome storage (compact binary), only if server-side picker refinement needs it ([features/12](features/12-interactive-picker.md) §6).
 - Separate intraday and daily history if charts need it.
 - Retention/pruning if artifact storage grows (it won't for inputs alone).

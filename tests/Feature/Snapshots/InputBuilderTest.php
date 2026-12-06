@@ -62,6 +62,30 @@ it('gives a game that kicked off without a result yet its odds from just before 
     Http::assertSent(fn (Request $r): bool => str_contains($r->url(), 'historical-odds?at='.urlencode(SportsCrunchClient::instant($kickoff->subSecond()))));
 });
 
+it('asks for each kickoff\'s odds once, keeping every game\'s own and the odds at as_of for games yet to start', function () {
+    $scheduled = Game::where('status', 'scheduled')->orderBy('start_at')->orderBy('sc_game_id')->get();
+    $first = $scheduled->first();
+    $second = $scheduled->first(fn (Game $g): bool => $g->start_at->gt($first->start_at));
+    $later = $scheduled->first(fn (Game $g): bool => $g->start_at->gt($second->start_at));
+    $first->update(['status' => 'live']);
+    $second->update(['status' => 'live']);
+    $asOf = CarbonImmutable::parse($second->start_at)->addHour();
+    // The odds SportsCrunch gives depend on the instant asked: before the first kickoff, before the second, at as_of.
+    fakeOdds(fn (int $id, CarbonImmutable $at): float => match (true) {
+        $at->lt($first->start_at) => 0.61,
+        $at->lt($second->start_at) => 0.62,
+        default => 0.63,
+    });
+
+    $games = collect(app(InputBuilder::class)->build($this->season, $asOf, 'seed', 500)['games'])->keyBy('id');
+
+    expect($games["sc-{$first->sc_game_id}"]['p_home'])->toBe(0.61)
+        ->and($games["sc-{$second->sc_game_id}"]['p_home'])->toBe(0.62)
+        ->and($games["sc-{$later->sc_game_id}"]['p_home'])->toBe(0.63);
+    $kickoffs = $scheduled->filter(fn (Game $g): bool => $g->start_at->lte($asOf))->map(fn (Game $g): string => SportsCrunchClient::instant($g->start_at))->unique();
+    Http::assertSentCount(2 + $kickoffs->count()); // odds and matrix at as_of, then one call a kickoff
+});
+
 it('fails when SportsCrunch has no odds for an unplayed game', function () {
     Game::where('status', 'scheduled')->first()->update(['sc_game_id' => 999999]);
 

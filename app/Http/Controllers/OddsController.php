@@ -6,6 +6,7 @@ use App\Models\League;
 use App\Models\Season;
 use App\Models\SeasonTeam;
 use App\Models\Snapshot;
+use App\Services\Site\GameOdds;
 use App\Services\Site\LeagueOdds;
 use App\Support\Format;
 use Illuminate\Http\Response;
@@ -16,7 +17,7 @@ use Inertia\Response as InertiaResponse;
 /** The public odds pages (features/10). Everything comes from the current snapshot in local tables. */
 class OddsController extends Controller
 {
-    public function __construct(private readonly LeagueOdds $odds) {}
+    public function __construct(private readonly LeagueOdds $odds, private readonly GameOdds $gameOdds) {}
 
     public function home(): InertiaResponse
     {
@@ -85,6 +86,19 @@ class OddsController extends Controller
             'history' => $this->odds->history($context['season'], $seasonTeam),
             'games' => $this->odds->games($context['season'], $seasonTeam),
             'scenarios' => $this->odds->scenarios($context['season'], $context['snapshot'], $seasonTeam),
+            'game_odds' => $this->gameOdds->forTeam($context['season'], $context['snapshot'], $seasonTeam),
+        ]);
+    }
+
+    /** This week's games with each team's odds if it wins or loses (features/13). */
+    public function week(League $league): InertiaResponse
+    {
+        $context = $this->context($league);
+
+        return Inertia::render('League/Week', [
+            'league' => ['code' => $league->code, 'name' => $league->name],
+            'meta' => $context['meta'] ?? null,
+            'week' => $context ? $this->gameOdds->week($context['season'], $context['snapshot']) : null,
         ]);
     }
 
@@ -131,6 +145,7 @@ class OddsController extends Controller
         foreach (League::orderBy('code')->get() as $league) {
             $urls[] = route('league', $league->code);
             $urls[] = route('league.seeds', $league->code);
+            $urls[] = route('league.week', $league->code);
             $urls[] = route('league.scenarios', $league->code);
             $season = $this->odds->season($league);
             foreach ($season?->seasonTeams()->with('team')->get() ?? [] as $st) {

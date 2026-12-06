@@ -45,6 +45,29 @@ export interface TeamOdds {
   wins: { mean: number; p10: number; p50: number; p90: number; hist: Record<string, number> };
 }
 
+/** Counts by result of one game: [home win, away win, tie]. */
+export type ByResult = [number, number, number];
+
+/**
+ * A team's sims by result of one game in which it reached each target. With the game's `sims`, its odds if the game
+ * goes each way (features/13 §2).
+ */
+export interface TargetCounts {
+  playoffs: ByResult;
+  division: ByResult;
+  top_seed: ByResult;
+}
+
+/**
+ * For every game still to play: how many sims had each result, and for each team how many of those sims it made the
+ * playoffs, won its division and took the top seed in. Counted in the main run, so these are the odds in the worlds
+ * where the game went that way, not with the result forced. A team at 0 everywhere is left out.
+ */
+export interface GameConditionals {
+  sims: ByResult;
+  teams: Record<string, TargetCounts>;
+}
+
 /** `sim-output/1` (01 §6). */
 export interface SimOutput {
   schema: 'sim-output/1';
@@ -58,6 +81,8 @@ export interface SimOutput {
   seed: string;
   runtime_ms: number;
   teams: Record<string, TeamOdds>;
+  /** By game ID, every game still to play. */
+  conditionals: Record<string, GameConditionals>;
   diagnostics: {
     tiebreak_draws: { count: number; by_reason: Record<string, number>; by_kind: Record<string, number> };
     drift_clipped: number;

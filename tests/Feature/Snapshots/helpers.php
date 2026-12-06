@@ -65,9 +65,12 @@ function playNextGame(): CarbonImmutable
 
 /**
  * Sets what the faked odds endpoints return: every game at `$pHome` (odd game IDs projected, even ones
- * market), and a matchup matrix at `$matrix` home and 0.5 neutral.
+ * market), or what it gives for a game ID and the instant asked, and a matchup matrix at `$matrix` home
+ * and 0.5 neutral.
+ *
+ * @param  float|Closure(int, CarbonImmutable): float  $pHome
  */
-function fakeOdds(float $pHome = 0.57, float $matrix = 0.56): void
+function fakeOdds(float|Closure $pHome = 0.57, float $matrix = 0.56): void
 {
     test()->odds = ['p' => $pHome, 'matrix' => $matrix];
 }
@@ -87,7 +90,11 @@ function registerOddsFake(): void
             $at = CarbonImmutable::parse($query['at']);
 
             return Http::response(['data' => $kickoffs->filter(fn (CarbonInterface $start): bool => $start->gt($at))->keys()
-                ->map(fn (int $id): array => ['id' => $id, 'home_win_probability' => test()->odds['p'], 'is_projected' => $id % 2 === 1])->values()->all()]);
+                ->map(fn (int $id): array => [
+                    'id' => $id,
+                    'home_win_probability' => test()->odds['p'] instanceof Closure ? (test()->odds['p'])($id, $at) : test()->odds['p'],
+                    'is_projected' => $id % 2 === 1,
+                ])->values()->all()]);
         },
         'sportscrunch.test/api/v1/seasons/21/matchup-odds*' => function () {
             $ids = Team::orderBy('sc_team_id')->pluck('sc_team_id');

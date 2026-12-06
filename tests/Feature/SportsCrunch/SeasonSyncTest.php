@@ -1,9 +1,11 @@
 <?php
 
 use App\Models\Game;
+use App\Models\GameConditional;
 use App\Models\League;
 use App\Models\Season;
 use App\Models\SeasonTeam;
+use App\Models\Snapshot;
 use App\Models\Team;
 use App\Services\SportsCrunch\SeasonSync;
 use App\Services\SportsCrunch\SportsCrunchException;
@@ -133,6 +135,28 @@ it('removes games SportsCrunch no longer lists, but needs --force to remove many
     expect(Game::count())->toBe(19);
     expect(app(SeasonSync::class)->sync('nfl', force: true)->removed)->toBe(5);
     expect(Game::count())->toBe(14);
+});
+
+it('removes a game the current odds were split by, with its counts', function () {
+    $games = array_map(fn (int $i): array => scGame(2000 + $i, 3, 5), range(1, 20));
+    fakeSportsCrunch(games: $games);
+    $season = app(SeasonSync::class)->sync('nfl')->season;
+    $snapshot = Snapshot::create([
+        'league_id' => $season->league_id, 'season_id' => $season->id, 'as_of' => now(), 'trigger' => 'manual',
+        'origin' => 'live', 'status' => Snapshot::STATUS_PUBLISHED, 'seed' => 'seed', 'sims' => 1000,
+    ]);
+    $counts = array_fill_keys(['sims_home', 'sims_away', 'sims_tie', 'playoffs_home', 'playoffs_away', 'playoffs_tie',
+        'division_home', 'division_away', 'division_tie', 'top_seed_home', 'top_seed_away', 'top_seed_tie'], 0);
+    GameConditional::create($counts + [
+        'snapshot_id' => $snapshot->id,
+        'game_id' => Game::where('sc_game_id', 2001)->value('id'),
+        'season_team_id' => SeasonTeam::value('id'),
+    ]);
+
+    fakeSportsCrunch(games: array_slice($games, 1));
+
+    expect(app(SeasonSync::class)->sync('nfl')->removed)->toBe(1)
+        ->and(GameConditional::count())->toBe(0);
 });
 
 it('reports a season SportsCrunch does not have', function () {

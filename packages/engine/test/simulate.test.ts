@@ -1,8 +1,8 @@
-import { AWAY_WIN, HOME_WIN, InputError, STANDINGS_VERSION, TIE } from '@playoffodds/standings';
+import { AWAY_WIN, computeStandings, HOME_WIN, InputError, STANDINGS_VERSION, TIE } from '@playoffodds/standings';
 import { describe, expect, it } from 'vitest';
 import { DRIFT_MODELS, drawWalks, ENGINE_VERSION, KeyedRng, mergeTallies, prepareRun, simulate, simulateRange, stepScales, summarize } from '../src';
 import { outcomeFor } from '../src/simulate';
-import { goldenSeeds, simInputFrom } from './helpers';
+import { goldenSeeds, goldenStandings, simInputFrom } from './helpers';
 
 describe('all games final', () => {
   it.each([2020, 2023, 2025])('%i: every seed has probability 1 and matches the official seeds', (season) => {
@@ -163,6 +163,114 @@ describe('validation', () => {
     const input = simInputFrom(2020, { unplayed: 16, sims: 10 });
     input.games[input.games.length - 1]!.week = 18; // 2020 ended in week 17
     expect(() => simulate(input)).toThrow(/integer week in 1\.\.17/);
+  });
+});
+
+describe('odds by each remaining game’s result', () => {
+  const input = simInputFrom(2024, { unplayed: 48, sims: 3000 });
+  const out = simulate(input);
+  const scheduled = input.games.filter((g) => g.status === 'scheduled').map((g) => g.id);
+
+  it('cover every game still to play, each sim counted under the result it had', () => {
+    expect(Object.keys(out.conditionals).sort()).toEqual([...scheduled].sort());
+    for (const [id, game] of Object.entries(out.conditionals)) {
+      expect(game.sims[0] + game.sims[1] + game.sims[2], id).toBe(out.sims);
+      expect(game.sims[0], id).toBeGreaterThan(0);
+      expect(game.sims[1], id).toBeGreaterThan(0);
+    }
+  });
+
+  it('add up over the results to each team’s odds, and leave out only teams that never reach a target', () => {
+    for (const [id, game] of Object.entries(out.conditionals)) {
+      for (const [team, odds] of Object.entries(out.teams)) {
+        const counts = game.teams[team];
+        const total = (target: 'playoffs' | 'division' | 'top_seed') => (counts ? counts[target][0] + counts[target][1] + counts[target][2] : 0) / out.sims;
+        expect(total('playoffs'), `${id} ${team}`).toBe(odds.p_playoffs);
+        expect(total('division'), `${id} ${team}`).toBe(odds.p_division);
+        expect(total('top_seed'), `${id} ${team}`).toBe(odds.p_seed[0]);
+        if (counts === undefined) expect(odds.p_playoffs + odds.p_division).toBe(0);
+      }
+    }
+  });
+
+  it('under the result the season’s last game had, give the official seeds and division winners', () => {
+    const last = simInputFrom(2024, { unplayed: 1, sims: 400 });
+    const game = last.games.find((g) => g.status === 'scheduled')!;
+    const played = goldenStandings(2024).games.find((g) => g.id === game.id)!;
+    const result = played.home_score! > played.away_score! ? 0 : played.home_score! < played.away_score! ? 1 : 2;
+    const byResult = simulate(last).conditionals[game.id]!;
+    const sims = byResult.sims[result]!;
+    expect(sims).toBeGreaterThan(0);
+
+    const seeds = goldenSeeds(2024);
+    const official = new Set(Object.values(seeds).flat());
+    const topSeeds = new Set(Object.values(seeds).map((c) => c[0]!));
+    const divisionWinners = new Set(Object.values(seeds).flatMap((c) => c.slice(0, 4)));
+    for (const t of last.teams) {
+      const counts = byResult.teams[t.id];
+      expect(counts?.playoffs[result] ?? 0, t.id).toBe(official.has(t.id) ? sims : 0);
+      expect(counts?.top_seed[result] ?? 0, t.id).toBe(topSeeds.has(t.id) ? sims : 0);
+      expect(counts?.division[result] ?? 0, t.id).toBe(divisionWinners.has(t.id) ? sims : 0);
+    }
+  });
+
+  it('count each result under that result: with one game left, every bucket gives the seeds that result leads to', () => {
+    const scores: [number, number][] = [[24, 17], [17, 24], [20, 20]]; // home win, away win, tie
+    /** What the counts see of seeds: who makes it, who wins a division, who is No. 1. */
+    const counted = (seeds: Record<string, string[]>) => {
+      const c = Object.values(seeds);
+      return JSON.stringify([c.flat().sort(), c.flatMap((s) => s.slice(0, 4)).sort(), c.map((s) => s[0]).sort()]);
+    };
+    const seasons = [2020, 2021, 2022, 2023, 2024, 2025].map((season) => {
+      const base = goldenStandings(season);
+      const week = simInputFrom(season, { unplayed: 16, sims: 600, pHome: 0.5 });
+      const games = week.games.filter((g) => g.status === 'scheduled').map((game) => {
+        const outcomes = scores.map(([home, away]) =>
+          computeStandings({ ...base, games: base.games.map((g) => (g.id === game.id ? { ...g, home_score: home, away_score: away } : g)) }));
+        return { id: game.id, outcomes, seen: outcomes.map((o) => counted(o.seeds)) };
+      }).filter((g) => g.outcomes.every((o) => o.unresolved.length === 0));
+      return { base, week, games };
+    });
+    // Two final-week games: one where a tie leads elsewhere than a home win, one where it leads elsewhere than an away
+    // win, and between them home and away wins apart, so no two buckets can be confused.
+    const find = (differ: (seen: string[]) => boolean) => {
+      for (const s of seasons) {
+        const game = s.games.find((g) => differ(g.seen));
+        if (game) return { ...s, game };
+      }
+      throw new Error('no such game in the golden seasons');
+    };
+    const cases = [find((x) => x[2] !== x[0] && x[0] !== x[1]), find((x) => x[2] !== x[1] && x[0] !== x[1])];
+
+    for (const { base, week, game } of cases) {
+      const played = new Map(base.games.map((g) => [g.id, g]));
+      const input = {
+        ...week,
+        games: week.games.map((g) => (g.status === 'scheduled' && g.id !== game.id ? { ...played.get(g.id)!, week: undefined } : g)),
+        params: { ...week.params, tie_rate: 0.05 }, // enough ties to fill the tie bucket
+      };
+      const conditionals = simulate(input).conditionals;
+      expect(Object.keys(conditionals)).toEqual([game.id]);
+      const byResult = conditionals[game.id]!;
+      game.outcomes.forEach((outcome, r) => {
+        const sims = byResult.sims[r]!;
+        expect(sims, `${game.id} result ${r}`).toBeGreaterThan(0);
+        const seeds = Object.values(outcome.seeds);
+        const inPlayoffs = new Set(seeds.flat());
+        const topSeeds = new Set(seeds.map((c) => c[0]!));
+        const divisionWinners = new Set(seeds.flatMap((c) => c.slice(0, 4)));
+        for (const t of input.teams) {
+          const counts = byResult.teams[t.id];
+          expect(counts?.playoffs[r] ?? 0, `${game.id} ${t.id} result ${r}`).toBe(inPlayoffs.has(t.id) ? sims : 0);
+          expect(counts?.top_seed[r] ?? 0, `${game.id} ${t.id} result ${r}`).toBe(topSeeds.has(t.id) ? sims : 0);
+          expect(counts?.division[r] ?? 0, `${game.id} ${t.id} result ${r}`).toBe(divisionWinners.has(t.id) ? sims : 0);
+        }
+      });
+    }
+  });
+
+  it('are empty once every game is final', () => {
+    expect(simulate(simInputFrom(2024, { sims: 50 })).conditionals).toEqual({});
   });
 });
 

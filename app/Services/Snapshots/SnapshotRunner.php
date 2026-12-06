@@ -5,12 +5,14 @@ namespace App\Services\Snapshots;
 use App\Jobs\ComputeClinch;
 use App\Models\CurrentSnapshot;
 use App\Models\Game;
+use App\Models\GameConditional;
 use App\Models\Season;
 use App\Models\Snapshot;
 use App\Models\SnapshotStanding;
 use App\Models\TeamOdds;
 use App\Services\SportsCrunch\SeasonSync;
 use Carbon\CarbonImmutable;
+use Closure;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
@@ -277,6 +279,7 @@ class SnapshotRunner
                 return false;
             }
             CurrentSnapshot::updateOrCreate(['season_id' => $season->id], ['snapshot_id' => $snapshot->id]);
+            $this->writeConditionals($snapshot, $season, $sim['conditionals'] ?? [], $seasonTeamId);
 
             // The current snapshot's game probabilities, for pages that show them (02 §2).
             foreach ($input['games'] as $g) {
@@ -291,5 +294,45 @@ class SnapshotRunner
 
             return true;
         });
+    }
+
+    /**
+     * The current snapshot's odds by each remaining game's result (features/13 §2), as counts per game and team. Only
+     * the latest few current snapshots keep theirs: pages read the current one's, and history keeps only team odds.
+     *
+     * @param  array<string, array{sims: array{int, int, int}, teams: array<string, array<string, array{int, int, int}>>}>  $conditionals
+     * @param  Closure(string): int  $seasonTeamId
+     */
+    private function writeConditionals(Snapshot $snapshot, Season $season, array $conditionals, Closure $seasonTeamId): void
+    {
+        $gameIds = Game::where('season_id', $season->id)->pluck('id', 'sc_game_id');
+        $rows = [];
+        foreach ($conditionals as $engineGameId => $game) {
+            $gameId = $gameIds[(int) Str::after($engineGameId, 'sc-')]
+                ?? throw new SnapshotException("Engine output names game {$engineGameId}, which isn't in the season");
+            foreach ($game['teams'] as $teamId => $counts) {
+                $row = ['snapshot_id' => $snapshot->id, 'game_id' => $gameId, 'season_team_id' => $seasonTeamId($teamId)];
+                foreach (['sims' => $game['sims']] + $counts as $count => $byResult) {
+                    [$row["{$count}_home"], $row["{$count}_away"], $row["{$count}_tie"]] = $byResult;
+                }
+                $rows[] = $row;
+            }
+        }
+        foreach (array_chunk($rows, 500) as $chunk) {
+            GameConditional::insert($chunk);
+        }
+
+        // The latest published snapshots, those with no games left among them, and always this one (it may share its
+        // as_of with earlier ones). IDs are ULIDs, so they break ties in the order the runs started.
+        $keep = Snapshot::where('season_id', $season->id)
+            ->where('status', Snapshot::STATUS_PUBLISHED)
+            ->orderByDesc('as_of')
+            ->orderByDesc('id')
+            ->limit(GameConditional::KEEP_SNAPSHOTS)
+            ->pluck('id')
+            ->push($snapshot->id);
+        GameConditional::whereIn('snapshot_id', Snapshot::where('season_id', $season->id)->select('id'))
+            ->whereNotIn('snapshot_id', $keep)
+            ->delete();
     }
 }

@@ -3,8 +3,10 @@ import { Head, Link } from '@inertiajs/vue3';
 import { computed } from 'vue';
 import HistoryChart from '@/components/HistoryChart.vue';
 import ScenarioLists from '@/components/ScenarioLists.vue';
+import TeamGameOdds from '@/components/TeamGameOdds.vue';
 import SiteLayout from '@/layouts/SiteLayout.vue';
 import { carriedGames, change, clinchLabel, pct, record } from '@/lib/format';
+import type { TeamGameOdds as TeamGameOddsData } from '@/types/gameOdds';
 import type { League, Meta, Scenarios, TeamRow } from '@/types/odds';
 
 interface Opponent {
@@ -52,6 +54,7 @@ const props = defineProps<{
         }[];
     };
     scenarios: Scenarios;
+    game_odds: TeamGameOddsData;
 }>();
 
 const title = computed(
@@ -133,6 +136,13 @@ const where = (g: { home: boolean; neutral: boolean }) =>
             </p>
             <ScenarioLists v-else :lists="scenarios.lists" class="mb-4" />
         </template>
+
+        <TeamGameOdds
+            v-if="game_odds"
+            :league-code="league.code"
+            :team-name="team.name"
+            :odds="game_odds"
+        />
 
         <h2 class="text-lg font-bold">Odds</h2>
         <table class="mb-1 border-collapse">
