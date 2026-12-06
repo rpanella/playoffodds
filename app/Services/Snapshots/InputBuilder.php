@@ -10,6 +10,7 @@ use App\Services\SportsCrunch\SportsCrunchClient;
 use Carbon\CarbonImmutable;
 use Closure;
 use ErrorException;
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Facades\Storage;
 
 /**
@@ -53,6 +54,7 @@ class InputBuilder
         foreach ($this->client->historicalOdds($season->sc_season_id, $asOf) as $row) {
             $odds[$row['id']] = $row;
         }
+        $odds += $this->kickoffOdds($season, $games, $asOf, $odds);
 
         $rows = [];
         foreach ($games as $g) {
@@ -308,6 +310,42 @@ class InputBuilder
     }
 
     /**
+     * Odds from just before kickoff for the games that started before `as_of` without a result by then: being
+     * played, or waiting for SportsCrunch to mark them final. SportsCrunch's odds at an instant list only games
+     * that start after it, so without these a run after one final failed while another game was still on.
+     *
+     * @param  Collection<int, Game>  $games
+     * @param  array<int, array<mixed>>  $odds  the odds at `as_of`, by SportsCrunch game ID
+     * @return array<int, array<mixed>>
+     */
+    private function kickoffOdds(Season $season, Collection $games, CarbonImmutable $asOf, array $odds): array
+    {
+        $started = $games->filter(fn (Game $g): bool => $g->status !== 'canceled'
+            && ! self::isResult($g, $asOf)
+            && $g->start_at->lte($asOf)
+            && ! isset($odds[$g->sc_game_id]));
+
+        $kickoffOdds = [];
+        foreach ($started->groupBy(fn (Game $g): string => SportsCrunchClient::instant($g->start_at)) as $kickoff => $atKickoff) {
+            $ids = $atKickoff->pluck('sc_game_id')->flip();
+            $before = CarbonImmutable::parse($kickoff)->subSecond();
+            foreach ($this->client->historicalOdds($season->sc_season_id, $before) as $row) {
+                if ($ids->has($row['id'])) {
+                    $kickoffOdds[$row['id']] = $row;
+                }
+            }
+        }
+
+        return $kickoffOdds;
+    }
+
+    /** Whether the engine counts the game as played at `as_of`: final (or forfeit) and started before then. */
+    private static function isResult(Game $g, CarbonImmutable $asOf): bool
+    {
+        return in_array($g->status, self::FINAL_STATUSES, true) && $g->start_at->lt($asOf);
+    }
+
+    /**
      * A game as the engine sees it at `as_of`: final only if it has a result and started before then,
      * so a backfilled day simulates games that hadn't been played yet.
      *
@@ -330,7 +368,7 @@ class InputBuilder
         if ($g->status === 'canceled') {
             return $row + ['status' => 'canceled'];
         }
-        if (in_array($g->status, self::FINAL_STATUSES, true) && $g->start_at->lt($asOf)) {
+        if (self::isResult($g, $asOf)) {
             if ($g->home_score === null || $g->away_score === null) {
                 throw new SnapshotException("Game {$g->sc_game_id} is {$g->status} but has no score");
             }

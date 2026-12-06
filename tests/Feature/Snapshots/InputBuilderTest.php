@@ -3,7 +3,10 @@
 use App\Models\Game;
 use App\Services\Snapshots\InputBuilder;
 use App\Services\Snapshots\SnapshotException;
+use App\Services\SportsCrunch\SportsCrunchClient;
 use Carbon\CarbonImmutable;
+use Illuminate\Http\Client\Request;
+use Illuminate\Support\Facades\Http;
 
 require_once __DIR__.'/helpers.php';
 
@@ -45,6 +48,18 @@ it('treats a game that is final now but started after as_of as unplayed', functi
     $unplayed = collect($input['games'])->where('status', 'scheduled');
     expect($unplayed->count())->toBeGreaterThan(16)
         ->and($unplayed->every(fn (array $g): bool => CarbonImmutable::parse($g['start'])->gte($later)))->toBeTrue();
+});
+
+it('gives a game that kicked off without a result yet its odds from just before kickoff', function () {
+    $game = Game::where('status', 'scheduled')->orderBy('start_at')->orderBy('sc_game_id')->first();
+    $game->update(['status' => 'live']);
+    $kickoff = CarbonImmutable::parse($game->start_at);
+
+    $input = app(InputBuilder::class)->build($this->season, $kickoff->addHour(), 'seed', 500);
+
+    expect(collect($input['games'])->firstWhere('id', "sc-{$game->sc_game_id}"))
+        ->toMatchArray(['status' => 'scheduled', 'p_home' => 0.57]);
+    Http::assertSent(fn (Request $r): bool => str_contains($r->url(), 'historical-odds?at='.urlencode(SportsCrunchClient::instant($kickoff->subSecond()))));
 });
 
 it('fails when SportsCrunch has no odds for an unplayed game', function () {

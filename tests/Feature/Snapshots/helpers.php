@@ -6,6 +6,8 @@ use App\Models\Season;
 use App\Models\SeasonTeam;
 use App\Models\Team;
 use Carbon\CarbonImmutable;
+use Carbon\CarbonInterface;
+use Illuminate\Http\Client\Request;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
@@ -70,15 +72,23 @@ function fakeOdds(float $pHome = 0.57, float $matrix = 0.56): void
     test()->odds = ['p' => $pHome, 'matrix' => $matrix];
 }
 
-/** Fakes SportsCrunch's odds endpoints for season 21, answering from `fakeOdds`; teams in SportsCrunch ID order. */
+/**
+ * Fakes SportsCrunch's odds endpoints for season 21, answering from `fakeOdds`; teams in SportsCrunch ID order.
+ * Like SportsCrunch, the odds at an instant list only the games that kick off after it.
+ */
 function registerOddsFake(): void
 {
     fakeOdds();
-    $gameIds = Game::pluck('sc_game_id'); // the games as seeded; a test may rename one to drop its odds
+    $kickoffs = Game::pluck('start_at', 'sc_game_id'); // the games as seeded; a test may rename one to drop its odds
     Http::preventStrayRequests();
     Http::fake([
-        'sportscrunch.test/api/v1/seasons/21/historical-odds*' => fn () => Http::response(['data' => $gameIds
-            ->map(fn (int $id): array => ['id' => $id, 'home_win_probability' => test()->odds['p'], 'is_projected' => $id % 2 === 1])->all()]),
+        'sportscrunch.test/api/v1/seasons/21/historical-odds*' => function (Request $request) use ($kickoffs) {
+            parse_str((string) parse_url($request->url(), PHP_URL_QUERY), $query);
+            $at = CarbonImmutable::parse($query['at']);
+
+            return Http::response(['data' => $kickoffs->filter(fn (CarbonInterface $start): bool => $start->gt($at))->keys()
+                ->map(fn (int $id): array => ['id' => $id, 'home_win_probability' => test()->odds['p'], 'is_projected' => $id % 2 === 1])->values()->all()]);
+        },
         'sportscrunch.test/api/v1/seasons/21/matchup-odds*' => function () {
             $ids = Team::orderBy('sc_team_id')->pluck('sc_team_id');
             $grid = fn (float $p) => $ids->map(fn (int $a) => $ids->map(fn (int $b) => $a === $b ? null : $p)->all())->all();
