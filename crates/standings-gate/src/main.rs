@@ -2,14 +2,19 @@
 //! gate check [--ways N] [--probes N] [--full] [--seed N] [--team ID] [--findings FILE] <season> <scenarios-output.json>
 //! gate weeks [--total-ms N] [--workers N] [--jobs N] [--from DIR] [--keep DIR] [--check] [--ways N] [--probes N] <week>...
 //!
-//! `<what>` is `weeks` (the benchmark weeks), `seasons` (the small hand-built seasons), `all`, the name of one of
-//! them, or a path to an input file; `<season>` is one such name or path. `check` looks at 200 ways and 300 outside
+//! gate quick | full [--jobs N] [--workers N] [--total-ms N] [--keep DIR]
+//!
+//! `<what>` is `weeks` (the benchmark weeks), `quick` (the weeks in `data/quick.txt`, which the engine finishes within
+//! a minute), `seasons` (the small hand-built seasons), `all`, the name of one of them, or a path to an input file; `<season>` is one such name or path. `check` looks at 200 ways and 300 outside
 //! results of each list unless told otherwise; `--full` looks at everything. A command ends with a failure status
 //! when its check finds anything.
 //!
 //! `weeks` runs the engine (the `standings` binary beside this one) on benchmark weeks, as the site would, and
 //! compares its statuses and lists with the expected data; `--check` also puts each output through the checker.
 //! `--from DIR` reads `<week>.clinch.json` and `<week>.scenarios.json` from an earlier run kept with `--keep DIR`.
+//!
+//! The two tiers of the gate: `quick` is the row test on the small seasons and the quick weeks, then `weeks --check`
+//! on the quick weeks; `full` is the row test with learned rows on everything, then `weeks --check` on all 39 weeks.
 
 use std::process::ExitCode;
 use std::sync::Mutex;
@@ -24,7 +29,7 @@ use serde_json::Value;
 use standings_gate::check::{CheckOptions, check_output};
 use standings_gate::lists::{ListReport, compare_lists, compare_statuses, load_expected};
 use standings_gate::rows::{RowOptions, RowReport, row_test};
-use standings_gate::{data_names, input_path, load_season, read_text};
+use standings_gate::{data_dir, data_names, input_path, load_season, read_text};
 
 struct Args {
     flags: Vec<String>,
@@ -80,6 +85,10 @@ fn expand(what: &[String]) -> Vec<String> {
     for w in what {
         match w.as_str() {
             "weeks" => names.extend(data_names("weeks", ".input.json.gz")),
+            "quick" => {
+                let text = read_text(&data_dir().join("quick.txt")).unwrap_or_default();
+                names.extend(text.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string));
+            }
             "seasons" => names.extend(data_names("seasons", ".input.json")),
             "all" => {
                 names.extend(data_names("seasons", ".input.json"));
@@ -363,16 +372,36 @@ fn weeks(args: &Args) -> Result<bool, String> {
     Ok(!total.failed() && false_ways + suspects == 0)
 }
 
+/// A tier of the gate: the row test, then the weeks with the checker. Both run even when the first finds something.
+fn tier(full: bool, args: &Args) -> Result<bool, String> {
+    let pass = |names: &[&str]| -> Vec<String> {
+        names.iter().filter_map(|n| args.value(n).map(|v| [n.to_string(), v.to_string()])).flatten().collect()
+    };
+    let mut row_flags = pass(&["--jobs"]);
+    row_flags.extend(["--samples".to_string(), "200".to_string()]);
+    if full {
+        row_flags.push("--learned".to_string());
+    }
+    let what = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+    let rows_ok = rows(&Args { flags: row_flags, rest: what(if full { &["all"] } else { &["seasons", "quick"] }) })?;
+    let mut week_flags = pass(&["--jobs", "--workers", "--total-ms", "--keep"]);
+    week_flags.push("--check".to_string());
+    let weeks_ok = weeks(&Args { flags: week_flags, rest: what(if full { &["weeks"] } else { &["quick"] }) })?;
+    Ok(rows_ok && weeks_ok)
+}
+
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let Some(command) = argv.first() else {
-        eprintln!("usage: gate rows|check|weeks ... (see the head of crates/standings-gate/src/main.rs)");
+        eprintln!("usage: gate rows|check|weeks|quick|full ... (see the head of crates/standings-gate/src/main.rs)");
         return ExitCode::from(2);
     };
     let result = parse(&argv[1..]).and_then(|args| match command.as_str() {
         "rows" => rows(&args),
         "check" => check(&args),
         "weeks" => weeks(&args),
+        "quick" => tier(false, &args),
+        "full" => tier(true, &args),
         other => Err(format!("unknown command {other}")),
     });
     match result {
