@@ -7,6 +7,10 @@
 //!
 //! Seeds from 1,000,000 make a second kind of season: more ties, and open games between two NFC clubs, which
 //! matter to an AFC club only through the strength of victory or of schedule of the clubs it has played.
+//!
+//! Seeds from 2,000,000 make a third kind: the second kind on a schedule that has what every NFL schedule has, a
+//! game between any two clubs of a division. Only on such a schedule does the solver's model have the rows written
+//! to make it faster (`schedule_is_regular` in `highs_cegar.rs`); the first two kinds mostly test the lean model.
 
 use standings_core::{GameInput, GameStatus, SeasonType, StandingsInput, TeamInput};
 
@@ -18,6 +22,7 @@ use crate::Rng;
 /// separate them and many of their ties are ones the rules cannot break.
 pub fn random_input(seed: u64) -> StandingsInput {
     let second_kind = seed >= 1_000_000;
+    let third_kind = seed >= 2_000_000;
     let mut rng = Rng::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x5EED);
     let mut teams = Vec::new();
     let mut div_of = Vec::new();
@@ -81,6 +86,30 @@ pub fn random_input(seed: u64) -> StandingsInput {
             away_score: Some(aw),
         });
     };
+    if third_kind {
+        // Every two clubs of a division meet once: twins tie, and a game of a twin is repeated for the other.
+        for a in 0..n {
+            for b in a + 1..n {
+                if div_of[a] != div_of[b] {
+                    continue;
+                }
+                let result = if rng.below(tie_one_in) == 0 { 0 } else { 1 + rng.below(2) };
+                if twin[a] == Some(b) {
+                    add(&mut games, &mut count, a, b, 0);
+                    continue;
+                }
+                let homes: Vec<usize> = std::iter::once(a).chain(twin[a]).collect();
+                let aways: Vec<usize> = std::iter::once(b).chain(twin[b]).collect();
+                for &hh in &homes {
+                    for &aa in &aways {
+                        if hh != aa {
+                            add(&mut games, &mut count, hh, aa, result);
+                        }
+                    }
+                }
+            }
+        }
+    }
     for _ in 0..4000 {
         if (0..afc).all(|t| count[t] >= per_team) {
             break;

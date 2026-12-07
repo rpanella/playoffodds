@@ -5,6 +5,7 @@
 //! small seasons for ties that real weeks rarely produce (`seasons/`). More small seasons are made at random
 //! (`random.rs`).
 
+pub mod asks;
 pub mod check;
 pub mod lists;
 pub mod random;

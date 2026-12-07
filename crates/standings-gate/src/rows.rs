@@ -13,8 +13,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use standings_clinch::cegar::CegarAnswer;
-use standings_clinch::highs_cegar::HighsCegarBackend;
+use standings_clinch::highs_cegar::{HighsCegarBackend, ModelOptions, Turn};
 use standings_clinch::implicants::MASK_ANY;
 use standings_core::{ClinchTarget, Outcome, SeasonState, verify_completion};
 
@@ -60,7 +59,16 @@ impl RowReport {
     }
 }
 
-const MODELS: [(bool, &str); 2] = [(false, "linear"), (true, "full")];
+/// The models the engine asks a list's questions of (without and with exact strength-of-victory rows), and the lean
+/// and the reduced model of a second proof.
+const MODELS: [(ModelOptions, &str); 4] = [
+    (ModelOptions { exact_sov: false, lean: false, reduced: false, exact_corrections: false }, "linear"),
+    (ModelOptions { exact_sov: true, lean: false, reduced: false, exact_corrections: false }, "full"),
+    (ModelOptions { exact_sov: false, lean: true, reduced: false, exact_corrections: false }, "lean"),
+    (ModelOptions { exact_sov: false, lean: false, reduced: true, exact_corrections: true }, "reduced"),
+];
+/// An allowance no question of the test comes near: a turn then ends with an answer.
+const NO_LIMIT: f64 = 1.0e12;
 
 pub fn row_test(season: &Season, opts: &RowOptions) -> RowReport {
     let mut report = RowReport::default();
@@ -161,7 +169,7 @@ impl<'a> Question<'a> {
 
     /// The model. Every open game is handed over as a game of the way, so a way pins the whole model; the rows do
     /// not depend on which games those are.
-    fn build(&self, full: bool, wrong_row: bool) -> HighsCegarBackend<'a> {
+    fn build(&self, options: ModelOptions, wrong_row: bool) -> HighsCegarBackend<'a> {
         let cols: Vec<Option<usize>> = (0..self.open.len()).map(Some).collect();
         let List { team, target, want_make, .. } = *self.list;
         let mut model = HighsCegarBackend::new(
@@ -175,10 +183,9 @@ impl<'a> Question<'a> {
             self.col_of_game.clone(),
             self.open.clone(),
             cols,
-            full,
+            options,
         )
         .expect("the model of a list with open games");
-        model.set_verify_presolve_off(true);
         if wrong_row {
             model.add_wrong_row_for_test(0);
         }
@@ -186,7 +193,7 @@ impl<'a> Question<'a> {
     }
 
     fn models(&self, wrong_row: bool) -> Vec<HighsCegarBackend<'a>> {
-        MODELS.iter().map(|&(full, _)| self.build(full, wrong_row)).collect()
+        MODELS.iter().map(|&(options, _)| self.build(options, wrong_row)).collect()
     }
 
     /// The finished season when the open games end as `results` (one for each of `open`).
@@ -249,13 +256,13 @@ pub fn replay(season: &Season, lines: &str) -> Result<RowReport, String> {
         report.counterexamples += 1;
         let cube: Vec<u8> = results.iter().map(|&r| mask_of(r)).collect();
         for (model, &(_, name)) in q.models(false).iter_mut().zip(&MODELS) {
-            match model.solve_cube(&cube, None) {
-                CegarAnswer::Sat { .. } => {}
-                CegarAnswer::Unsat { .. } => {
+            match model.turn(&cube, NO_LIMIT, true) {
+                Turn::Possible(_) => {}
+                Turn::Impossible(_) => {
                     report.excluded += 1;
                     report.fail(q.line(name, "replay", &results));
                 }
-                CegarAnswer::Unknown => {
+                Turn::Unfinished | Turn::Failed(_) => {
                     report.undecided += 1;
                     report.fail(q.line(name, "replay-undecided", &results));
                 }
@@ -310,13 +317,13 @@ fn one_list(season: &Season, list: &List, opts: &RowOptions, rng: &mut Rng, repo
             let cube: Vec<u8> = results.iter().map(|&r| mask_of(r)).collect();
             let models = plain.get_or_insert_with(|| q.models(opts.wrong_row));
             for (model, &(_, name)) in models.iter_mut().zip(&MODELS) {
-                match model.solve_cube(&cube, None) {
-                    CegarAnswer::Sat { .. } => {}
-                    CegarAnswer::Unsat { .. } => {
+                match model.turn(&cube, NO_LIMIT, true) {
+                    Turn::Possible(_) => {}
+                    Turn::Impossible(_) => {
                         report.excluded += 1;
                         report.fail(line(name, "base", &results));
                     }
-                    CegarAnswer::Unknown => {
+                    Turn::Unfinished | Turn::Failed(_) => {
                         report.undecided += 1;
                         report.fail(line(name, "base-undecided", &results));
                     }
@@ -356,8 +363,8 @@ fn one_list(season: &Season, list: &List, opts: &RowOptions, rng: &mut Rng, repo
             }
             let models = taught.get_or_insert_with(|| q.models(opts.wrong_row));
             for (model, &(_, name)) in models.iter_mut().zip(&MODELS) {
-                match model.solve_cube(&cube, None) {
-                    CegarAnswer::Sat { witness_results, .. } => {
+                match model.turn(&cube, NO_LIMIT, true) {
+                    Turn::Possible(witness_results) => {
                         let found: Vec<Outcome> = open.iter().map(|&g| witness_results[g]).collect();
                         let in_way = found.iter().zip(&cube).all(|(&r, &m)| (mask_of(r) & m) != 0);
                         if !any_counterexample || !in_way || !is_counterexample(&found) {
@@ -365,13 +372,13 @@ fn one_list(season: &Season, list: &List, opts: &RowOptions, rng: &mut Rng, repo
                             report.fail(line(name, "way-wrong-completion", &results));
                         }
                     }
-                    CegarAnswer::Unsat { .. } => {
+                    Turn::Impossible(_) => {
                         if any_counterexample {
                             report.excluded += 1;
                             report.fail(line(name, "way", &inside));
                         }
                     }
-                    CegarAnswer::Unknown => {
+                    Turn::Unfinished | Turn::Failed(_) => {
                         report.undecided += 1;
                         report.fail(line(name, "way-undecided", &results));
                     }
@@ -380,18 +387,19 @@ fn one_list(season: &Season, list: &List, opts: &RowOptions, rng: &mut Rng, repo
         }
     }
 
-    // Every counterexample seen must still be feasible after the corrections learned on the ways.
+    // Every counterexample seen must still be feasible after the corrections learned on the ways. These solves run
+    // without presolve, as the last solve of a second proof does.
     if let Some(models) = taught.as_mut() {
         for results in &seen {
             let cube: Vec<u8> = results.iter().map(|&r| mask_of(r)).collect();
             for (model, &(_, name)) in models.iter_mut().zip(&MODELS) {
-                match model.solve_cube(&cube, None) {
-                    CegarAnswer::Sat { .. } => {}
-                    CegarAnswer::Unsat { .. } => {
+                match model.turn(&cube, NO_LIMIT, false) {
+                    Turn::Possible(_) => {}
+                    Turn::Impossible(_) => {
                         report.excluded += 1;
                         report.fail(line(name, "after-corrections", results));
                     }
-                    CegarAnswer::Unknown => {
+                    Turn::Unfinished | Turn::Failed(_) => {
                         report.undecided += 1;
                         report.fail(line(name, "after-corrections-undecided", results));
                     }

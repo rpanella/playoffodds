@@ -293,14 +293,9 @@ pub fn points_branch_and_bound_with_status(
 
     let team_games = i64::from(idx.scheduled_games_count[team]);
     if team_games == 0 {
-        let mut work = s.clone();
-        for g in 0..n_games {
-            if work.result[g] == Outcome::Unplayed && g_res[g] != Outcome::Unplayed {
-                work.apply(idx, g, g_res[g], None);
-            }
-        }
-        let ok = verify_completion(idx, &work, rules, team, target, want_make, false, None);
-        return Some((ok, if ok && need_witness { Some(work.result) } else { None }));
+        // A team without a game has no record to bound the others against. This used to judge the season as it
+        // stood, with games still open, and returned that as a completion.
+        return None;
     }
     let team_points = cur_pts[team];
     let miss = !want_make;

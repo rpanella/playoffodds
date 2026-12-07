@@ -9,7 +9,7 @@ use standings_core::{
 };
 
 use crate::cegar::CegarAnswer;
-use crate::model::{IntModel, MipExpr, SolveResult, gcd_i64};
+use crate::model::{IntModel, MipExpr, SolveLimits, SolveResult, gcd_i64};
 use crate::implicants::{MASK_ANY, MASK_AWAY, MASK_HOME, MASK_TIE};
 
 struct DeferredMccormickSov {
@@ -43,6 +43,64 @@ struct TeamSovCase {
     outcome_filter: Option<(usize, i32)>,
     open_result: OpenGameTeamResult,
 }
+
+/// Which rows a model has, and how it is corrected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModelOptions {
+    /// Exact strength-of-victory rows (products of columns) instead of none.
+    pub exact_sov: bool,
+    /// Only the rows that count clubs by their records: none of the rows written to make the solver faster. This is
+    /// the model of a second proof: a wrong row of the faster model cannot be in it.
+    pub lean: bool,
+    /// The rows written to make the solver faster, cut short in two places. Where the model compares the team with
+    /// a club of another division, for the wild-card race and for the top seed, it stops after the row on the
+    /// conference record: the rows that follow there (a head-to-head sweep as a way out, common games, strength of
+    /// victory) are left out, and no strength-of-victory row is added later. Wrong rows were found among those of
+    /// the wild-card race. What stays: the rows that order a division, the chain of steps for a tie of two clubs
+    /// (its step on common games included), and the top seed's rows on a sweep by a division winner.
+    pub reduced: bool,
+    /// A rejected candidate is corrected by the row that excludes exactly its assignment, and by no general row.
+    pub exact_corrections: bool,
+}
+
+impl ModelOptions {
+    /// The model a list's questions are asked of.
+    pub fn of_list(exact_sov: bool) -> Self {
+        Self { exact_sov, lean: false, reduced: false, exact_corrections: false }
+    }
+}
+
+/// Whether the conference's schedule has what every NFL schedule has: a conference game for every club, and a game
+/// between any two clubs of a division. The rules skip a tiebreak step for a whole tie when one of the tied clubs
+/// has no game of the kind the step counts. The rows written to make the solver faster are not written for that,
+/// and where it could happen the model is the lean one. (Two families of them were wrong on such seasons: Codex's
+/// review of phase 1 step 3, stored as the two seasons `...-tie-with-a-club-without-a-conference-game`, and the
+/// random seasons behind `division-tie-with-a-club-outside-the-head-to-head`.)
+fn schedule_is_regular(idx: &SeasonIndex, conf: usize) -> bool {
+    let plays = |a: usize, b: usize| (idx.scheduled_opp_mask[a] & (1u64 << b)) != 0;
+    idx.conf_teams[conf].iter().all(|c| idx.scheduled_conf_games_count[c] > 0)
+        && idx.divs_of_conf[conf].iter().all(|&d| {
+            idx.div_teams[d].iter().all(|a| idx.div_teams[d].iter().all(|b| a == b || plays(a, b)))
+        })
+}
+
+/// How a turn of the solver loop ends.
+#[derive(Clone, Debug)]
+pub enum Turn {
+    /// A completion that the seeding code accepts as a counterexample: a result for every game of the season.
+    Possible(Vec<Outcome>),
+    /// The model has no solution inside the way. The way returned contains it.
+    Impossible(Vec<u8>),
+    /// The allowance ran out. The correction rows learned in the turn stay.
+    Unfinished,
+    /// The solver could not be asked: its helper failed, or refused the model.
+    Failed(String),
+}
+
+/// What a solve costs beyond the effort CP-SAT counts: the exchange with the helper, and the replay and
+/// correction of a candidate (measured at about 3.6 ms a solve, where a unit of CP-SAT's effort is about 2.5 s).
+/// It also makes sure that a turn of solves CP-SAT counts as nothing comes to an end.
+const SOLVE_CHARGE: f64 = 0.0015;
 
 pub struct HighsCegarBackend<'a> {
     idx: &'a SeasonIndex,
@@ -99,6 +157,13 @@ pub struct HighsCegarBackend<'a> {
     /// Per-cube gate (`1` = relaxed, `0` = active) on flushed McCormick SOV clauses so non-SOV cubes strip them in presolve.
     sov_gate_col: i32,
     enable_mccormick: bool,
+    /// The rows written to make the solver faster are in the model (it is not a lean one).
+    optional_rows: bool,
+    /// Of those rows, the ones that follow the conference record between divisions are left out.
+    reduced: bool,
+    exact_corrections: bool,
+    /// The effort of every turn so far: CP-SAT's deterministic time and `SOLVE_CHARGE` for each solve.
+    effort: f64,
     pub used_sov: bool,
     sol_buf: Vec<i64>,
     pub total_cuts_added: usize,
@@ -120,8 +185,11 @@ impl<'a> HighsCegarBackend<'a> {
         col_of_game: Vec<Option<usize>>,
         week_games: Vec<usize>,
         week_col: Vec<Option<usize>>,
-        enable_mccormick: bool,
+        options: ModelOptions,
     ) -> Option<Self> {
+        // A season whose schedule lacks what the faster rows assume gets the lean model, whatever was asked for.
+        let optional_rows = !options.lean && rules.id == "nfl@2020" && schedule_is_regular(idx, idx.conf_of[team]);
+        let enable_mccormick = options.exact_sov && optional_rows && !options.reduced;
         let mut model = IntModel::new();
         let num_open = open_games.len();
         let mut wh_cols = Vec::with_capacity(num_open);
@@ -214,6 +282,10 @@ impl<'a> HighsCegarBackend<'a> {
             wc_miss_dw_cols: [None; MAX_TEAMS],
             sov_gate_col,
             enable_mccormick,
+            optional_rows,
+            reduced: options.reduced,
+            exact_corrections: options.exact_corrections,
+            effort: 0.0,
             used_sov: false,
             sol_buf: Vec::new(),
             total_cuts_added: 0,
@@ -441,7 +513,7 @@ impl<'a> HighsCegarBackend<'a> {
             .filter(|&i| self.idx.div_of[i] == own_div)
             .collect();
 
-        if self.rules.id == "nfl@2020" {
+        if self.optional_rows {
             for &i in &own_rivals {
                 let mut guard_neg = vec![(self.eq0_cols[i].unwrap(), false)];
                 for &j in &own_rivals {
@@ -521,7 +593,7 @@ impl<'a> HighsCegarBackend<'a> {
                 for &i in &own_rivals {
                     self.model.set_col_bounds(self.cnt_cols[i].unwrap(), 0, 0);
                 }
-                if self.rules.id == "nfl@2020" {
+                if self.optional_rows {
                     self.post_top_seed_make_dominance(&rivals, own_div);
                 }
             }
@@ -531,7 +603,7 @@ impl<'a> HighsCegarBackend<'a> {
                     .map(|&i| (self.cnt_cols[i].unwrap(), true))
                     .collect();
                 self.model.add_clause(&lits);
-                if self.rules.id == "nfl@2020" {
+                if self.optional_rows {
                     let t_conf_den = 2 * i64::from(self.idx.scheduled_conf_games_count[self.team]);
                     if t_conf_den > 0 {
                         for &i in &rivals {
@@ -595,7 +667,7 @@ impl<'a> HighsCegarBackend<'a> {
                         (self.rules.wild_cards as i64) - 1,
                     );
                 }
-                if self.rules.id == "nfl@2020" {
+                if self.optional_rows {
                     self.post_playoffs_make_dominance(&rivals, own_div, w_own_opt);
                 }
             }
@@ -630,7 +702,7 @@ impl<'a> HighsCegarBackend<'a> {
                     self.model.add_clause(&cov);
                     if d == own_div {
                         self.model.set_col_bounds(wd, 1, 1);
-                    } else if self.rules.id == "nfl@2020" && t_conf_den > 0 {
+                    } else if self.optional_rows && t_conf_den > 0 {
                         let mut dw_sum = MipExpr::constant(0);
                         let mut dw_cols = Vec::with_capacity(in_d.len());
                         let ge_cols_d: Vec<i32> =
@@ -682,7 +754,7 @@ impl<'a> HighsCegarBackend<'a> {
                 }
 
                 let mut own_pruned_guard: Vec<(i32, bool)> = Vec::with_capacity(own_rivals.len());
-                if own_rivals.len() >= 2 {
+                if self.optional_rows && own_rivals.len() >= 2 {
                     for &u in &own_rivals {
                         let eq_u = self.eq0_cols[u].unwrap();
                         let own_ahead = self.model.add_binary_var();
@@ -1015,6 +1087,10 @@ impl<'a> HighsCegarBackend<'a> {
                         cl_cge.push(esc);
                     }
                     self.model.add_clause(&cl_cge);
+                    if self.reduced {
+                        // The reduced model stops at the conference record, here as in the wild-card race.
+                        continue;
+                    }
 
                     // 3-club H2H-escape (`swp1` & `swp2`): if `i` swept `team` (either already in `base` or via `g0` loss),
                     // `team` MUST either beat `i` strictly on `ConferenceRecord` (`c_gt0`), OR:
@@ -1462,6 +1538,10 @@ impl<'a> HighsCegarBackend<'a> {
                     cl_cge.push(esc);
                 }
                 self.model.add_clause(&cl_cge);
+                if self.reduced {
+                    // The reduced model stops at the conference record.
+                    continue;
+                }
 
                 // 3-club H2H-escape (`swp1` / `swp2`): if `i` swept `team`, `{team, i}` cannot
                 // tie alone at `ConferenceRecord` — either `conf(team) > conf(i)` OR another division has
@@ -2249,6 +2329,144 @@ impl<'a> HighsCegarBackend<'a> {
     #[doc(hidden)]
     pub fn add_wrong_row_for_test(&mut self, k: usize) {
         self.model.add_clause(&[(self.wh_cols[k], true)]);
+    }
+
+    /// The effort of every turn so far.
+    pub fn effort(&self) -> f64 {
+        self.effort
+    }
+
+    /// One turn of the solver loop on `way`: solve, replay the candidate through the seeding code, correct the model
+    /// where the candidate fails, and solve again, until a candidate holds, the model has no solution inside the
+    /// way, or `allowance` is used up. The allowance is in CP-SAT's deterministic time, summed over every solve of
+    /// the turn; no clock is read. With `presolve` off, an "impossible" is found without CP-SAT's presolve.
+    pub fn turn(&mut self, way: &[u8], allowance: f64, presolve: bool) -> Turn {
+        for (v, &m) in way.iter().enumerate() {
+            // A game with no result allowed, or a game already played with another result than the way allows.
+            let played = match self.base.result[self.week_games[v]] {
+                Outcome::HomeWin => MASK_HOME,
+                Outcome::AwayWin => MASK_AWAY,
+                Outcome::Tie => MASK_TIE,
+                Outcome::Unplayed => MASK_ANY,
+            };
+            if (m & MASK_ANY & played) == 0 {
+                let mut only = vec![MASK_ANY; way.len()];
+                only[v] = m & MASK_ANY;
+                return Turn::Impossible(only);
+            }
+        }
+
+        self.apply_cube_bounds(way);
+        let start = self.effort;
+        let mut vals = vec![0i32; self.open_games.len()];
+        let mut trace: Vec<StepDecision> = Vec::new();
+        let turn = loop {
+            let left = allowance - (self.effort - start);
+            if left <= 0.0 {
+                break Turn::Unfinished;
+            }
+            // Without presolve, a game the model has no row about is given a result first: any one will do.
+            let pinned = if presolve { Vec::new() } else { self.pin_free_games() };
+            let before = self.model.effort_used;
+            let result =
+                self.model.solve(SolveLimits { effort: Some(left), seconds: None }, presolve, &mut self.sol_buf);
+            self.effort += self.model.effort_used - before + SOLVE_CHARGE;
+            for (col, asked) in pinned {
+                self.model.set_temp_col_bounds(col, asked.0, asked.1);
+            }
+            if let Some(why) = self.model.take_failure() {
+                break Turn::Failed(why);
+            }
+            match result {
+                SolveResult::Unknown => break Turn::Unfinished,
+                SolveResult::Infeasible => {
+                    // The proof does not use a game the model has no row about, whatever the way says of it.
+                    let mut proven = way.to_vec();
+                    for (v, &col) in self.week_col.iter().enumerate() {
+                        if col.is_none_or(|k| self.game_is_free(k)) {
+                            proven[v] = MASK_ANY;
+                        }
+                    }
+                    break Turn::Impossible(proven);
+                }
+                SolveResult::Feasible => {
+                    self.scratch.copy_from(&self.base);
+                    for (k, &g) in self.open_games.iter().enumerate() {
+                        let home_points = 2 * self.sol_buf[self.wh_cols[k] as usize] + self.sol_buf[self.wt_cols[k] as usize];
+                        vals[k] = home_points.clamp(0, 2) as i32;
+                        self.scratch.apply(self.idx, g, Outcome::from_home_points(vals[k] as u8), None);
+                    }
+                    trace.clear();
+                    let holds = verify_completion(
+                        self.idx,
+                        &self.scratch,
+                        self.rules,
+                        self.team,
+                        self.target,
+                        self.want_make,
+                        false,
+                        Some(&mut trace),
+                    );
+                    if holds {
+                        break Turn::Possible(self.scratch.result.clone());
+                    }
+                    // A candidate that fails at strength of victory or of schedule may hold once the games that
+                    // touch neither the team nor its level rivals are turned its way; that is tried before the
+                    // model is corrected.
+                    let step = |id: StepId| trace.iter().any(|d| d.step == DecisionKind::Step(id));
+                    let at_strength = step(StepId::StrengthOfVictory) || step(StepId::StrengthOfSchedule);
+                    if at_strength && self.try_polish_sov_candidate(way, &trace) {
+                        break Turn::Possible(self.scratch.result.clone());
+                    }
+                    if at_strength {
+                        self.used_sov = true;
+                    }
+                    // Progress: this assignment of the open games is not a counterexample and cannot come back.
+                    let rejected = self.assignment_lits(&vals);
+                    self.model.add_clause(&rejected);
+                    if !self.exact_corrections {
+                        self.learn_rejection_cut(&vals, &trace, 0);
+                    }
+                    self.total_cuts_added += 1;
+                }
+            }
+        };
+        self.reset_cube_bounds();
+        turn
+    }
+
+    /// Whether the model has no row about open game `k` beyond the one that ties its three columns together.
+    fn game_is_free(&self, k: usize) -> bool {
+        [self.wh_cols[k], self.wt_cols[k], self.wha_cols[k]].iter().all(|&col| self.model.col_in_rows[col as usize] <= 1)
+    }
+
+    /// Gives every free game that the bounds leave open one result the bounds allow, and returns the bounds that
+    /// were asked for those columns, to be put back after the solve.
+    fn pin_free_games(&mut self) -> Vec<(i32, (i64, i64))> {
+        let mut asked = Vec::new();
+        for k in 0..self.open_games.len() {
+            if !self.game_is_free(k) {
+                continue;
+            }
+            let cols = [self.wh_cols[k], self.wt_cols[k], self.wha_cols[k]];
+            let [bh, bt, bha] = cols.map(|col| self.model.solve_bounds(col));
+            if bh.0 == bh.1 && bt.0 == bt.1 && bha.0 == bha.1 {
+                continue;
+            }
+            // A home win, an away win or a tie, whichever the bounds allow first.
+            let values = if bh.1 >= 1 && bt.0 <= 0 && bha.1 >= 1 {
+                [1, 0, 1]
+            } else if bh.0 <= 0 && bt.0 <= 0 && bha.0 <= 0 {
+                [0, 0, 0]
+            } else {
+                [0, 1, 1]
+            };
+            for (col, value) in cols.into_iter().zip(values) {
+                asked.push((col, self.model.temp_col_bounds(col)));
+                self.model.set_temp_col_bounds(col, value, value);
+            }
+        }
+        asked
     }
 
     pub fn set_verify_presolve_off(&mut self, verify: bool) {
@@ -3074,7 +3292,7 @@ impl<'a> HighsCegarBackend<'a> {
             d.kind == TieKind::DivisionTitle && matches!(d.step, DecisionKind::Unknowable(..))
         });
         let use_top_dw_proj =
-            top_seed_seeding_only && self.rules.id == "nfl@2020" && !has_div_unknowable;
+            top_seed_seeding_only && self.optional_rows && !has_div_unknowable;
         let mut surv_conf_proj: Option<ClubSet> = None;
         if use_top_dw_proj {
             for dec in trace {
@@ -3115,7 +3333,7 @@ impl<'a> HighsCegarBackend<'a> {
         } else if self.target == ClinchTarget::Playoffs
             && !self.want_make
             && !won_own_div
-            && self.rules.id == "nfl@2020"
+            && self.optional_rows
             && !has_div_unknowable
         {
             let conf = self.idx.conf_of[self.team];
@@ -3363,7 +3581,9 @@ impl<'a> HighsCegarBackend<'a> {
                 }
                 StepId::StrengthOfVictory => {
                     self.model.set_temp_col_bounds(self.sov_gate_col, 0, 0);
-                    self.flush_deferred_sov(vals, dec.clubs);
+                    if self.optional_rows && !self.reduced {
+                        self.flush_deferred_sov(vals, dec.clubs);
+                    }
                     let (active_clubs, active_surv) = if is_terminal_team_loss {
                         let w = dec.survivors.first().unwrap();
                         let mut ac = ClubSet::EMPTY;
@@ -3754,7 +3974,7 @@ impl<'a> HighsCegarBackend<'a> {
     }
 
     fn try_post_local_sov_dominance(&mut self, w: usize, vals: &[i32]) {
-        if self.rules.id != "nfl@2020" || !self.want_make {
+        if !self.optional_rows || self.reduced || !self.want_make {
             return;
         }
         if self.target != ClinchTarget::Playoffs && self.target != ClinchTarget::TopSeed {

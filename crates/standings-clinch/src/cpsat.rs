@@ -118,7 +118,7 @@ impl Helper {
         limits: SolveLimits,
         presolve: bool,
         out: &mut Vec<i64>,
-    ) -> io::Result<(SolveResult, f64)> {
+    ) -> Result<(SolveResult, f64), Failure> {
         if remote.helper != self.uid {
             *remote = Remote { helper: self.uid, model: self.next_model, rows: 0, bounds: Vec::new() };
             self.next_model += 1;
@@ -169,17 +169,18 @@ impl Helper {
         }
         msg.push('\n');
 
-        self.stdin.write_all(msg.as_bytes())?;
-        self.stdin.flush()?;
+        let lost = |error: io::Error| Failure::Lost(error.to_string());
+        self.stdin.write_all(msg.as_bytes()).map_err(lost)?;
+        self.stdin.flush().map_err(lost)?;
         self.line.clear();
-        if self.stdout.read_line(&mut self.line)? == 0 {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the CP-SAT helper stopped"));
+        if self.stdout.read_line(&mut self.line).map_err(lost)? == 0 {
+            return Err(Failure::Lost("the CP-SAT helper stopped".to_string()));
         }
         if let Some(reason) = self.line.strip_prefix("E ") {
-            // The helper could not take the model: a fault in the code that built it.
-            panic!("the CP-SAT helper refused a request: {}", reason.trim_end());
+            // The helper could not take the model: a fault in the code that built it. It has stopped.
+            return Err(Failure::Refused(reason.trim_end().to_string()));
         }
-        let bad = || io::Error::new(io::ErrorKind::InvalidData, "an answer of the CP-SAT helper does not parse");
+        let bad = || Failure::Lost("an answer of the CP-SAT helper does not parse".to_string());
         let mut fields = self.line.split_ascii_whitespace();
         let status: u8 = fields.next().and_then(|f| f.parse().ok()).ok_or_else(bad)?;
         let effort: f64 = fields.next().and_then(|f| f.parse().ok()).ok_or_else(bad)?;
@@ -227,8 +228,17 @@ pub(crate) fn start_helper() {
     }
 }
 
+/// Why a helper did not answer a solve.
+enum Failure {
+    /// The helper stopped or answered nonsense. A new helper may do better.
+    Lost(String),
+    /// The helper refused the model. Another helper would refuse it too.
+    Refused(String),
+}
+
 /// Solves the model `rows` under `bounds` (one pair for each column) and returns the result with the deterministic
-/// time the solve used. Without a helper the result is `Unknown`.
+/// time the solve used. Without a helper the result is `Unknown`. An error says why the solver could not be asked:
+/// its helper failed twice, or refused the model.
 pub(crate) fn solve(
     remote: &mut Remote,
     rows: &[Row],
@@ -237,9 +247,9 @@ pub(crate) fn solve(
     limits: SolveLimits,
     presolve: bool,
     out: &mut Vec<i64>,
-) -> (SolveResult, f64) {
+) -> Result<(SolveResult, f64), String> {
     if !solver_available() {
-        return (SolveResult::Unknown, 0.0);
+        return Ok((SolveResult::Unknown, 0.0));
     }
     HELPER.with(|cell| {
         let mut slot = cell.borrow_mut();
@@ -249,16 +259,20 @@ pub(crate) fn solve(
                 break;
             };
             match helper.solve(remote, rows, bounds, preferred, limits, presolve, out) {
-                Ok(answer) => return answer,
-                Err(error) => {
+                Ok(answer) => return Ok(answer),
+                Err(Failure::Refused(why)) => {
+                    *slot = None;
+                    return Err(format!("the CP-SAT helper refused the model: {why}"));
+                }
+                Err(Failure::Lost(why)) => {
                     *slot = None;
                     if attempt == 1 {
-                        panic!("the CP-SAT helper failed twice on one solve: {error}");
+                        return Err(format!("the CP-SAT helper failed twice on one solve: {why}"));
                     }
                 }
             }
         }
-        panic!("the CP-SAT helper could not be started again");
+        Err("the CP-SAT helper could not be started again".to_string())
     })
 }
 

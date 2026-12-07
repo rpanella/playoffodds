@@ -1,4 +1,5 @@
 //! gate rows [--samples N] [--seed N] [--learned] [--team ID] [--jobs N] [--fails FILE] [--keep-per-list N --counterexamples FILE] <what>...
+//! gate ask [--samples N] [--seed N] [--team ID] [--rounds N] [--less-used-first] [--jobs N] [--fails FILE] <what>...
 //! gate check [--ways N] [--probes N] [--full] [--seed N] [--team ID] [--findings FILE] <season> <scenarios-output.json>
 //! gate weeks [--total-ms N] [--workers N] [--jobs N] [--from DIR] [--keep DIR] [--check] [--ways N] [--probes N] <week>...
 //!
@@ -22,10 +23,13 @@
 //! Name that Python in `STANDINGS_PYTHON` unless `python3` or `python` on the path has it. Without it the row test
 //! reports every question as unanswered.
 //!
-//! The two tiers of the gate: `quick` is the row test on the quick weeks, the row test with learned rows on the small
-//! seasons and sixty random ones (thirty of each kind), then `weeks --check` on the quick weeks; `full` is the row
-//! test with learned rows on all 39 weeks, the small seasons and two thousand random ones, then `weeks --check` on
-//! all 39 weeks.
+//! `ask` checks the question path: on a season with few open games every answer is compared with every completion,
+//! and on a week the searches and the solver are put to the same questions and must agree.
+//!
+//! The two tiers of the gate: `quick` is the row test on the quick weeks, the row test with learned rows and the
+//! question check on the small seasons and seventy random ones (of the three kinds), the question check on the
+//! quick weeks, then `weeks --check` on the quick weeks; `full` is the same with learned rows on all 39 weeks, two
+//! thousand random seasons, and `weeks --check` on all 39 weeks.
 
 use std::process::ExitCode;
 use std::sync::Mutex;
@@ -37,6 +41,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use serde_json::Value;
+use standings_clinch::ask::Balance;
+use standings_gate::asks::{AskCheckOptions, AskReport, ask_check};
 use standings_gate::check::{CheckOptions, check_output};
 use standings_gate::lists::{ListReport, compare_lists, compare_statuses, load_expected};
 use standings_gate::rows::{RowOptions, RowReport, replay, row_test};
@@ -61,11 +67,11 @@ impl Args {
     }
 }
 
-const VALUE_FLAGS: [&str; 14] = [
+const VALUE_FLAGS: [&str; 15] = [
     "--samples", "--seed", "--team", "--jobs", "--fails", "--ways", "--probes", "--findings", "--total-ms", "--workers", "--from", "--keep",
-    "--keep-per-list", "--counterexamples",
+    "--keep-per-list", "--counterexamples", "--rounds",
 ];
-const PLAIN_FLAGS: [&str; 3] = ["--learned", "--full", "--check"];
+const PLAIN_FLAGS: [&str; 4] = ["--learned", "--full", "--check", "--less-used-first"];
 
 fn parse(args: &[String]) -> Result<Args, String> {
     let (mut flags, mut rest) = (Vec::new(), Vec::new());
@@ -209,6 +215,93 @@ fn rows(args: &Args) -> Result<bool, String> {
     Ok(!total.failed())
 }
 
+fn asks(args: &Args) -> Result<bool, String> {
+    let names = expand(&args.rest);
+    if names.is_empty() {
+        return Err("ask: name weeks, seasons, a week, a small season or an input file".to_string());
+    }
+    let opts = AskCheckOptions {
+        samples: args.number("--samples", 20) as usize,
+        seed: args.number("--seed", 1),
+        team: args.value("--team").map(str::to_string),
+        rounds: args.number("--rounds", 2) as u32,
+        balance: if args.has("--less-used-first") { Balance::LessUsedFirst } else { Balance::SolverFirst },
+        wrong_row: false,
+    };
+    let jobs = (args.number("--jobs", 4) as usize).clamp(1, names.len());
+    let started = Instant::now();
+    let next = AtomicUsize::new(0);
+    let done: Mutex<Vec<(usize, Result<AskReport, String>)>> = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..jobs {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= names.len() {
+                        break;
+                    }
+                    let result = load_season(&names[i]).map(|season| ask_check(&season, &opts));
+                    done.lock().unwrap().push((i, result));
+                }
+            });
+        }
+    });
+    let mut done = done.into_inner().unwrap();
+    done.sort_by_key(|(i, _)| *i);
+
+    let mut total = AskReport::default();
+    for (i, result) in done {
+        let r = result?;
+        if names.len() <= 60 || r.failed() {
+            println!(
+                "ask {}: lists {} questions {} possible {} impossible {} | compared {} second proofs {} (by a forced prover {}, without a prover {}) | both answered {} undecided {} wider ways {} | wrong {} faults {}",
+                names[i], r.lists, r.questions, r.possible, r.impossible, r.compared, r.second_proofs, r.by_forced_prover, r.without_prover, r.both_answered, r.undecided, r.wider_ways, r.wrong, r.faults
+            );
+        }
+        total.lists += r.lists;
+        total.questions += r.questions;
+        total.possible += r.possible;
+        total.impossible += r.impossible;
+        total.compared += r.compared;
+        total.both_answered += r.both_answered;
+        total.second_proofs += r.second_proofs;
+        total.by_forced_prover += r.by_forced_prover;
+        total.without_prover += r.without_prover;
+        total.undecided += r.undecided;
+        total.wider_ways += r.wider_ways;
+        total.wrong += r.wrong;
+        total.faults += r.faults;
+        total.fails.extend(r.fails);
+    }
+    println!(
+        "ask TOTAL: lists {} questions {} possible {} impossible {} | compared {} second proofs {} (by a forced prover {}, without a prover {}) | both answered {} undecided {} wider ways {} | wrong {} faults {} ({:.0} s)",
+        total.lists,
+        total.questions,
+        total.possible,
+        total.impossible,
+        total.compared,
+        total.second_proofs,
+        total.by_forced_prover,
+        total.without_prover,
+        total.both_answered,
+        total.undecided,
+        total.wider_ways,
+        total.wrong,
+        total.faults,
+        started.elapsed().as_secs_f64()
+    );
+    match args.value("--fails") {
+        Some(path) => std::fs::write(path, total.fails.join("\n") + "\n").map_err(|e| format!("{path}: {e}"))?,
+        None => {
+            for f in total.fails.iter().take(8) {
+                let short: String = f.chars().take(220).collect();
+                println!("  {short}");
+            }
+        }
+    }
+    Ok(!total.failed())
+}
+
 fn check(args: &Args) -> Result<bool, String> {
     let [season, output] = args.rest.as_slice() else {
         return Err("check: name a season and a scenarios output".to_string());
@@ -240,9 +333,7 @@ fn check(args: &Args) -> Result<bool, String> {
         started.elapsed().as_secs_f64()
     );
     match args.value("--findings") {
-        Some(path) => std::fs::write(path, r.findings.join("
-") + "
-").map_err(|e| format!("{path}: {e}"))?,
+        Some(path) => std::fs::write(path, r.findings.join("\n") + "\n").map_err(|e| format!("{path}: {e}"))?,
         None => {
             for f in r.findings.iter().take(8) {
                 let short: String = f.chars().take(200).collect();
@@ -405,7 +496,8 @@ fn weeks(args: &Args) -> Result<bool, String> {
     Ok(!total.failed() && false_ways + suspects == 0)
 }
 
-/// A tier of the gate: the row test, then the weeks with the checker. Both run even when the first finds something.
+/// A tier of the gate: the row test, the question check, then the weeks with the checker. Each runs even when one
+/// before it finds something.
 fn tier(full: bool, args: &Args) -> Result<bool, String> {
     let pass = |names: &[&str]| -> Vec<String> {
         names.iter().filter_map(|n| args.value(n).map(|v| [n.to_string(), v.to_string()])).flatten().collect()
@@ -421,10 +513,21 @@ fn tier(full: bool, args: &Args) -> Result<bool, String> {
     };
     // The weeks, then the small seasons, stored and random, which always run with learned rows.
     let weeks_rows = rows(&Args { flags: row_flags("200", full), rest: what(if full { &["weeks"] } else { &["quick"] }) })?;
-    let small: [&str; 3] =
-        if full { ["seasons", "random:1-1000", "random:1000001-1001000"] } else { ["seasons", "random:1-30", "random:1000001-1000030"] };
+    let small: [&str; 4] = if full {
+        ["seasons", "random:1-600", "random:1000001-1000600", "random:2000001-2000800"]
+    } else {
+        ["seasons", "random:1-20", "random:1000001-1000020", "random:2000001-2000030"]
+    };
     let small_rows = rows(&Args { flags: row_flags("120", true), rest: what(&small) })?;
-    let rows_ok = weeks_rows && small_rows;
+    // The question path: against every completion of the small seasons, and search against solver on the weeks.
+    let ask_flags = |samples: &str| {
+        let mut flags = pass(&["--jobs"]);
+        flags.extend(["--samples".to_string(), samples.to_string()]);
+        flags
+    };
+    let small_asks = asks(&Args { flags: ask_flags("20"), rest: what(&small) })?;
+    let weeks_asks = asks(&Args { flags: ask_flags(if full { "6" } else { "2" }), rest: what(if full { &["weeks"] } else { &["quick"] }) })?;
+    let rows_ok = weeks_rows && small_rows && small_asks && weeks_asks;
     let mut week_flags = pass(&["--jobs", "--workers", "--total-ms", "--keep"]);
     week_flags.push("--check".to_string());
     let weeks_ok = weeks(&Args { flags: week_flags, rest: what(if full { &["weeks"] } else { &["quick"] }) })?;
@@ -434,11 +537,12 @@ fn tier(full: bool, args: &Args) -> Result<bool, String> {
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let Some(command) = argv.first() else {
-        eprintln!("usage: gate rows|check|weeks|quick|full|input ... (see the head of crates/standings-gate/src/main.rs)");
+        eprintln!("usage: gate rows|ask|check|weeks|quick|full|input ... (see the head of crates/standings-gate/src/main.rs)");
         return ExitCode::from(2);
     };
     let result = parse(&argv[1..]).and_then(|args| match command.as_str() {
         "rows" => rows(&args),
+        "ask" => asks(&args),
         "check" => check(&args),
         "weeks" => weeks(&args),
         "quick" => tier(false, &args),

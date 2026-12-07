@@ -1,0 +1,899 @@
+//! One question, one answer.
+//!
+//! A list is built from questions of one kind: is there a counterexample inside this way? A way gives, for each game
+//! of the week, the results it allows. A counterexample is a completion of the season in which the team misses what
+//! a clinch list says it has, or gets what an elimination list says it cannot. The answer is "possible", with such a
+//! completion, or "impossible".
+//!
+//! Two exact methods answer. The searches need nothing but the seeding rules. The solver loop solves the rule model
+//! (`highs_cegar.rs`) with CP-SAT, replays every candidate through the seeding code and corrects the model where a
+//! candidate fails. Neither is the faster one on every list, so after a few cheap searches the two take turns, with
+//! allowances that grow from round to round, until one of them answers.
+//!
+//! What holds for every answer:
+//! - a "possible" answer is replayed through the seeding code before it is returned, whatever found it;
+//! - there is no "unknown": a question ends with an answer, unless the run is stopped from outside;
+//! - no answer depends on a clock: every allowance is a count of work;
+//! - a method that contradicts the seeding code is a fault of the engine and is reported as one, never turned into
+//!   an answer.
+
+use std::time::Instant;
+
+use standings_core::{ClinchTarget, Outcome, RulesModule, SeasonIndex, SeasonState, verify_completion};
+
+use crate::cpsat::solver_available;
+use crate::highs_cegar::{HighsCegarBackend, ModelOptions, Turn};
+use crate::implicants::{MASK_ANY, MASK_AWAY, MASK_HOME, MASK_TIE};
+use crate::points_bnb::{exact_combinatorial_search, exact_combinatorial_search_game_only, points_branch_and_bound};
+use crate::status_search::{status_first_search, status_first_search_counted, status_first_search_takes};
+use crate::witness::WitnessSearch;
+
+/// Which completions count.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    /// Every completion of the season.
+    Plain,
+    /// Only completions in which the team wins every game it has left. This is the question behind "controls its
+    /// own destiny".
+    WinsOut,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Method {
+    Search,
+    Solver,
+}
+
+#[derive(Clone, Debug)]
+pub enum Answer {
+    /// A counterexample inside the way: a result for every game of the season.
+    Possible { results: Vec<Outcome>, by: Method },
+    /// No counterexample inside `way`, which contains the way that was asked and can be wider.
+    Impossible { way: Vec<u8>, by: Method },
+}
+
+/// What proved a way a second time (`Asker::second_proof`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Proof {
+    /// The search: the proof shares nothing with the solver's model.
+    Search,
+    /// The lean model: the proof rests on no row written to make the solver faster.
+    LeanSolver,
+    /// The reduced model (`ModelOptions::reduced`), corrected with exact assignments only: the proof rests on neither
+    /// the rows that model leaves out nor the code that writes correction rows.
+    ReducedSolver,
+    /// A copy of the list's model, made for this way.
+    Solver,
+}
+
+/// Which provers a second proof uses. `Only` makes one prover the only one, for measuring it and for checking it;
+/// where `methods` leaves that prover out, a second proof is a fault.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SecondProof {
+    Tiered,
+    Only(Proof),
+}
+
+/// Why a question ended without an answer.
+#[derive(Clone, Debug)]
+pub enum Stop {
+    /// The run was stopped from outside.
+    Stopped,
+    /// A method contradicted the seeding code, or no method could work on the question.
+    Fault(String),
+}
+
+/// The methods a question may use. Anything but `Both` is for checking one method against the other.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Methods {
+    Both,
+    SearchOnly,
+    SolverOnly,
+}
+
+/// Which of the two methods has the first turn of a round.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Balance {
+    /// Always the solver.
+    SolverFirst,
+    /// The method that has used less work on this list so far; work counts fourfold for a method that answered
+    /// none of the list's last eight questions that came to turns.
+    LessUsedFirst,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct AskOptions {
+    pub methods: Methods,
+    pub balance: Balance,
+    /// Stop the run at this time. It is looked at between rounds, and decides nothing but whether to go on.
+    pub stop_at: Option<Instant>,
+    pub second_proof: SecondProof,
+    /// The lean model of a second proof is corrected with exact assignments only, by no general row.
+    pub exact_second_proof: bool,
+}
+
+impl Default for AskOptions {
+    fn default() -> Self {
+        Self {
+            methods: Methods::Both,
+            balance: Balance::SolverFirst,
+            stop_at: None,
+            second_proof: SecondProof::Tiered,
+            exact_second_proof: false,
+        }
+    }
+}
+
+/// Counts of what was asked and how it was answered.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AskStats {
+    pub questions: u64,
+    pub possible_by_search: u64,
+    pub possible_by_solver: u64,
+    pub impossible_by_search: u64,
+    pub impossible_by_solver: u64,
+    /// Questions the cheap searches did not answer.
+    pub came_to_turns: u64,
+    /// Rounds of turns, summed over the questions, and the most any one question took.
+    pub rounds: u64,
+    pub most_rounds: u32,
+    /// Search nodes allowed in turns, and solver effort used.
+    pub search_nodes: u64,
+    pub solver_effort: f64,
+    pub second_proofs_by_search: u64,
+    pub second_proofs_by_solver: u64,
+}
+
+// Step limits of the cheap searches.
+const BOUND_NODES: usize = 32_768;
+const BOUND_WIDEN_NODES: usize = 8_192;
+const STATUS_NODES: usize = 2_000;
+const STATUS_PLAIN_NODES: usize = 500;
+const EXACT_NODES: usize = 2_000;
+// The first round's allowances; each later round has four times the one before.
+const TURN_NODES: usize = 32_000;
+const TURN_EFFORT: f64 = 0.05;
+/// Search nodes that count as much as one unit of solver effort, for `Balance::LessUsedFirst`.
+const NODES_PER_EFFORT: f64 = 100_000.0;
+/// Rounds after which the allowances are beyond any use, and a question that is still open is a fault.
+const MOST_ROUNDS: u32 = 20;
+/// The turns the search, the lean model and the reduced model get in a second proof, before a copy of the list's
+/// model is left to prove the way.
+const SECOND_PROOF_SEARCH_TURNS: u32 = 1;
+const SECOND_PROOF_LEAN_TURNS: u32 = 2;
+const SECOND_PROOF_REDUCED_TURNS: u32 = 2;
+
+/// Whether `wide` allows every result that `way` allows, game by game.
+fn contains(wide: &[u8], way: &[u8]) -> bool {
+    wide.len() == way.len() && wide.iter().zip(way).all(|(&w, &a)| (w & a) == a)
+}
+
+/// A cheap search that can be switched off for a list: it stays on while it answered at least `need` of its last
+/// sixteen tries, and once off it is tried again every sixteenth time.
+#[derive(Clone, Copy, Default)]
+struct Stage {
+    answered: u16,
+    tries: u32,
+    skipped: u32,
+}
+
+impl Stage {
+    fn on(&mut self, need: u32) -> bool {
+        if self.tries < 8 || self.answered.count_ones() >= need {
+            return true;
+        }
+        self.skipped += 1;
+        self.skipped % 16 == 0
+    }
+
+    fn record(&mut self, answered: bool) {
+        self.answered = (self.answered << 1) | u16::from(answered);
+        self.tries += 1;
+    }
+
+    /// The same for a prover of second proofs, of which a list has few: it sits out once it settled none of its
+    /// last two tries, and is tried again every eighth time.
+    fn on_in_second_proofs(&mut self) -> bool {
+        if self.tries < 2 || (self.answered & 0b11) != 0 {
+            return true;
+        }
+        self.skipped += 1;
+        self.skipped % 8 == 0
+    }
+}
+
+const WITNESS: usize = 0;
+const STATUS: usize = 1;
+const STATUS_PLAIN: usize = 2;
+const EXACT: usize = 3;
+
+/// Answers the questions of one list: one team, one target, clinch or elimination, one week.
+pub struct Asker<'a> {
+    idx: &'a SeasonIndex,
+    rules: &'a RulesModule,
+    team: usize,
+    target: ClinchTarget,
+    /// Whether a counterexample has the team make the target (an elimination list) or miss it (a clinch list).
+    want_make: bool,
+    mode: Mode,
+    week_games: Vec<usize>,
+    /// For each game of the week: the result with which the team wins it, if it is the team's own game.
+    own_win: Vec<Option<u8>>,
+    /// The season with the team's games after this week settled: won where a counterexample has the team make the
+    /// target or win out, lost otherwise. No counterexample is lost by that: with any other result of one of those
+    /// games the team only does worse (or better) at every step of the seeding rules.
+    base: SeasonState,
+    scratch: SeasonState,
+    open_games: Vec<usize>,
+    col_of_game: Vec<Option<usize>>,
+    rivals: Vec<usize>,
+    model: Option<HighsCegarBackend<'a>>,
+    /// The models of second proofs that are kept for the list, each in the place of its prover: those that correct
+    /// with exact assignments (the reduced model; the lean one where it is asked to). A model is built when it is
+    /// first needed and does second proofs only.
+    second_models: [Option<HighsCegarBackend<'a>>; 3],
+    /// Whether the search, the lean model and the reduced model deliver in second proofs on this list.
+    second_stages: [Stage; 3],
+    options: AskOptions,
+    stages: [Stage; 4],
+    /// The questions that came to turns: one bit each, set when the search answered, newest lowest.
+    turn_answers: u16,
+    turn_questions: u32,
+    pub stats: AskStats,
+}
+
+impl<'a> Asker<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        idx: &'a SeasonIndex,
+        baseline: &SeasonState,
+        rules: &'a RulesModule,
+        team: usize,
+        target: ClinchTarget,
+        want_make: bool,
+        mode: Mode,
+        week_games: &[usize],
+        options: AskOptions,
+    ) -> Self {
+        let mut in_week = vec![false; idx.game_ids.len()];
+        for &g in week_games {
+            assert!(baseline.result[g] == Outcome::Unplayed, "a game of the week is still to play");
+            in_week[g] = true;
+        }
+        let win_own = want_make || mode == Mode::WinsOut;
+        let mut base = baseline.clone();
+        for &g in &idx.team_games[team] {
+            if base.result[g] == Outcome::Unplayed && !in_week[g] {
+                let won = (idx.home[g] == team) == win_own;
+                base.apply(idx, g, if won { Outcome::HomeWin } else { Outcome::AwayWin }, None);
+            }
+        }
+        let mut open_games = Vec::new();
+        let mut col_of_game = vec![None; idx.game_ids.len()];
+        for g in 0..idx.game_ids.len() {
+            if base.result[g] == Outcome::Unplayed {
+                col_of_game[g] = Some(open_games.len());
+                open_games.push(g);
+            }
+        }
+        let own_win = week_games
+            .iter()
+            .map(|&g| {
+                if idx.home[g] == team {
+                    Some(MASK_HOME)
+                } else if idx.away[g] == team {
+                    Some(MASK_AWAY)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let (conf, own_div) = (idx.conf_of[team], idx.div_of[team]);
+        let rivals = idx.conf_teams[conf]
+            .iter()
+            .filter(|&i| i != team && (target != ClinchTarget::Division || idx.div_of[i] == own_div))
+            .collect();
+        Self {
+            idx,
+            rules,
+            team,
+            target,
+            want_make,
+            mode,
+            week_games: week_games.to_vec(),
+            own_win,
+            scratch: base.clone(),
+            base,
+            open_games,
+            col_of_game,
+            rivals,
+            model: None,
+            second_models: [None, None, None],
+            second_stages: [Stage::default(); 3],
+            options,
+            stages: [Stage::default(); 4],
+            turn_answers: 0,
+            turn_questions: 0,
+            stats: AskStats::default(),
+        }
+    }
+
+    /// For the test of the check of this path only: the solver's model gets a row that is wrong on purpose.
+    #[doc(hidden)]
+    pub fn add_wrong_row_for_test(&mut self) {
+        self.build_model();
+        if let Some(model) = self.model.as_mut() {
+            model.add_wrong_row_for_test(0);
+        }
+    }
+
+    /// Whether the solver answered at least three quarters of the list's last sixteen questions that came to turns.
+    pub fn solver_answers_lately(&self) -> bool {
+        let seen = self.turn_questions.min(16);
+        let by_search = (self.turn_answers & ((1u32 << seen) - 1) as u16).count_ones();
+        self.turn_questions >= 8 && by_search * 4 <= seen
+    }
+
+    /// Is there a counterexample inside `way`?
+    pub fn ask(&mut self, way: &[u8]) -> Result<Answer, Stop> {
+        match self.probe(way, MOST_ROUNDS)? {
+            Some(answer) => Ok(answer),
+            None => Err(Stop::Fault(format!("no method answered in {MOST_ROUNDS} rounds ({})", self.describe(way)))),
+        }
+    }
+
+    /// The same question as an optional one: it is given up, with `None`, after `rounds` rounds of turns. Nothing
+    /// may depend on the answer of a probe; a way that a probe did not settle simply stays as it is.
+    pub fn probe(&mut self, way: &[u8], rounds: u32) -> Result<Option<Answer>, Stop> {
+        assert_eq!(way.len(), self.week_games.len(), "a way has a result set for each game of the week");
+        self.stopped()?;
+        self.stats.questions += 1;
+
+        let asked = match self.in_mode(way) {
+            Ok(asked) => asked,
+            Err(only) => return Ok(Some(self.count(Answer::Impossible { way: only, by: Method::Search }))),
+        };
+
+        let answer = if self.open_games.is_empty() {
+            // Nothing is left to play.
+            let state = self.base.clone();
+            if self.is_counterexample(&state) {
+                Answer::Possible { results: state.result, by: Method::Search }
+            } else {
+                Answer::Impossible { way: vec![MASK_ANY; way.len()], by: Method::Search }
+            }
+        } else {
+            let cheap = if self.options.methods == Methods::SolverOnly { None } else { self.cheap(&asked)? };
+            match cheap {
+                Some(answer) => answer,
+                None => match self.turns(&asked, rounds)? {
+                    Some(answer) => answer,
+                    None => return Ok(None),
+                },
+            }
+        };
+        // The team's own games stand in the answer as they were asked: the proof was made on their winning part.
+        let answer = match answer {
+            Answer::Impossible { way: mut proven, by } if self.mode == Mode::WinsOut => {
+                for v in 0..proven.len() {
+                    if self.own_win[v].is_some() {
+                        proven[v] = way[v];
+                    }
+                }
+                Answer::Impossible { way: proven, by }
+            }
+            other => other,
+        };
+        Ok(Some(self.count(answer)))
+    }
+
+    /// The way as the methods are asked it: in wins-out mode, the team's own games of the week keep only the result
+    /// with which the team wins. A way that allows a game no result has no completion, and neither has one that
+    /// contradicts the mode (the team does not win out when it loses or ties a game of this week): for those, the
+    /// error is the one condition that rules the way out.
+    fn in_mode(&self, way: &[u8]) -> Result<Vec<u8>, Vec<u8>> {
+        let mut asked = way.to_vec();
+        for v in 0..asked.len() {
+            asked[v] &= MASK_ANY;
+            if self.mode == Mode::WinsOut
+                && let Some(win) = self.own_win[v]
+            {
+                asked[v] &= win;
+            }
+            if asked[v] == 0 {
+                let mut only = vec![MASK_ANY; way.len()];
+                only[v] = way[v];
+                return Err(only);
+            }
+        }
+        Ok(asked)
+    }
+
+    /// The second proof of a way that the solver called impossible (a kept way, or a status), before anything is
+    /// built on it. Four provers have a go, one after the other, from the one whose proof rests on the least:
+    ///
+    /// 1. the search, for one turn: its proof shares nothing with the solver's model;
+    /// 2. a lean model, for two turns: only the rows that count clubs by their records;
+    /// 3. a reduced model (`ModelOptions::reduced`), for two turns, corrected with exact assignments only, so that
+    ///    the proof does not rest on the code that writes correction rows;
+    /// 4. a copy of the list's model, until it answers.
+    ///
+    /// The lean model proves what counting proves. A way whose proof needs the tiebreak rows does not finish on it:
+    /// a mid-season way that the list's model proved in 0.4 s was open after 135 s of search and lean model, which
+    /// is why the later provers exist and the earlier ones are kept short. One of the first three that has settled
+    /// neither of its last two ways on a list sits out, and is tried again every eighth time (on top-seed lists
+    /// the search, the lean and the reduced model together spent about ten seconds a way without settling one).
+    ///
+    /// No model of a second proof has a correction of the list's own model. A model that corrects with exact
+    /// assignments is kept for the list's later second proofs: all it carries from one way to the next is that
+    /// certain completions, which the seeding code has replayed, are no counterexamples. A model that learns general
+    /// correction rows is made afresh for every way, so that a wrong row learned on one way cannot help to prove
+    /// another. The last solve of a proof runs without presolve. The answer says which prover proved the way. A
+    /// counterexample found here means the list's model was wrong about the way, which is a fault.
+    pub fn second_proof(&mut self, way: &[u8]) -> Result<Proof, Stop> {
+        match self.second_proof_or_counterexample(way)? {
+            Ok(proof) => Ok(proof),
+            Err(_) => Err(Stop::Fault(format!("a way that rests on the solver has a counterexample ({})", self.describe(way)))),
+        }
+    }
+
+    /// Whether a second proof of `way` is settled before any prover runs: the way contradicts the mode, or the season
+    /// has no game left open. Its answer then names the search, whichever prover was asked for.
+    pub fn second_proof_needs_no_prover(&self, way: &[u8]) -> bool {
+        self.open_games.is_empty() || self.in_mode(way).is_err()
+    }
+
+    /// The second proof, with the counterexample where the way has one: a completion inside the way that has been
+    /// replayed through the seeding code.
+    pub fn second_proof_or_counterexample(&mut self, way: &[u8]) -> Result<Result<Proof, Vec<Outcome>>, Stop> {
+        assert_eq!(way.len(), self.week_games.len(), "a way has a result set for each game of the week");
+        self.stopped()?;
+        let Ok(asked) = self.in_mode(way) else {
+            return Ok(Ok(Proof::Search));
+        };
+        if self.open_games.is_empty() {
+            let state = self.base.clone();
+            return Ok(if self.is_counterexample(&state) { Err(state.result) } else { Ok(Proof::Search) });
+        }
+        // A method can be left out, and one prover can be made the only one, to check the others.
+        let only = match self.options.second_proof {
+            SecondProof::Tiered => None,
+            SecondProof::Only(proof) => Some(proof),
+        };
+        let search_on = self.options.methods != Methods::SolverOnly && only.is_none_or(|proof| proof == Proof::Search);
+        let solver_on = self.options.methods != Methods::SearchOnly && only != Some(Proof::Search) && solver_available();
+        if !search_on && !solver_on {
+            return Err(Stop::Fault(format!("no prover is available for a second proof ({})", self.describe(&asked))));
+        }
+
+        // Where the search is the only prover it does not sit out, and it goes on until it answers.
+        if search_on && (!solver_on || self.second_stages[0].on_in_second_proofs()) {
+            let turns = if solver_on { SECOND_PROOF_SEARCH_TURNS } else { MOST_ROUNDS };
+            let mut status_first =
+                status_first_search_takes(self.idx, &self.base, self.team, self.target, &self.week_games, &asked);
+            let mut found = None;
+            for round in 0..turns {
+                let nodes = TURN_NODES.saturating_mul(4usize.saturating_pow(round));
+                found = self.search_turn(&asked, nodes, &mut status_first)?;
+                if found.is_some() {
+                    break;
+                }
+                self.stopped()?;
+            }
+            self.second_stages[0].record(found.is_some());
+            match found {
+                Some(Answer::Impossible { .. }) => {
+                    self.stats.second_proofs_by_search += 1;
+                    return Ok(Ok(Proof::Search));
+                }
+                Some(Answer::Possible { results, .. }) => return Ok(Err(results)),
+                None => {}
+            }
+        }
+        if !solver_on {
+            return Err(Stop::Fault(format!("no second proof in {MOST_ROUNDS} rounds ({})", self.describe(&asked))));
+        }
+
+        let lean = ModelOptions { exact_sov: false, lean: true, reduced: false, exact_corrections: self.options.exact_second_proof };
+        let reduced = ModelOptions { exact_sov: false, lean: false, reduced: true, exact_corrections: true };
+        let provers = [
+            (lean, SECOND_PROOF_LEAN_TURNS, Proof::LeanSolver),
+            (reduced, SECOND_PROOF_REDUCED_TURNS, Proof::ReducedSolver),
+            (ModelOptions::of_list(self.want_make), MOST_ROUNDS, Proof::Solver),
+        ];
+        for (slot, (options, turns, proof)) in provers.into_iter().enumerate() {
+            let (turns, sits_out) = match only {
+                // The copy of the list's model is the prover of last resort and never sits out.
+                None => (turns, proof != Proof::Solver && !self.second_stages[slot + 1].on_in_second_proofs()),
+                Some(only) => (MOST_ROUNDS, only != proof),
+            };
+            if sits_out {
+                continue;
+            }
+            // A kept model is taken out of its place while it works, and put back whatever comes of it.
+            let kept = options.exact_corrections;
+            let model = match self.second_models[slot].take() {
+                Some(model) if kept => Some(model),
+                _ => {
+                    let week_col: Vec<Option<usize>> = self.week_games.iter().map(|&g| self.col_of_game[g]).collect();
+                    HighsCegarBackend::new(
+                        self.idx,
+                        &self.base,
+                        self.rules,
+                        self.team,
+                        self.target,
+                        self.want_make,
+                        self.open_games.clone(),
+                        self.col_of_game.clone(),
+                        self.week_games.clone(),
+                        week_col,
+                        options,
+                    )
+                }
+            };
+            let Some(mut model) = model else {
+                return Err(Stop::Fault(format!("a model of the second proof could not be built ({})", self.describe(&asked))));
+            };
+            let before = model.effort();
+            let outcome = self.second_proof_on(&mut model, &asked, turns);
+            self.stats.solver_effort += model.effort() - before;
+            if kept {
+                self.second_models[slot] = Some(model);
+            }
+            let outcome = outcome?;
+            if only.is_none() && proof != Proof::Solver {
+                self.second_stages[slot + 1].record(outcome.is_some());
+            }
+            match outcome {
+                Some(Ok(())) => {
+                    self.stats.second_proofs_by_solver += 1;
+                    return Ok(Ok(proof));
+                }
+                Some(Err(results)) => return Ok(Err(results)),
+                None => {}
+            }
+        }
+        Err(Stop::Fault(format!("no second proof in {MOST_ROUNDS} rounds ({})", self.describe(&asked))))
+    }
+
+    /// Up to `turns` turns of one model of the second proof on `asked`: proven, a replayed counterexample, or neither.
+    /// A proof is two answers of "impossible", with and then without presolve, each for a way that contains `asked`.
+    fn second_proof_on(
+        &mut self,
+        model: &mut HighsCegarBackend<'a>,
+        asked: &[u8],
+        turns: u32,
+    ) -> Result<Option<Result<(), Vec<Outcome>>>, Stop> {
+        for round in 0..turns {
+            let effort = TURN_EFFORT * 4usize.saturating_pow(round) as f64;
+            let mut turn = model.turn(asked, effort, true);
+            let mut proven_with_presolve = false;
+            if let Turn::Impossible(proven) = &turn {
+                if !contains(proven, asked) {
+                    return Err(self.proved_another_way(asked));
+                }
+                proven_with_presolve = true;
+                turn = model.turn(asked, effort, false);
+            }
+            match turn {
+                Turn::Impossible(proven) => {
+                    return if proven_with_presolve && contains(&proven, asked) {
+                        Ok(Some(Ok(())))
+                    } else {
+                        Err(self.proved_another_way(asked))
+                    };
+                }
+                // The loop replays its candidates itself; this one is replayed once more here.
+                Turn::Possible(results) => {
+                    return if self.replay(asked, &results) {
+                        Ok(Some(Err(results)))
+                    } else {
+                        Err(Stop::Fault(format!(
+                            "the solver loop of a second proof returned a completion that is no counterexample ({})",
+                            self.describe(asked)
+                        )))
+                    };
+                }
+                Turn::Failed(why) => return Err(Stop::Fault(format!("{why} ({})", self.describe(asked)))),
+                Turn::Unfinished => {}
+            }
+            self.stopped()?;
+        }
+        Ok(None)
+    }
+
+    fn proved_another_way(&self, asked: &[u8]) -> Stop {
+        Stop::Fault(format!(
+            "the solver loop of a second proof proved a way that does not contain the one asked ({})",
+            self.describe(asked)
+        ))
+    }
+
+    fn count(&mut self, answer: Answer) -> Answer {
+        match &answer {
+            Answer::Possible { by: Method::Search, .. } => self.stats.possible_by_search += 1,
+            Answer::Possible { by: Method::Solver, .. } => self.stats.possible_by_solver += 1,
+            Answer::Impossible { by: Method::Search, .. } => self.stats.impossible_by_search += 1,
+            Answer::Impossible { by: Method::Solver, .. } => self.stats.impossible_by_solver += 1,
+        }
+        answer
+    }
+
+    fn stopped(&self) -> Result<(), Stop> {
+        match self.options.stop_at {
+            Some(at) if Instant::now() >= at => Err(Stop::Stopped),
+            _ => Ok(()),
+        }
+    }
+
+    fn is_counterexample(&self, state: &SeasonState) -> bool {
+        verify_completion(self.idx, state, self.rules, self.team, self.target, self.want_make, false, None)
+    }
+
+    /// The replay of a "possible" answer: the completion lies inside the way, agrees with every result already
+    /// settled, and the seeding code calls it a counterexample.
+    fn replay(&mut self, way: &[u8], results: &[Outcome]) -> bool {
+        for (v, &g) in self.week_games.iter().enumerate() {
+            let bit = match results[g] {
+                Outcome::HomeWin => MASK_HOME,
+                Outcome::AwayWin => MASK_AWAY,
+                Outcome::Tie => MASK_TIE,
+                Outcome::Unplayed => return false,
+            };
+            if (way[v] & bit) == 0 {
+                return false;
+            }
+        }
+        self.scratch.copy_from(&self.base);
+        for &g in &self.open_games {
+            if results[g] == Outcome::Unplayed {
+                return false;
+            }
+            self.scratch.apply(self.idx, g, results[g], None);
+        }
+        self.scratch.result == results && self.is_counterexample(&self.scratch)
+    }
+
+    /// A completion a method returned as a counterexample, replayed. One that fails is a fault of that method.
+    fn possible(&mut self, way: &[u8], results: Vec<Outcome>, by: Method, source: &str) -> Result<Answer, Stop> {
+        if self.replay(way, &results) {
+            Ok(Answer::Possible { results, by })
+        } else {
+            Err(Stop::Fault(format!(
+                "{source} returned a completion that the seeding code does not accept as a counterexample ({})",
+                self.describe(way)
+            )))
+        }
+    }
+
+    fn describe(&self, way: &[u8]) -> String {
+        let conditions: Vec<String> = way
+            .iter()
+            .enumerate()
+            .filter(|&(_, &m)| m != MASK_ANY)
+            .map(|(v, &m)| {
+                let mut results = String::new();
+                for (bit, letter) in [(MASK_HOME, 'h'), (MASK_AWAY, 'a'), (MASK_TIE, 't')] {
+                    if (m & bit) != 0 {
+                        results.push(letter);
+                    }
+                }
+                format!("{}={results}", self.idx.game_ids[self.week_games[v]])
+            })
+            .collect();
+        format!(
+            "{} {:?} {}{}, way {}",
+            self.idx.team_ids[self.team],
+            self.target,
+            if self.want_make { "eliminate" } else { "clinch" },
+            if self.mode == Mode::WinsOut { " wins-out" } else { "" },
+            if conditions.is_empty() { "of every result".to_string() } else { conditions.join(",") }
+        )
+    }
+
+    /// The cheap searches, each under a small fixed step limit.
+    fn cheap(&mut self, way: &[u8]) -> Result<Option<Answer>, Stop> {
+        let (idx, rules, team, target, want_make) = (self.idx, self.rules, self.team, self.target, self.want_make);
+
+        // The bound on points alone. Where it rules the way out, each condition it does not need is dropped, and
+        // the wider way is proven by the same bound.
+        let bound = |base: &SeasonState, weeks: &[usize], way: &[u8], level_counts: bool, nodes: usize| {
+            points_branch_and_bound(idx, base, rules, team, target, want_make, false, level_counts, weeks, way, None, nodes, None)
+        };
+        if let Some((false, _)) = bound(&self.base, &self.week_games, way, true, BOUND_NODES) {
+            let mut wide = way.to_vec();
+            for v in (0..wide.len()).rev() {
+                if wide[v] == MASK_ANY {
+                    continue;
+                }
+                let kept = wide[v];
+                wide[v] = MASK_ANY;
+                if !matches!(bound(&self.base, &self.week_games, &wide, true, BOUND_WIDEN_NODES), Some((false, _))) {
+                    wide[v] = kept;
+                }
+            }
+            return Ok(Some(Answer::Impossible { way: wide, by: Method::Search }));
+        }
+        if let Some((true, Some(results))) = bound(&self.base, &self.week_games, way, false, BOUND_NODES) {
+            return self.possible(way, results, Method::Search, "the points bound").map(Some);
+        }
+
+        // A search for a counterexample only.
+        if self.stages[WITNESS].on(2) {
+            let found = WitnessSearch {
+                idx,
+                rules,
+                base: &self.base,
+                scratch: &mut self.scratch,
+                team,
+                target,
+                want_make,
+                all_ties: false,
+                rivals: &self.rivals,
+                open_games: &self.open_games,
+                week_games: &self.week_games,
+            }
+            .find(way);
+            self.stages[WITNESS].record(found.is_some());
+            if let Some(results) = found {
+                return self.possible(way, results, Method::Search, "the witness search").map(Some);
+            }
+        }
+
+        // The two exact searches.
+        for (stage, conditional, nodes) in [(STATUS, true, STATUS_NODES), (STATUS_PLAIN, false, STATUS_PLAIN_NODES)] {
+            if !self.stages[stage].on(2) {
+                continue;
+            }
+            let found = status_first_search(
+                idx, &self.base, rules, team, target, want_make, false, false, conditional, &self.week_games, way, nodes, None,
+            );
+            self.stages[stage].record(matches!(found, Some((false, _)) | Some((true, Some(_)))));
+            match found {
+                Some((false, _)) => return Ok(Some(Answer::Impossible { way: way.to_vec(), by: Method::Search })),
+                Some((true, Some(results))) => {
+                    return self.possible(way, results, Method::Search, "the status-first search").map(Some);
+                }
+                _ => {}
+            }
+        }
+        if self.stages[EXACT].on(5) {
+            let found = exact_combinatorial_search(
+                idx, &self.base, rules, team, target, want_make, false, &self.week_games, way, EXACT_NODES, None,
+            );
+            self.stages[EXACT].record(matches!(found, Some((false, _)) | Some((true, Some(_)))));
+            match found {
+                Some((false, _)) => return Ok(Some(Answer::Impossible { way: way.to_vec(), by: Method::Search })),
+                Some((true, Some(results))) => {
+                    return self.possible(way, results, Method::Search, "the exact search").map(Some);
+                }
+                _ => {}
+            }
+        }
+        Ok(None)
+    }
+
+    /// The search and the solver loop in turns, until one of them answers or `rounds` rounds have passed.
+    fn turns(&mut self, way: &[u8], rounds: u32) -> Result<Option<Answer>, Stop> {
+        self.stats.came_to_turns += 1;
+        let search_on = self.options.methods != Methods::SolverOnly;
+        let solver_on = self.options.methods != Methods::SearchOnly && solver_available();
+        if !search_on && !solver_on {
+            return Err(Stop::Fault(format!("the solver is not available ({})", self.describe(way))));
+        }
+        // The status-first search declines some ways at no cost; the game-by-game search then has its turns.
+        let mut status_first = status_first_search_takes(self.idx, &self.base, self.team, self.target, &self.week_games, way);
+
+        for round in 0..rounds.min(MOST_ROUNDS) {
+            self.stats.rounds += 1;
+            self.stats.most_rounds = self.stats.most_rounds.max(round + 1);
+            let grown = 4usize.saturating_pow(round);
+            let solver_first = match self.options.balance {
+                Balance::SolverFirst => true,
+                Balance::LessUsedFirst => self.weighted_use(Method::Solver) <= self.weighted_use(Method::Search),
+            };
+            for method in if solver_first { [Method::Solver, Method::Search] } else { [Method::Search, Method::Solver] } {
+                let answer = match method {
+                    Method::Solver if solver_on => self.solver_turn(way, TURN_EFFORT * grown as f64)?,
+                    Method::Search if search_on => self.search_turn(way, TURN_NODES.saturating_mul(grown), &mut status_first)?,
+                    _ => None,
+                };
+                if let Some(answer) = answer {
+                    let by_search = matches!(answer, Answer::Possible { by: Method::Search, .. } | Answer::Impossible { by: Method::Search, .. });
+                    self.turn_answers = (self.turn_answers << 1) | u16::from(by_search);
+                    self.turn_questions += 1;
+                    return Ok(Some(answer));
+                }
+            }
+            self.stopped()?;
+        }
+        Ok(None)
+    }
+
+    /// The work a method has done on this list, on one scale, for `Balance::LessUsedFirst`.
+    fn weighted_use(&self, method: Method) -> f64 {
+        let last_eight = self.turn_answers & 0xFF;
+        let (used, answered_none) = match method {
+            Method::Search => (self.stats.search_nodes as f64 / NODES_PER_EFFORT, last_eight == 0),
+            Method::Solver => (self.stats.solver_effort, last_eight == 0xFF),
+        };
+        if self.turn_questions >= 8 && answered_none { used * 4.0 } else { used }
+    }
+
+    /// The search's turn: the status-first search, or the game-by-game search once the status-first search has
+    /// declined the way or given up at its refinement depth, where more nodes would not get it further.
+    fn search_turn(&mut self, way: &[u8], nodes: usize, status_first: &mut bool) -> Result<Option<Answer>, Stop> {
+        let (idx, rules, team, target, want_make) = (self.idx, self.rules, self.team, self.target, self.want_make);
+        let mut answered = None;
+        if *status_first {
+            let (found, work) =
+                status_first_search_counted(idx, &self.base, rules, team, target, want_make, true, &self.week_games, way, nodes);
+            self.stats.search_nodes = self.stats.search_nodes.saturating_add(work.nodes as u64);
+            match found {
+                Some(_) => answered = Some((found, "the status-first search")),
+                None if work.gave_up => *status_first = false,
+                None => return Ok(None),
+            }
+        }
+        let (found, source) = match answered {
+            Some(answer) => answer,
+            None => {
+                // This search does not say how many nodes it used; its turn counts as the whole allowance.
+                self.stats.search_nodes = self.stats.search_nodes.saturating_add(nodes as u64);
+                let found = exact_combinatorial_search_game_only(
+                    idx, &self.base, rules, team, target, want_make, false, &self.week_games, way, nodes, None,
+                );
+                (found, "the game-by-game search")
+            }
+        };
+        match found {
+            Some((false, _)) => Ok(Some(Answer::Impossible { way: way.to_vec(), by: Method::Search })),
+            Some((true, Some(results))) => self.possible(way, results, Method::Search, source).map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    /// The list's model, built when the solver is first needed. Elimination questions use the one with exact
+    /// strength-of-victory rows.
+    fn build_model(&mut self) {
+        if self.model.is_none() && !self.open_games.is_empty() {
+            let week_col: Vec<Option<usize>> = self.week_games.iter().map(|&g| self.col_of_game[g]).collect();
+            self.model = HighsCegarBackend::new(
+                self.idx,
+                &self.base,
+                self.rules,
+                self.team,
+                self.target,
+                self.want_make,
+                self.open_games.clone(),
+                self.col_of_game.clone(),
+                self.week_games.clone(),
+                week_col,
+                ModelOptions::of_list(self.want_make),
+            );
+        }
+    }
+
+    fn solver_turn(&mut self, way: &[u8], effort: f64) -> Result<Option<Answer>, Stop> {
+        self.build_model();
+        let Some(model) = self.model.as_mut() else {
+            return Err(Stop::Fault(format!("the solver's model could not be built ({})", self.describe(way))));
+        };
+        let before = model.effort();
+        let turn = model.turn(way, effort, true);
+        self.stats.solver_effort += model.effort() - before;
+        match turn {
+            Turn::Unfinished => Ok(None),
+            Turn::Failed(why) => Err(Stop::Fault(format!("{why} ({})", self.describe(way)))),
+            Turn::Possible(results) => self.possible(way, results, Method::Solver, "the solver loop").map(Some),
+            Turn::Impossible(proven) => {
+                // The solver may prove a wider way than was asked: one that leaves out games its model does not use.
+                if contains(&proven, way) {
+                    Ok(Some(Answer::Impossible { way: proven, by: Method::Solver }))
+                } else {
+                    Err(Stop::Fault(format!("the solver loop proved a way that does not contain the one asked ({})", self.describe(way))))
+                }
+            }
+        }
+    }
+}

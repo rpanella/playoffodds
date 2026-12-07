@@ -3120,6 +3120,43 @@ fn best_ratio_vec(clubs: &[usize], num: &[i64], den: &[i64]) -> Vec<usize> {
         .collect()
 }
 
+/// The search branches on every game that a way leaves with two of its three results before anything else, so it
+/// declines a way with more of them than this.
+const MOST_RESTRICTED: usize = 14;
+
+/// Whether the status-first search works on a question at all. It declines, at no cost, a season in which the team
+/// or one of its rivals has no game, and a way with more than `MOST_RESTRICTED` games left with two results (the
+/// team's own games do not count: the search settles them itself).
+pub fn status_first_search_takes(
+    idx: &SeasonIndex,
+    s: &SeasonState,
+    team: usize,
+    target: ClinchTarget,
+    week_games: &[usize],
+    cube: &[u8],
+) -> bool {
+    let (conf, own_div) = (idx.conf_of[team], idx.div_of[team]);
+    let no_game = |club: usize| idx.scheduled_games_count[club] == 0;
+    if no_game(team)
+        || idx.conf_teams[conf]
+            .iter()
+            .any(|i| i != team && (target != ClinchTarget::Division || idx.div_of[i] == own_div) && no_game(i))
+    {
+        return false;
+    }
+    let restricted = week_games
+        .iter()
+        .zip(cube)
+        .filter(|&(&g, &m)| {
+            s.result[g] == Outcome::Unplayed
+                && idx.home[g] != team
+                && idx.away[g] != team
+                && allowed_count(m & MASK_ANY) == 2
+        })
+        .count();
+    restricted <= MOST_RESTRICTED
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn status_first_search(
     idx: &SeasonIndex,
@@ -3156,6 +3193,35 @@ pub fn status_first_search(
     .0
 }
 
+/// What a status-first search did beside answering.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SearchWork {
+    pub nodes: usize,
+    /// The search stopped at its refinement depth. More nodes do not get it further.
+    pub gave_up: bool,
+}
+
+/// The status-first search of a plain question, with what it did.
+#[allow(clippy::too_many_arguments)]
+pub fn status_first_search_counted(
+    idx: &SeasonIndex,
+    s: &SeasonState,
+    rules: &RulesModule,
+    team: usize,
+    target: ClinchTarget,
+    want_make: bool,
+    use_conditional: bool,
+    week_games: &[usize],
+    cube: &[u8],
+    node_limit: usize,
+) -> (ExactSearchOutcome, SearchWork) {
+    let (out, gave_up, _, _, nodes) = status_first_search_run(
+        idx, s, rules, team, target, want_make, false, false, use_conditional, week_games, cube, node_limit, None,
+        DEFAULT_REFINE_DEPTH, false,
+    );
+    (out, SearchWork { nodes, gave_up })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn status_first_search_ext(
     idx: &SeasonIndex,
@@ -3174,12 +3240,37 @@ pub fn status_first_search_ext(
     refine_depth: usize,
     allow_leaf_solver: bool,
 ) -> (ExactSearchOutcome, bool, Option<Vec<Outcome>>, bool) {
+    let (out, gave_up, unverified, by_leaf_solver, _) = status_first_search_run(
+        idx, s, rules, team, target, want_make, wins_out, all_ties, use_conditional, week_games, cube, node_limit,
+        deadline, refine_depth, allow_leaf_solver,
+    );
+    (out, gave_up, unverified, by_leaf_solver)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn status_first_search_run(
+    idx: &SeasonIndex,
+    s: &SeasonState,
+    rules: &RulesModule,
+    team: usize,
+    target: ClinchTarget,
+    want_make: bool,
+    wins_out: bool,
+    all_ties: bool,
+    use_conditional: bool,
+    week_games: &[usize],
+    cube: &[u8],
+    node_limit: usize,
+    deadline: Option<Instant>,
+    refine_depth: usize,
+    allow_leaf_solver: bool,
+) -> (ExactSearchOutcome, bool, Option<Vec<Outcome>>, bool, usize) {
     let mut state = s.clone();
     let mut allowed_mask = vec![MASK_ANY; idx.game_ids.len()];
     for (v, &wg) in week_games.iter().enumerate() {
         let m = cube[v] & MASK_ANY;
         if m == 0 {
-            return (Some((false, None)), false, None, false);
+            return (Some((false, None)), false, None, false, 0);
         }
         if state.result[wg] != Outcome::Unplayed {
             let bit = match state.result[wg] {
@@ -3189,7 +3280,7 @@ pub fn status_first_search_ext(
                 Outcome::Unplayed => 0,
             };
             if (m & bit) == 0 {
-                return (Some((false, None)), false, None, false);
+                return (Some((false, None)), false, None, false, 0);
             }
             continue;
         }
@@ -3209,7 +3300,7 @@ pub fn status_first_search_ext(
                     MASK_AWAY
                 };
                 if (allowed_mask[g] & win_bit) == 0 {
-                    return (Some((false, None)), false, None, false);
+                    return (Some((false, None)), false, None, false, 0);
                 }
             }
             let out = best_outcome_for_club(idx, g, team, allowed_mask[g], want_make || wins_out);
@@ -3224,8 +3315,9 @@ pub fn status_first_search_ext(
         .iter()
         .filter(|&i| i != team && (target != ClinchTarget::Division || idx.div_of[i] == own_div))
         .collect();
+    // The two cases in which the search declines are also what `status_first_search_takes` tells its callers.
     if t_games == 0 || rivals.iter().any(|&i| idx.scheduled_games_count[i] == 0) {
-        return (None, false, None, false);
+        return (None, false, None, false, 0);
     }
 
     // Branch out any non-`MASK_ANY` 2-bit restricted games upfront so every unplayed game in the
@@ -3234,8 +3326,8 @@ pub fn status_first_search_ext(
         .filter(|&g| state.result[g] == Outcome::Unplayed && allowed_mask[g] != MASK_ANY)
         .map(|g| (g, allowed_mask[g]))
         .collect();
-    if restricted.len() > 14 {
-        return (None, false, None, false);
+    if restricted.len() > MOST_RESTRICTED {
+        return (None, false, None, false, 0);
     }
 
     let mut is_rival = [false; MAX_TEAMS];
@@ -3415,5 +3507,5 @@ pub fn status_first_search_ext(
     }
 
     let out = run_restricted(&mut ctx, &mut state, &restricted, 0, &init_allowed);
-    (out, ctx.hit_refine_limit, ctx.unverified_witness, ctx.leaf_by_solver)
+    (out, ctx.hit_refine_limit, ctx.unverified_witness, ctx.leaf_by_solver, ctx.nodes)
 }

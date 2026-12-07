@@ -3,7 +3,10 @@
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use standings_clinch::ask::{Answer, AskOptions, Asker, Balance, Mode};
+use standings_clinch::implicants::{MASK_ANY, MASK_AWAY, MASK_HOME, MASK_TIE};
 use standings_clinch::{ClinchOptions, ScenarioOptions, compute_clinch, compute_scenarios};
+use standings_gate::asks::{AskCheckOptions, ask_check};
 use standings_core::{ClinchTarget, Outcome, verify_completion};
 use standings_gate::check::{CheckOptions, check_output};
 use standings_gate::lists::{ListReport, compare_lists, compare_statuses, load_expected};
@@ -99,6 +102,8 @@ fn the_checker_passes_a_true_way() {
 /// - `division-tie-with-a-club-outside-the-head-to-head` (the random season 103): rows for a division tie of three or
 ///   more clubs applied the head-to-head step although one of the clubs had no game against the others, which makes
 ///   the rules skip that step.
+/// - The two ties `with-a-club-without-a-conference-game` (Codex's seasons): the same for the conference-record step.
+///   Since then a season whose schedule lacks what every NFL schedule has gets the lean model.
 #[test]
 fn the_row_test_is_clean_on_the_small_seasons() {
     let seasons = [
@@ -111,6 +116,8 @@ fn the_row_test_is_clean_on_the_small_seasons() {
         ("top-seed-division-winner-misjudged", "T"),
         ("winless-club-at-strength-of-victory", "T"),
         ("division-tie-with-a-club-outside-the-head-to-head", "W3"),
+        ("top-seed-tie-with-a-club-without-a-conference-game", "T"),
+        ("wildcard-tie-with-a-club-without-a-conference-game", "T"),
     ];
     assert_eq!(seasons.map(|(name, _)| name.to_string()).to_vec(), {
         let mut stored = data_names("seasons", ".input.json");
@@ -143,6 +150,50 @@ fn a_random_season_is_the_same_every_time() {
     assert_eq!(text(9), read_text(&data_dir().join("seasons").join("division-title-on-a-coin-toss.input.json")).unwrap().trim());
     let season = load_season("random-9").unwrap();
     assert!(!season.week.is_empty() && season.week.len() <= season.open_games().len());
+}
+
+/// The question path against every completion of small seasons: the two methods together, each alone, both modes.
+#[test]
+fn the_question_path_answers_as_every_completion_says() {
+    let opts = AskCheckOptions { samples: 12, seed: 1, team: None, rounds: 2, balance: Balance::SolverFirst, wrong_row: false };
+    for name in [
+        "division-title-on-a-coin-toss",
+        "winless-club-at-strength-of-victory",
+        "top-seed-tie-with-a-club-without-a-conference-game",
+        "wildcard-tie-with-a-club-without-a-conference-game",
+        "random-3",
+        "random-1000002",
+    ] {
+        let report = ask_check(&load_season(name).unwrap(), &opts);
+        assert!(report.compared > 500 && report.possible > 0 && report.impossible > 0, "{name}");
+        assert!(!report.failed(), "{name}: {:?}", report.fails);
+    }
+    // A wrong row in the solver's model is reported, by the answers of the solver alone at least.
+    let wrong = AskCheckOptions { wrong_row: true, ..opts };
+    let report = ask_check(&load_season("random-3").unwrap(), &wrong);
+    assert!(report.wrong > 0 && report.fails.iter().any(|f| f.contains(" solver ")), "{:?}", report.fails.first());
+}
+
+/// A team does not win out when it loses or ties a game of this week: such a way is answered at once, whatever the
+/// rest of it says (plan 6.2; the old path answered with a completion in which the team loses that game).
+#[test]
+fn a_way_against_winning_out_is_impossible() {
+    let season = load_season("2023w15").unwrap();
+    let idx = &season.idx;
+    let team = idx.team_index["nfl-car"];
+    let own = season.week.iter().position(|&g| idx.home[g] == team || idx.away[g] == team).unwrap();
+    let loss = if idx.home[season.week[own]] == team { MASK_AWAY } else { MASK_HOME };
+    let mut asker =
+        Asker::new(idx, &season.baseline, season.rules, team, ClinchTarget::Division, false, Mode::WinsOut, &season.week, AskOptions::default());
+    for results in [loss, MASK_TIE, loss | MASK_TIE] {
+        let mut way = vec![MASK_ANY; season.week.len()];
+        way[own] = results;
+        match asker.ask(&way).unwrap() {
+            Answer::Impossible { way: proven, .. } => assert_eq!(proven, way),
+            Answer::Possible { .. } => panic!("the team does not win out inside this way"),
+        }
+    }
+    assert_eq!(asker.stats.came_to_turns, 0);
 }
 
 #[test]

@@ -173,6 +173,8 @@ pub struct IntModel {
     remote: cpsat::Remote,
     /// CP-SAT's deterministic time used by this model's solves so far.
     pub effort_used: f64,
+    /// Why the last solve could not be made, if it could not.
+    failure: Option<String>,
     /// `solve_timed` only: an "infeasible" counts when a second solve without presolve says the same.
     pub verify_presolve_off: bool,
     /// `solve_timed` only: seconds the second solve gets at least.
@@ -199,6 +201,7 @@ impl IntModel {
             effective: Vec::new(),
             remote: cpsat::Remote::default(),
             effort_used: 0.0,
+            failure: None,
             verify_presolve_off: false,
             verify_grace_secs: 0.0,
             hard_deadline: None,
@@ -379,6 +382,12 @@ impl IntModel {
         self.add_ge(&expr, 1);
     }
 
+    /// Why the last solve could not be made (the helper failed, or refused the model); asking takes the note away.
+    /// Such a solve returns `Unknown`.
+    pub fn take_failure(&mut self) -> Option<String> {
+        self.failure.take()
+    }
+
     /// One solve under the bounds set for it. On `Feasible`, `out` holds a value for every column.
     pub fn solve(&mut self, limits: SolveLimits, presolve: bool, out: &mut Vec<i64>) -> SolveResult {
         if self.infeasible {
@@ -392,10 +401,16 @@ impl IntModel {
             }
             self.effective.push((lo, hi));
         }
-        let (result, effort) =
-            cpsat::solve(&mut self.remote, &self.rows, &self.effective, &self.preferred, limits, presolve, out);
-        self.effort_used += effort;
-        result
+        match cpsat::solve(&mut self.remote, &self.rows, &self.effective, &self.preferred, limits, presolve, out) {
+            Ok((result, effort)) => {
+                self.effort_used += effort;
+                result
+            }
+            Err(why) => {
+                self.failure = Some(why);
+                SolveResult::Unknown
+            }
+        }
     }
 
     /// A solve under a clock, as the paths that still run on clocks ask for it. With `verify_presolve_off`, an
