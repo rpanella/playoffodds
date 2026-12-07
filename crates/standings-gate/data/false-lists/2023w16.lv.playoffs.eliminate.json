@@ -1,0 +1,45 @@
+{
+ "source": "The Rust engine's output of 2026-12-03 (gate round 2), which listed these ways as complete. Each completion is a full result set inside the way in which the team is not eliminated.",
+ "week": "2023w16",
+ "games": [
+  "sc-497",
+  "sc-498",
+  "sc-499",
+  "sc-500",
+  "sc-501",
+  "sc-502",
+  "sc-503",
+  "sc-504",
+  "sc-505",
+  "sc-506",
+  "sc-507",
+  "sc-508",
+  "sc-509",
+  "sc-510",
+  "sc-511",
+  "sc-512"
+ ],
+ "list": {
+  "team": "nfl-lv",
+  "target": "playoffs",
+  "outcome": "eliminate",
+  "complete": true,
+  "alternatives": [
+   [
+    {
+     "game": "sc-510",
+     "results": [
+      "home",
+      "tie"
+     ]
+    }
+   ]
+  ]
+ },
+ "refuted": [
+  {
+   "way": 0,
+   "completion": "sc-497=h,sc-498=h,sc-499=h,sc-500=h,sc-501=h,sc-502=h,sc-503=h,sc-504=h,sc-505=a,sc-506=h,sc-507=h,sc-508=a,sc-509=a,sc-510=t,sc-511=h,sc-512=h,sc-513=a,sc-514=h,sc-515=a,sc-516=h,sc-517=a,sc-518=h,sc-519=h,sc-520=h,sc-521=h,sc-522=a,sc-523=h,sc-524=a,sc-525=h,sc-526=a,sc-527=h,sc-528=h,sc-529=h,sc-530=h,sc-531=a,sc-532=h,sc-533=h,sc-534=h,sc-535=h,sc-536=h,sc-537=h,sc-538=h,sc-539=h,sc-540=h,sc-541=h,sc-542=h,sc-543=h,sc-544=h"
+  }
+ ]
+}

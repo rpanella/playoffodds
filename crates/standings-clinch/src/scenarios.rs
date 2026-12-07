@@ -686,7 +686,9 @@ pub struct ScenarioOptions {
     pub uncapped: bool,
 }
 
-fn select_this_week(
+/// The week the lists are about: its number, its games in order, and the games of the week before that are still
+/// to play and were taken along.
+pub fn select_this_week(
     idx: &SeasonIndex,
     baseline: &SeasonState,
 ) -> Result<(Option<i32>, Vec<usize>, Vec<usize>), InputError> {

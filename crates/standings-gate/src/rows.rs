@@ -1,0 +1,276 @@
+//! The row test of the solver's rule model.
+//!
+//! The model is only allowed to be loose: every completion of the season that really is a counterexample (the team
+//! misses what a clinch list says it has, or gets what an elimination list says it cannot) must be a solution of the
+//! model. A row that excludes one makes the solver call a way impossible that is not.
+//!
+//! So: build the model as the engine builds it for a week question (the team's later games settled first), give
+//! every other open game a random result, and ask the seeding code whether that completion is a counterexample. If
+//! it is, pin the model to it: the model must be feasible. With `learned`, completions that are not counterexamples
+//! are put to a second copy of the model as ways with a few games left free, so that it learns correction rows; what
+//! it answers there is compared with every completion of those free games, and every counterexample seen before
+//! must still be feasible afterwards.
+
+use standings_clinch::cegar::CegarAnswer;
+use standings_clinch::highs_cegar::HighsCegarBackend;
+use standings_clinch::implicants::MASK_ANY;
+use standings_core::{ClinchTarget, Outcome, SeasonState, verify_completion};
+
+use crate::{Rng, Season, letter_of, mask_of};
+
+pub struct RowOptions {
+    /// Completions drawn for each list.
+    pub samples: usize,
+    pub seed: u64,
+    pub learned: bool,
+    /// Only this team's lists.
+    pub team: Option<String>,
+}
+
+#[derive(Default)]
+pub struct RowReport {
+    pub lists: usize,
+    pub samples: usize,
+    pub counterexamples: usize,
+    /// Real counterexamples a model called infeasible.
+    pub excluded: usize,
+    /// Questions a model did not answer.
+    pub undecided: usize,
+    /// One line for each of the first failures, with the completion, so it can be replayed.
+    pub fails: Vec<String>,
+}
+
+impl RowReport {
+    pub fn failed(&self) -> bool {
+        self.excluded + self.undecided > 0
+    }
+
+    fn fail(&mut self, line: String) {
+        if self.fails.len() < 200 {
+            self.fails.push(line);
+        }
+    }
+}
+
+const MODELS: [(bool, &str); 2] = [(false, "linear"), (true, "full")];
+/// Correction rows a model may add on one question before the test gives up on it.
+const MAX_CORRECTIONS: usize = 256;
+
+pub fn row_test(season: &Season, opts: &RowOptions) -> RowReport {
+    let mut report = RowReport::default();
+    let mut targets = vec![ClinchTarget::Playoffs, ClinchTarget::Division];
+    if season.rules.byes > 0 {
+        targets.push(ClinchTarget::TopSeed);
+    }
+    for team in 0..season.idx.n {
+        if opts.team.as_ref().is_some_and(|only| season.idx.team_ids[team] != *only) {
+            continue;
+        }
+        for (t, &target) in targets.iter().enumerate() {
+            // A clinch list, an elimination list, and the wins-out question behind "controls its own destiny".
+            for (m, (want_make, wins_out)) in [(false, false), (true, false), (false, true)].into_iter().enumerate() {
+                let mut rng = Rng::new(opts.seed ^ ((team as u64) << 16) ^ ((t as u64) << 8) ^ m as u64);
+                let list = List { team, target, want_make, wins_out };
+                one_list(season, &list, opts, &mut rng, &mut report);
+            }
+        }
+    }
+    report
+}
+
+struct List {
+    team: usize,
+    target: ClinchTarget,
+    want_make: bool,
+    wins_out: bool,
+}
+
+impl List {
+    fn label(&self, season: &Season) -> String {
+        let target = match self.target {
+            ClinchTarget::Playoffs => "playoffs",
+            ClinchTarget::Division => "division",
+            ClinchTarget::TopSeed => "top_seed",
+        };
+        let outcome = if self.want_make { "eliminate" } else { "clinch" };
+        let mode = if self.wins_out { " wins-out" } else { "" };
+        format!("{} {} {target} {outcome}{mode}", season.name, season.idx.team_ids[self.team])
+    }
+}
+
+fn draw(rng: &mut Rng, tie_one_in: u64) -> Outcome {
+    if rng.below(tie_one_in) == 0 {
+        Outcome::Tie
+    } else if rng.below(2) == 0 {
+        Outcome::HomeWin
+    } else {
+        Outcome::AwayWin
+    }
+}
+
+fn one_list(season: &Season, list: &List, opts: &RowOptions, rng: &mut Rng, report: &mut RowReport) {
+    let idx = &season.idx;
+    let rules = season.rules;
+    let List { team, target, want_make, wins_out } = *list;
+
+    // As `SeasonCegarSolver::new` prepares a week question: the team's games after this week are won when a
+    // completion that makes the target is looked for (or the team wins out), and lost otherwise.
+    let mut in_week = vec![false; idx.game_ids.len()];
+    for &g in &season.week {
+        in_week[g] = true;
+    }
+    let win_own = want_make || wins_out;
+    let mut base = season.baseline.clone();
+    for &g in &idx.team_games[team] {
+        if base.result[g] == Outcome::Unplayed && !in_week[g] {
+            let won = if (idx.home[g] == team) == win_own { Outcome::HomeWin } else { Outcome::AwayWin };
+            base.apply(idx, g, won, None);
+        }
+    }
+    let open: Vec<usize> = (0..idx.game_ids.len()).filter(|&g| base.result[g] == Outcome::Unplayed).collect();
+    if open.is_empty() {
+        return;
+    }
+    let mut col_of_game = vec![None; idx.game_ids.len()];
+    for (k, &g) in open.iter().enumerate() {
+        col_of_game[g] = Some(k);
+    }
+    let own: Vec<usize> = (0..open.len()).filter(|&k| idx.home[open[k]] == team || idx.away[open[k]] == team).collect();
+
+    // Every open game is handed over as a game of the way, so a way pins the whole model. The rows do not depend on
+    // which games those are.
+    let build = |full: bool| -> HighsCegarBackend<'_> {
+        let cols: Vec<Option<usize>> = (0..open.len()).map(Some).collect();
+        let mut model = HighsCegarBackend::new(
+            idx, &base, rules, team, target, want_make, false, open.clone(), col_of_game.clone(), open.clone(), cols, full,
+        )
+        .expect("the HiGHS library did not load (set HIGHS_LIB_PATH)");
+        model.set_verify_presolve_off(true);
+        model
+    };
+    let state_of = |results: &[Outcome]| -> SeasonState {
+        let mut state = base.clone();
+        for (k, &g) in open.iter().enumerate() {
+            state.apply(idx, g, results[k], None);
+        }
+        state
+    };
+    let is_counterexample =
+        |results: &[Outcome]| verify_completion(idx, &state_of(results), rules, team, target, want_make, false, None);
+    let line = |model: &str, stage: &str, results: &[Outcome]| -> String {
+        let games: Vec<String> =
+            open.iter().zip(results).map(|(&g, &r)| format!("{}={}", idx.game_ids[g], letter_of(r))).collect();
+        format!("FAIL {} {model} {stage} {}", list.label(season), games.join(","))
+    };
+
+    report.lists += 1;
+    let mut plain: Option<Vec<HighsCegarBackend<'_>>> = None;
+    let mut taught: Option<Vec<HighsCegarBackend<'_>>> = None;
+    let mut seen: Vec<Vec<Outcome>> = Vec::new();
+
+    for s in 0..opts.samples {
+        let mut results: Vec<Outcome> = open.iter().map(|_| draw(rng, 16)).collect();
+        for &k in &own {
+            if wins_out {
+                results[k] = if idx.home[open[k]] == team { Outcome::HomeWin } else { Outcome::AwayWin };
+            } else if s % 3 == 0 {
+                // Ties in the team's own games are where a "does not win" and a "loses" row differ.
+                results[k] = draw(rng, 3);
+            }
+        }
+        report.samples += 1;
+
+        if is_counterexample(&results) {
+            report.counterexamples += 1;
+            let cube: Vec<u8> = results.iter().map(|&r| mask_of(r)).collect();
+            let models = plain.get_or_insert_with(|| MODELS.iter().map(|&(full, _)| build(full)).collect());
+            for (model, &(_, name)) in models.iter_mut().zip(&MODELS) {
+                match model.solve_cube_capped(&cube, Some(MAX_CORRECTIONS), None) {
+                    CegarAnswer::Sat { .. } => {}
+                    CegarAnswer::Unsat { .. } => {
+                        report.excluded += 1;
+                        report.fail(line(name, "base", &results));
+                    }
+                    CegarAnswer::Unknown => {
+                        report.undecided += 1;
+                        report.fail(line(name, "base-undecided", &results));
+                    }
+                }
+            }
+            if opts.learned && seen.len() < 400 {
+                seen.push(results);
+            }
+        } else if opts.learned {
+            // A way around this completion with two to four games left free.
+            let mut free: Vec<usize> = Vec::new();
+            let wanted = 2 + rng.below(3) as usize;
+            for _ in 0..16 {
+                let k = rng.below(open.len() as u64) as usize;
+                if free.len() < wanted && !free.contains(&k) && !(wins_out && own.contains(&k)) {
+                    free.push(k);
+                }
+            }
+            let mut cube: Vec<u8> = results.iter().map(|&r| mask_of(r)).collect();
+            for &k in &free {
+                cube[k] = MASK_ANY;
+            }
+            // What the seeding code says about every completion inside that way.
+            let mut inside = results.clone();
+            let mut any_counterexample = false;
+            for code in 0..3usize.pow(free.len() as u32) {
+                let mut c = code;
+                for &k in &free {
+                    inside[k] = [Outcome::HomeWin, Outcome::AwayWin, Outcome::Tie][c % 3];
+                    c /= 3;
+                }
+                if is_counterexample(&inside) {
+                    any_counterexample = true;
+                    break;
+                }
+            }
+            let models = taught.get_or_insert_with(|| MODELS.iter().map(|&(full, _)| build(full)).collect());
+            for (model, &(_, name)) in models.iter_mut().zip(&MODELS) {
+                match model.solve_cube_capped(&cube, Some(MAX_CORRECTIONS), None) {
+                    CegarAnswer::Sat { witness_results, .. } => {
+                        let found: Vec<Outcome> = open.iter().map(|&g| witness_results[g]).collect();
+                        let in_way = found.iter().zip(&cube).all(|(&r, &m)| (mask_of(r) & m) != 0);
+                        if !any_counterexample || !in_way || !is_counterexample(&found) {
+                            report.undecided += 1;
+                            report.fail(line(name, "way-wrong-completion", &results));
+                        }
+                    }
+                    CegarAnswer::Unsat { .. } => {
+                        if any_counterexample {
+                            report.excluded += 1;
+                            report.fail(line(name, "way", &inside));
+                        }
+                    }
+                    CegarAnswer::Unknown => {
+                        report.undecided += 1;
+                        report.fail(line(name, "way-undecided", &results));
+                    }
+                }
+            }
+        }
+    }
+
+    // Every counterexample seen must still be feasible after the corrections learned on the ways.
+    if let Some(models) = taught.as_mut() {
+        for results in &seen {
+            let cube: Vec<u8> = results.iter().map(|&r| mask_of(r)).collect();
+            for (model, &(_, name)) in models.iter_mut().zip(&MODELS) {
+                match model.solve_cube_capped(&cube, Some(MAX_CORRECTIONS), None) {
+                    CegarAnswer::Sat { .. } => {}
+                    CegarAnswer::Unsat { .. } => {
+                        report.excluded += 1;
+                        report.fail(line(name, "after-corrections", results));
+                    }
+                    CegarAnswer::Unknown => {
+                        report.undecided += 1;
+                        report.fail(line(name, "after-corrections-undecided", results));
+                    }
+                }
+            }
+        }
+    }
+}

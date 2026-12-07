@@ -1,0 +1,348 @@
+//! The checker: looks for proof that a `scenarios` output is wrong, without trusting any proof of the engine.
+//!
+//! For every way of every list it looks for a counterexample: a completion of the season, with this week's results
+//! inside the way, in which the team is not decided as the way claims. A counterexample is replayed through the
+//! seeding code, so it stands on its own: the way is false. Finding none proves nothing.
+//!
+//! For a complete list it also probes results just outside the ways. Where the searches agree that everything is
+//! decided there too, the list may be missing a way. That side rests on the searches and is reported as a suspect.
+//!
+//! Only the searches and the seeding code are called, never the solver, and every budget is a node count.
+
+use serde_json::Value;
+use standings_clinch::implicants::{MASK_ANY, MASK_AWAY, MASK_HOME, MASK_TIE};
+use standings_clinch::points_bnb::exact_combinatorial_search;
+use standings_clinch::status_search::status_first_search;
+use standings_core::{ClinchTarget, Outcome, verify_completion};
+
+use crate::{Rng, Season, letter_of, mask_of};
+
+pub struct CheckOptions {
+    /// Ways looked at in each list (0: all of them). A sample is spread over the list.
+    pub max_ways: usize,
+    /// Results probed outside the ways of each complete list (0: next to every condition of every way).
+    pub max_probes: usize,
+    pub seed: u64,
+    /// Only this team's lists.
+    pub team: Option<String>,
+}
+
+#[derive(Default)]
+pub struct CheckReport {
+    pub lists: usize,
+    pub complete_lists: usize,
+    pub ways: usize,
+    pub ways_checked: usize,
+    pub false_lists: usize,
+    pub false_ways: usize,
+    pub probes: usize,
+    pub suspect_lists: usize,
+    pub suspects: usize,
+    /// One line per false way (with the whole completion that refutes it) and per suspect.
+    pub findings: Vec<String>,
+}
+
+impl CheckReport {
+    pub fn failed(&self) -> bool {
+        self.false_ways + self.suspects > 0
+    }
+}
+
+/// Search nodes for one try at a counterexample inside a way, for one try at a single result set, and for
+/// settling that a single result set holds none.
+const WAY_NODES: usize = 60_000;
+const POINT_NODES: usize = 6_000;
+const DECIDED_NODES: usize = 150_000;
+
+struct AtLeast {
+    min_half_wins: i64,
+    /// Position in the week, and the results that count as a win for the condition.
+    games: Vec<(usize, u8)>,
+}
+
+struct Way {
+    cube: Vec<u8>,
+    at_least: Vec<AtLeast>,
+}
+
+fn half_wins(al: &AtLeast, pt: &[u8]) -> i64 {
+    al.games
+        .iter()
+        .map(|&(v, win)| {
+            if (pt[v] & win) != 0 {
+                2
+            } else if pt[v] == MASK_TIE {
+                1
+            } else {
+                0
+            }
+        })
+        .sum()
+}
+
+fn way_holds(w: &Way, pt: &[u8]) -> bool {
+    pt.iter().zip(&w.cube).all(|(p, c)| (p & c) != 0) && w.at_least.iter().all(|al| half_wins(al, pt) >= al.min_half_wins)
+}
+
+fn mask_of_results(v: &Value) -> Result<u8, String> {
+    let mut m = 0;
+    for r in v.as_array().ok_or("a condition without results")? {
+        m |= match r.as_str() {
+            Some("home") => MASK_HOME,
+            Some("away") => MASK_AWAY,
+            Some("tie") => MASK_TIE,
+            other => return Err(format!("unknown result {other:?}")),
+        };
+    }
+    if m == 0 {
+        return Err("a condition with no result".to_string());
+    }
+    Ok(m)
+}
+
+struct Ctx<'a> {
+    season: &'a Season,
+    week: Vec<usize>,
+}
+
+impl Ctx<'_> {
+    /// Whether the completion is a real counterexample with this week's results inside `cube`.
+    fn replays(&self, w: &[Outcome], team: usize, target: ClinchTarget, want_make: bool, cube: &[u8]) -> bool {
+        let (idx, baseline) = (&self.season.idx, &self.season.baseline);
+        let mut s = baseline.clone();
+        for g in 0..idx.game_ids.len() {
+            if baseline.result[g] != Outcome::Unplayed {
+                continue;
+            }
+            if w[g] == Outcome::Unplayed {
+                return false;
+            }
+            s.apply(idx, g, w[g], None);
+        }
+        if self.week.iter().zip(cube).any(|(&g, &m)| (mask_of(w[g]) & m) == 0) {
+            return false;
+        }
+        verify_completion(idx, &s, self.season.rules, team, target, want_make, false, None)
+    }
+
+    /// A completion with this week's results inside `cube` in which the team reaches (`want_make`) or misses the
+    /// target. None when no search finds one within `nodes`.
+    fn counterexample(&self, team: usize, target: ClinchTarget, want_make: bool, cube: &[u8], nodes: usize) -> Option<Vec<Outcome>> {
+        let (idx, baseline, rules) = (&self.season.idx, &self.season.baseline, self.season.rules);
+        for conditional in [true, false] {
+            if let Some((true, Some(w))) = status_first_search(
+                idx, baseline, rules, team, target, want_make, false, false, conditional, &self.week, cube, nodes, None,
+            ) && self.replays(&w, team, target, want_make, cube)
+            {
+                return Some(w);
+            }
+        }
+        if let Some((true, Some(w))) =
+            exact_combinatorial_search(idx, baseline, rules, team, target, want_make, false, &self.week, cube, nodes, None)
+            && self.replays(&w, team, target, want_make, cube)
+        {
+            return Some(w);
+        }
+        None
+    }
+
+    /// Whether the searches agree that every completion from this single result set is decided: none found, and one
+    /// search says there is none while the other does not object.
+    fn looks_decided(&self, team: usize, target: ClinchTarget, want_make: bool, pt: &[u8]) -> bool {
+        if self.counterexample(team, target, want_make, pt, POINT_NODES).is_some() {
+            return false;
+        }
+        let (idx, baseline, rules) = (&self.season.idx, &self.season.baseline, self.season.rules);
+        let a = status_first_search(idx, baseline, rules, team, target, want_make, false, false, true, &self.week, pt, DECIDED_NODES, None);
+        let b = exact_combinatorial_search(idx, baseline, rules, team, target, want_make, false, &self.week, pt, DECIDED_NODES, None);
+        matches!(a, Some((false, _))) && !matches!(b, Some((true, _))) || matches!(b, Some((false, _))) && !matches!(a, Some((true, _)))
+    }
+
+    fn show_week(&self, pt: &[u8]) -> String {
+        let letter = |m: u8| match m {
+            MASK_HOME => 'h',
+            MASK_AWAY => 'a',
+            MASK_TIE => 't',
+            _ => '?',
+        };
+        let parts: Vec<String> =
+            self.week.iter().zip(pt).map(|(&g, &m)| format!("{}={}", self.season.idx.game_ids[g], letter(m))).collect();
+        parts.join(",")
+    }
+
+    fn show_completion(&self, w: &[Outcome]) -> String {
+        let (idx, baseline) = (&self.season.idx, &self.season.baseline);
+        let parts: Vec<String> = (0..idx.game_ids.len())
+            .filter(|&g| baseline.result[g] == Outcome::Unplayed)
+            .map(|g| format!("{}={}", idx.game_ids[g], letter_of(w[g])))
+            .collect();
+        parts.join(",")
+    }
+}
+
+/// A random single result set inside `cube`. Ties are rare in real results but the lists condition on them, so
+/// they are drawn one time in eight where a win or a loss is allowed too.
+fn random_in(cube: &[u8], rng: &mut Rng) -> Vec<u8> {
+    cube.iter()
+        .map(|&m| {
+            let allowed: Vec<u8> = [MASK_HOME, MASK_AWAY, MASK_TIE].into_iter().filter(|b| (m & b) != 0).collect();
+            let no_tie: Vec<u8> = allowed.iter().copied().filter(|&b| b != MASK_TIE).collect();
+            if !no_tie.is_empty() && rng.below(8) != 0 {
+                no_tie[rng.below(no_tie.len() as u64) as usize]
+            } else {
+                allowed[rng.below(allowed.len() as u64) as usize]
+            }
+        })
+        .collect()
+}
+
+/// `count` indices out of `n`, spread evenly (all of them when `count` is 0 or at least `n`).
+fn spread(n: usize, count: usize) -> Vec<usize> {
+    if count == 0 || count >= n {
+        (0..n).collect()
+    } else {
+        (0..count).map(|i| i * n / count).collect()
+    }
+}
+
+pub fn check_output(season: &Season, output: &Value, opts: &CheckOptions) -> Result<CheckReport, String> {
+    let idx = &season.idx;
+    let games = output["games"].as_array().ok_or("the output has no games")?;
+    let mut week = Vec::with_capacity(games.len());
+    for g in games {
+        let id = g.as_str().ok_or("a game that is not an id")?;
+        week.push(*idx.game_index.get(id).ok_or_else(|| format!("the output names game {id}, which the input does not have"))?);
+    }
+    let cx = Ctx { season, week };
+    let pos = |id: &str| -> Result<usize, String> {
+        let g = idx.game_index.get(id).ok_or_else(|| format!("unknown game {id}"))?;
+        cx.week.iter().position(|wg| wg == g).ok_or_else(|| format!("a way names game {id}, which is not one of this week's"))
+    };
+    let mut rng = Rng::new(opts.seed);
+    let mut report = CheckReport::default();
+
+    for sc in output["scenarios"].as_array().ok_or("the output has no scenarios")? {
+        let team_id = sc["team"].as_str().ok_or("a list without a team")?;
+        if opts.team.as_ref().is_some_and(|only| only != team_id) {
+            continue;
+        }
+        let team = *idx.team_index.get(team_id).ok_or_else(|| format!("unknown team {team_id}"))?;
+        let target_name = sc["target"].as_str().unwrap_or("");
+        let target = match target_name {
+            "playoffs" => ClinchTarget::Playoffs,
+            "division" => ClinchTarget::Division,
+            "top_seed" => ClinchTarget::TopSeed,
+            other => return Err(format!("unknown target {other}")),
+        };
+        let outcome = sc["outcome"].as_str().unwrap_or("");
+        // An elimination way is false if some completion gets the team in; a clinch way if one leaves it out.
+        let want_make = match outcome {
+            "eliminate" => true,
+            "clinch" => false,
+            other => return Err(format!("unknown outcome {other}")),
+        };
+        let complete = sc["complete"].as_bool().ok_or("a list without a complete flag")?;
+        let alternatives = sc["alternatives"].as_array().ok_or("a list without ways")?;
+        let name = format!("{} {team_id} {target_name} {outcome}", season.name);
+        report.lists += 1;
+        report.complete_lists += usize::from(complete);
+
+        let mut ways: Vec<Way> = Vec::with_capacity(alternatives.len());
+        for alt in alternatives {
+            let mut w = Way { cube: vec![MASK_ANY; cx.week.len()], at_least: Vec::new() };
+            for c in alt.as_array().ok_or("a way that is not a list of conditions")? {
+                if c.get("kind").and_then(Value::as_str) == Some("at_least") {
+                    let mut games = Vec::new();
+                    for g in c["games"].as_array().ok_or("an at-least condition without games")? {
+                        games.push((pos(g["game"].as_str().unwrap_or(""))?, mask_of_results(&g["results"])?));
+                    }
+                    w.at_least.push(AtLeast { min_half_wins: c["min_half_wins"].as_i64().ok_or("an at-least condition without a count")?, games });
+                } else {
+                    let v = pos(c["game"].as_str().unwrap_or(""))?;
+                    w.cube[v] &= mask_of_results(&c["results"])?;
+                    if w.cube[v] == 0 {
+                        return Err(format!("{name}: a way with no result left for a game"));
+                    }
+                }
+            }
+            ways.push(w);
+        }
+        report.ways += ways.len();
+
+        // 1. A counterexample inside a way.
+        let mut list_false = false;
+        for k in spread(ways.len(), opts.max_ways) {
+            let w = &ways[k];
+            report.ways_checked += 1;
+            let mut cubes: Vec<Vec<u8>> = Vec::new();
+            if w.at_least.is_empty() {
+                cubes.push(w.cube.clone());
+            } else {
+                // Settings of the at-least games that meet every count; each is a plain way inside this one. Those
+                // that only just meet a count are kept more often.
+                let mut tries = 0;
+                while cubes.len() < 24 && tries < 4_000 {
+                    tries += 1;
+                    let mut c = w.cube.clone();
+                    for al in &w.at_least {
+                        for &(v, _) in &al.games {
+                            let allowed: Vec<u8> = [MASK_HOME, MASK_AWAY, MASK_TIE].into_iter().filter(|b| (c[v] & b) != 0).collect();
+                            if allowed.len() > 1 {
+                                c[v] = allowed[rng.below(allowed.len() as u64) as usize];
+                            }
+                        }
+                    }
+                    if w.at_least.iter().all(|al| half_wins(al, &c) >= al.min_half_wins) {
+                        let slack: i64 = w.at_least.iter().map(|al| half_wins(al, &c) - al.min_half_wins).sum();
+                        if slack <= 1 || rng.below(4) == 0 {
+                            cubes.push(c);
+                        }
+                    }
+                }
+            }
+            for c in &cubes {
+                if let Some(found) = cx.counterexample(team, target, want_make, c, WAY_NODES) {
+                    list_false = true;
+                    report.false_ways += 1;
+                    report.findings.push(format!("FALSE {name} way {k}: {}", cx.show_completion(&found)));
+                    break;
+                }
+            }
+        }
+        report.false_lists += usize::from(list_false);
+
+        // 2. For a complete list: results just outside the ways, and random results, that look decided anyway.
+        if complete && !list_false {
+            let mut points: Vec<Vec<u8>> = Vec::new();
+            for w in &ways {
+                for v in 0..cx.week.len() {
+                    if w.cube[v] == MASK_ANY {
+                        continue;
+                    }
+                    for bit in [MASK_HOME, MASK_AWAY, MASK_TIE] {
+                        if (w.cube[v] & bit) == 0 {
+                            let mut pt = random_in(&w.cube, &mut rng);
+                            pt[v] = bit;
+                            points.push(pt);
+                        }
+                    }
+                }
+            }
+            for _ in 0..24 {
+                points.push(random_in(&vec![MASK_ANY; cx.week.len()], &mut rng));
+            }
+            points.retain(|pt| !ways.iter().any(|w| way_holds(w, pt)));
+            let mut list_suspects = 0;
+            for i in spread(points.len(), opts.max_probes) {
+                report.probes += 1;
+                if list_suspects < 3 && cx.looks_decided(team, target, want_make, &points[i]) {
+                    list_suspects += 1;
+                    report.findings.push(format!("SUSPECT {name}: outside every way, yet decided: {}", cx.show_week(&points[i])));
+                }
+            }
+            report.suspects += list_suspects;
+            report.suspect_lists += usize::from(list_suspects > 0);
+        }
+    }
+    Ok(report)
+}

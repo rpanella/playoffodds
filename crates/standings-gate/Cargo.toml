@@ -1,0 +1,15 @@
+[package]
+name = "standings-gate"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "gate"
+path = "src/main.rs"
+
+[dependencies]
+flate2 = "1.0"
+serde_json = "1.0"
+standings-clinch = { path = "../standings-clinch" }
+standings-core = { path = "../standings-core" }

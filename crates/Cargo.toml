@@ -4,6 +4,7 @@ members = [
     "standings-core",
     "standings-clinch",
     "standings-cli",
+    "standings-gate",
 ]
 
 [profile.release]
