@@ -112,60 +112,157 @@ fn draw(rng: &mut Rng, tie_one_in: u64) -> Outcome {
     }
 }
 
-fn one_list(season: &Season, list: &List, opts: &RowOptions, rng: &mut Rng, report: &mut RowReport) {
-    let idx = &season.idx;
-    let rules = season.rules;
-    let List { team, target, want_make, wins_out } = *list;
+/// A week question as the engine prepares it: the team's games after this week settled, every other game open.
+struct Question<'a> {
+    season: &'a Season,
+    list: &'a List,
+    base: SeasonState,
+    /// The games still open: the columns of the model.
+    open: Vec<usize>,
+    col_of_game: Vec<Option<usize>>,
+}
 
-    // As `SeasonCegarSolver::new` prepares a week question: the team's games after this week are won when a
-    // completion that makes the target is looked for (or the team wins out), and lost otherwise.
-    let mut in_week = vec![false; idx.game_ids.len()];
-    for &g in &season.week {
-        in_week[g] = true;
-    }
-    let win_own = want_make || wins_out;
-    let mut base = season.baseline.clone();
-    for &g in &idx.team_games[team] {
-        if base.result[g] == Outcome::Unplayed && !in_week[g] {
-            let won = if (idx.home[g] == team) == win_own { Outcome::HomeWin } else { Outcome::AwayWin };
-            base.apply(idx, g, won, None);
+impl<'a> Question<'a> {
+    fn new(season: &'a Season, list: &'a List) -> Self {
+        let idx = &season.idx;
+        // As `SeasonCegarSolver::new` prepares a week question: the team's games after this week are won when a
+        // completion that makes the target is looked for (or the team wins out), and lost otherwise.
+        let mut in_week = vec![false; idx.game_ids.len()];
+        for &g in &season.week {
+            in_week[g] = true;
         }
+        let win_own = list.want_make || list.wins_out;
+        let mut base = season.baseline.clone();
+        for &g in &idx.team_games[list.team] {
+            if base.result[g] == Outcome::Unplayed && !in_week[g] {
+                let won = if (idx.home[g] == list.team) == win_own { Outcome::HomeWin } else { Outcome::AwayWin };
+                base.apply(idx, g, won, None);
+            }
+        }
+        let open: Vec<usize> = (0..idx.game_ids.len()).filter(|&g| base.result[g] == Outcome::Unplayed).collect();
+        let mut col_of_game = vec![None; idx.game_ids.len()];
+        for (k, &g) in open.iter().enumerate() {
+            col_of_game[g] = Some(k);
+        }
+        Self { season, list, base, open, col_of_game }
     }
-    let open: Vec<usize> = (0..idx.game_ids.len()).filter(|&g| base.result[g] == Outcome::Unplayed).collect();
-    if open.is_empty() {
-        return;
-    }
-    let mut col_of_game = vec![None; idx.game_ids.len()];
-    for (k, &g) in open.iter().enumerate() {
-        col_of_game[g] = Some(k);
-    }
-    let own: Vec<usize> = (0..open.len()).filter(|&k| idx.home[open[k]] == team || idx.away[open[k]] == team).collect();
 
-    // Every open game is handed over as a game of the way, so a way pins the whole model. The rows do not depend on
-    // which games those are.
-    let build = |full: bool| -> HighsCegarBackend<'_> {
-        let cols: Vec<Option<usize>> = (0..open.len()).map(Some).collect();
+    /// The model. Every open game is handed over as a game of the way, so a way pins the whole model; the rows do
+    /// not depend on which games those are.
+    fn build(&self, full: bool) -> HighsCegarBackend<'a> {
+        let cols: Vec<Option<usize>> = (0..self.open.len()).map(Some).collect();
+        let List { team, target, want_make, .. } = *self.list;
         let mut model = HighsCegarBackend::new(
-            idx, &base, rules, team, target, want_make, false, open.clone(), col_of_game.clone(), open.clone(), cols, full,
+            &self.season.idx,
+            &self.base,
+            self.season.rules,
+            team,
+            target,
+            want_make,
+            false,
+            self.open.clone(),
+            self.col_of_game.clone(),
+            self.open.clone(),
+            cols,
+            full,
         )
         .expect("the HiGHS library did not load (set HIGHS_LIB_PATH)");
         model.set_verify_presolve_off(true);
         model
-    };
-    let state_of = |results: &[Outcome]| -> SeasonState {
-        let mut state = base.clone();
-        for (k, &g) in open.iter().enumerate() {
-            state.apply(idx, g, results[k], None);
+    }
+
+    fn models(&self) -> Vec<HighsCegarBackend<'a>> {
+        MODELS.iter().map(|&(full, _)| self.build(full)).collect()
+    }
+
+    /// The finished season when the open games end as `results` (one for each of `open`).
+    fn state_of(&self, results: &[Outcome]) -> SeasonState {
+        let mut state = self.base.clone();
+        for (k, &g) in self.open.iter().enumerate() {
+            state.apply(&self.season.idx, g, results[k], None);
         }
         state
-    };
-    let is_counterexample =
-        |results: &[Outcome]| verify_completion(idx, &state_of(results), rules, team, target, want_make, false, None);
-    let line = |model: &str, stage: &str, results: &[Outcome]| -> String {
-        let games: Vec<String> =
-            open.iter().zip(results).map(|(&g, &r)| format!("{}={}", idx.game_ids[g], letter_of(r))).collect();
-        format!("FAIL {} {model} {stage} {}", list.label(season), games.join(","))
-    };
+    }
+
+    fn is_counterexample(&self, results: &[Outcome]) -> bool {
+        let List { team, target, want_make, .. } = *self.list;
+        verify_completion(&self.season.idx, &self.state_of(results), self.season.rules, team, target, want_make, false, None)
+    }
+
+    fn line(&self, model: &str, stage: &str, results: &[Outcome]) -> String {
+        let games: Vec<String> = self
+            .open
+            .iter()
+            .zip(results)
+            .map(|(&g, &r)| format!("{}={}", self.season.idx.game_ids[g], letter_of(r)))
+            .collect();
+        format!("FAIL {} {model} {stage} {}", self.list.label(self.season), games.join(","))
+    }
+}
+
+/// Completions that are known counterexamples a model once excluded, put to the models again. One per line:
+/// `<team> <target> <clinch|eliminate> <game=result,...>`. The team's games after this week first get the result the
+/// engine settles them with; a completion that is no counterexample after that is counted as a sample only.
+pub fn replay(season: &Season, lines: &str) -> Result<RowReport, String> {
+    let idx = &season.idx;
+    let mut report = RowReport::default();
+    for text in lines.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let fields: Vec<&str> = text.split(' ').collect();
+        let [team, target, outcome, completion] = fields.as_slice() else {
+            return Err(format!("{}: a replay line is <team> <target> <outcome> <completion>", season.name));
+        };
+        let list = List {
+            team: *idx.team_index.get(*team).ok_or_else(|| format!("unknown team {team}"))?,
+            target: match *target {
+                "playoffs" => ClinchTarget::Playoffs,
+                "division" => ClinchTarget::Division,
+                "top_seed" => ClinchTarget::TopSeed,
+                other => return Err(format!("unknown target {other}")),
+            },
+            want_make: *outcome == "eliminate",
+            wins_out: false,
+        };
+        let q = Question::new(season, &list);
+        let all = crate::parse_results(idx, completion)?;
+        let results: Vec<Outcome> = q.open.iter().map(|&g| all[g]).collect();
+        if results.contains(&Outcome::Unplayed) {
+            return Err(format!("{}: a replay line leaves a game open", season.name));
+        }
+        report.samples += 1;
+        if !q.is_counterexample(&results) {
+            continue;
+        }
+        report.counterexamples += 1;
+        let cube: Vec<u8> = results.iter().map(|&r| mask_of(r)).collect();
+        for (model, &(_, name)) in q.models().iter_mut().zip(&MODELS) {
+            match model.solve_cube_capped(&cube, Some(MAX_CORRECTIONS), None) {
+                CegarAnswer::Sat { .. } => {}
+                CegarAnswer::Unsat { .. } => {
+                    report.excluded += 1;
+                    report.fail(q.line(name, "replay", &results));
+                }
+                CegarAnswer::Unknown => {
+                    report.undecided += 1;
+                    report.fail(q.line(name, "replay-undecided", &results));
+                }
+            }
+        }
+    }
+    Ok(report)
+}
+
+fn one_list(season: &Season, list: &List, opts: &RowOptions, rng: &mut Rng, report: &mut RowReport) {
+    let idx = &season.idx;
+    let List { team, wins_out, .. } = *list;
+    let q = Question::new(season, list);
+    if q.open.is_empty() {
+        return;
+    }
+    let open = &q.open;
+    let own: Vec<usize> = (0..open.len()).filter(|&k| idx.home[open[k]] == team || idx.away[open[k]] == team).collect();
+    let state_of = |results: &[Outcome]| q.state_of(results);
+    let is_counterexample = |results: &[Outcome]| q.is_counterexample(results);
+    let line = |model: &str, stage: &str, results: &[Outcome]| q.line(model, stage, results);
 
     report.lists += 1;
     let mut kept = 0;
@@ -197,7 +294,7 @@ fn one_list(season: &Season, list: &List, opts: &RowOptions, rng: &mut Rng, repo
                 report.counterexample_lines.push(format!("CX {} {}", list.label(season), games.join(",")));
             }
             let cube: Vec<u8> = results.iter().map(|&r| mask_of(r)).collect();
-            let models = plain.get_or_insert_with(|| MODELS.iter().map(|&(full, _)| build(full)).collect());
+            let models = plain.get_or_insert_with(|| q.models());
             for (model, &(_, name)) in models.iter_mut().zip(&MODELS) {
                 match model.solve_cube_capped(&cube, Some(MAX_CORRECTIONS), None) {
                     CegarAnswer::Sat { .. } => {}
@@ -242,7 +339,7 @@ fn one_list(season: &Season, list: &List, opts: &RowOptions, rng: &mut Rng, repo
                     break;
                 }
             }
-            let models = taught.get_or_insert_with(|| MODELS.iter().map(|&(full, _)| build(full)).collect());
+            let models = taught.get_or_insert_with(|| q.models());
             for (model, &(_, name)) in models.iter_mut().zip(&MODELS) {
                 match model.solve_cube_capped(&cube, Some(MAX_CORRECTIONS), None) {
                     CegarAnswer::Sat { witness_results, .. } => {

@@ -28,7 +28,7 @@ use std::process::{Command, Stdio};
 use serde_json::Value;
 use standings_gate::check::{CheckOptions, check_output};
 use standings_gate::lists::{ListReport, compare_lists, compare_statuses, load_expected};
-use standings_gate::rows::{RowOptions, RowReport, row_test};
+use standings_gate::rows::{RowOptions, RowReport, replay, row_test};
 use standings_gate::{data_dir, data_names, input_path, load_season, read_text};
 
 struct Args {
@@ -124,7 +124,20 @@ fn rows(args: &Args) -> Result<bool, String> {
                     if i >= names.len() {
                         break;
                     }
-                    let result = load_season(&names[i]).map(|season| row_test(&season, &opts));
+                    let result = load_season(&names[i]).and_then(|season| {
+                        let mut report = row_test(&season, &opts);
+                        // Counterexamples a model is known to have excluded on this week, put to it again.
+                        let known = data_dir().join("known-excluded").join(format!("{}.txt", season.name));
+                        if known.exists() {
+                            let again = replay(&season, &read_text(&known)?)?;
+                            report.samples += again.samples;
+                            report.counterexamples += again.counterexamples;
+                            report.excluded += again.excluded;
+                            report.undecided += again.undecided;
+                            report.fails.extend(again.fails);
+                        }
+                        Ok(report)
+                    });
                     done.lock().unwrap().push((i, result));
                 }
             });

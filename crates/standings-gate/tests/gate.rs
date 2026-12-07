@@ -7,7 +7,7 @@ use standings_clinch::{ClinchOptions, ScenarioOptions, compute_clinch, compute_s
 use standings_core::{ClinchTarget, Outcome, verify_completion};
 use standings_gate::check::{CheckOptions, check_output};
 use standings_gate::lists::{ListReport, compare_lists, compare_statuses, load_expected};
-use standings_gate::rows::{RowOptions, row_test};
+use standings_gate::rows::{RowOptions, replay, row_test};
 use standings_gate::{data_dir, data_names, input_path, load_season, mask_of, parse_results, read_input, read_text};
 
 fn false_lists() -> Vec<Value> {
@@ -97,6 +97,17 @@ fn the_row_test_flags_the_known_wrong_clauses() {
     }
     let clean = row_test(&load_season("division-unbreakable-three-clubs").unwrap(), &opts);
     assert!(clean.counterexamples > 0 && !clean.failed());
+
+    // Sixteen completions of real weeks that the `swp3c` clause excluded with every game open (16.2). With the team's
+    // later games settled as the engine settles them, all sixteen are still counterexamples and one is still excluded.
+    let mut counterexamples = 0;
+    for week in data_names("known-excluded", ".txt") {
+        let lines = read_text(&data_dir().join("known-excluded").join(format!("{week}.txt"))).unwrap();
+        let report = replay(&load_season(&week).unwrap(), &lines).unwrap();
+        counterexamples += report.counterexamples;
+        assert_eq!(report.excluded > 0, week == "2023w15", "{week}");
+    }
+    assert_eq!(counterexamples, 16);
 }
 
 /// The quick end of the gate's `weeks` command: two late weeks whose lists the engine finishes in a second.
