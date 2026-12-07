@@ -13,6 +13,10 @@
 //! compares its statuses and lists with the expected data; `--check` also puts each output through the checker.
 //! `--from DIR` reads `<week>.clinch.json` and `<week>.scenarios.json` from an earlier run kept with `--keep DIR`.
 //!
+//! The engine's solver runs in a helper under Python with the OR-tools version of `standings-clinch/requirements.txt`.
+//! Name that Python in `STANDINGS_PYTHON` unless `python3` or `python` on the path has it. Without it the row test
+//! reports every question as unanswered.
+//!
 //! The two tiers of the gate: `quick` is the row test on the small seasons and the quick weeks, then `weeks --check`
 //! on the quick weeks; `full` is the row test with learned rows on everything, then `weeks --check` on all 39 weeks.
 

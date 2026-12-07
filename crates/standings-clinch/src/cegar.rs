@@ -18,7 +18,7 @@ use standings_core::{
 };
 
 use crate::highs_cegar::HighsCegarBackend;
-use crate::highs_ffi::highs_available;
+use crate::cpsat::solver_available;
 use crate::implicants::{MASK_ANY, MASK_AWAY, MASK_HOME, MASK_TIE};
 use crate::milp_oneshot::{OneshotAnswer, OneshotPhase, solve_oneshot_explore, solve_oneshot_milp};
 use crate::points_bnb::{
@@ -2562,7 +2562,7 @@ impl<'a> SeasonCegarSolver<'a> {
         if !self.allow_highs {
             return false;
         }
-        if self.linear_highs.is_none() && highs_available() {
+        if self.linear_highs.is_none() && solver_available() {
             self.linear_highs = HighsCegarBackend::new(
                 self.idx,
                 &self.base,
@@ -2585,7 +2585,7 @@ impl<'a> SeasonCegarSolver<'a> {
         if !self.allow_highs {
             return false;
         }
-        if self.highs.is_none() && highs_available() {
+        if self.highs.is_none() && solver_available() {
             self.highs = HighsCegarBackend::new(
                 self.idx,
                 &self.base,
@@ -2816,7 +2816,7 @@ impl<'a> SeasonCegarSolver<'a> {
         //   1c. One-shot compact necessary-condition MIP (`OneshotPhase::Base`, `presolve = on & off`, ~5-30ms)
         //   1d. Status-first network-flow search (`D80`, `40,000` cond + `8,000` uncond, `by_solver = false`)
         //   1e. One-shot SOV necessary-condition MIP (`OneshotPhase::Sov`, `presolve = on & off`, ~20-80ms)
-        let can_escalate = self.allow_highs && highs_available();
+        let can_escalate = self.allow_highs && solver_available();
         if !self.all_ties && !self.force_highs {
             if !can_escalate {
                 let is_pt = !cube.contains(&MASK_ANY);
@@ -3749,7 +3749,7 @@ impl<'a> SeasonCegarSolver<'a> {
     /// skips `Stage 3a.5` (`2,500ms` pumpkin) and bounds `Stage 1b` + `Stage 3a/3b` tightly so a
     /// condition that is hard to drop never starves remaining cubes!
     pub fn solve_cube_widen(&mut self, cube: &[u8], timeout: Option<Duration>) -> CegarAnswer {
-        if self.pumpkin_globally_unsat && !self.force_highs && !(self.allow_highs && highs_available()) {
+        if self.pumpkin_globally_unsat && !self.force_highs && !(self.allow_highs && solver_available()) {
             return CegarAnswer::Unsat {
                 core_cube: vec![MASK_ANY; self.week_games.len()],
                 cegar_cuts: 0,
@@ -3782,7 +3782,7 @@ impl<'a> SeasonCegarSolver<'a> {
         self.last_unsat_confirmed = false;
         self.last_unverified_witness = None;
 
-        let can_escalate = self.allow_highs && highs_available();
+        let can_escalate = self.allow_highs && solver_available();
         if !self.all_ties && !self.force_highs {
             if let Some((false, _)) = points_branch_and_bound(
                 self.idx,
@@ -4262,7 +4262,7 @@ impl<'a> SeasonCegarSolver<'a> {
             // Try status-first network-flow proof (`by_solver = false`, works on 2-bit merged prime implicants!)
             let sov_seen = self.highs.is_some() || self.ever_used_sov_mip;
             let late_season = self.open_games.len() <= 50;
-            let st_cap = if self.allow_highs && highs_available() {
+            let st_cap = if self.allow_highs && solver_available() {
                 if sov_seen && late_season {
                     Duration::from_millis(5)
                 } else if sov_seen {
@@ -4394,7 +4394,7 @@ impl<'a> SeasonCegarSolver<'a> {
             });
 
             if self.allow_highs
-                && highs_available()
+                && solver_available()
                 && self.want_make
                 && self.target == ClinchTarget::TopSeed
                 && sov_seen
@@ -4545,7 +4545,7 @@ impl<'a> SeasonCegarSolver<'a> {
                 }
             }
 
-            if self.allow_highs && highs_available() && !(self.want_make && sov_seen && late_season) {
+            if self.allow_highs && solver_available() && !(self.want_make && sov_seen && late_season) {
                 let two_cnt = cube
                     .iter()
                     .filter(|&&m| (m & MASK_ANY).count_ones() == 2)
@@ -4719,12 +4719,12 @@ impl<'a> SeasonCegarSolver<'a> {
             }
 
             if !sov_seen {
-                let comb_cap = if self.allow_highs && highs_available() {
+                let comb_cap = if self.allow_highs && solver_available() {
                     Duration::from_millis(250)
                 } else {
                     Duration::from_millis(1_500)
                 };
-                let comb_nodes = if self.allow_highs && highs_available() {
+                let comb_nodes = if self.allow_highs && solver_available() {
                     32_000
                 } else {
                     250_000
@@ -4790,7 +4790,7 @@ impl<'a> SeasonCegarSolver<'a> {
             }
         }
 
-        if !highs_available() {
+        if !solver_available() {
             if sov_constraint.is_none() {
                 let pos = if let Some(p) = shared_clean.iter().position(|(k, _)| *k == own_key) {
                     p
@@ -5345,7 +5345,7 @@ impl<'a> SeasonCegarSolver<'a> {
             }
             if let Some(cut_cap) = cut_cap_opt
                 && self.allow_highs
-                && highs_available()
+                && solver_available()
                 && cuts_here >= cut_cap
             {
                 self.pumpkin_timeouts += 1;

@@ -18,7 +18,8 @@ use standings_core::{
     StepNeeds, verify_completion,
 };
 
-use crate::highs_ffi::{HighsModel, HighsSolveResult, MipExpr, highs_available};
+use crate::cpsat::solver_available;
+use crate::model::{IntModel, MipExpr, SolveResult};
 use crate::implicants::{MASK_ANY, MASK_AWAY, MASK_HOME, MASK_TIE, allowed_count};
 use crate::points_bnb::{ExactSearchOutcome, points_branch_and_bound_with_status};
 
@@ -1491,7 +1492,7 @@ impl<'a> StatusCtx<'a> {
         if !self.allow_leaf_solver
             || self.leaf_solver_calls >= 128
             || self.leaf_solver_misses >= 16
-            || !highs_available()
+            || !solver_available()
         {
             return RealiseResult::Unknown;
         }
@@ -1517,9 +1518,7 @@ impl<'a> StatusCtx<'a> {
         self.leaf_solver_calls += 1;
         let solve_secs = rem_secs.clamp(0.02, 0.5).min(rem_secs);
 
-        let Some(mut model) = HighsModel::new() else {
-            return RealiseResult::Unknown;
-        };
+        let mut model = IntModel::new();
         model.verify_presolve_off = true;
         model.verify_grace_secs = (rem_secs - 0.02).clamp(0.0, 0.5);
 
@@ -1578,18 +1577,18 @@ impl<'a> StatusCtx<'a> {
         }
 
         let mut sol_buf = Vec::new();
-        match model.solve(solve_secs, &mut sol_buf) {
-            HighsSolveResult::Infeasible => {
+        match model.solve_timed(solve_secs, &mut sol_buf) {
+            SolveResult::Infeasible => {
                 self.leaf_by_solver = true;
                 RealiseResult::Impossible
             }
-            HighsSolveResult::Feasible => {
+            SolveResult::Feasible => {
                 if !judge_it {
                     return RealiseResult::Unknown;
                 }
                 let mut x = Vec::with_capacity(self.f_count);
                 for &col in &cols {
-                    let v = sol_buf[col as usize].round() as i64;
+                    let v = sol_buf[col as usize];
                     if !(0..=2).contains(&v) {
                         return RealiseResult::Unknown;
                     }
@@ -1631,7 +1630,7 @@ impl<'a> StatusCtx<'a> {
                     RealiseResult::Unknown
                 }
             }
-            HighsSolveResult::Unknown => {
+            SolveResult::Unknown => {
                 self.leaf_solver_misses += 1;
                 RealiseResult::Unknown
             }

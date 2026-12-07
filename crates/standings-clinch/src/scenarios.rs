@@ -26,7 +26,8 @@ use standings_core::{
 
 use crate::cegar::{CegarAnswer, SeasonCegarSolver, mask_to_predicate};
 use crate::earlier::{CarriedWay, EarlierReport, EarlierScenarios, earlier_ways};
-use crate::highs_ffi::{HardDeadlineGuard, highs_available};
+use crate::cpsat::solver_available;
+use crate::model::HardDeadlineGuard;
 use crate::implicants::{
     Cube, MASK_ANY, MASK_AWAY, MASK_HOME, MASK_TIE, allowed_count, covers, games_set,
     irredundant_bounded, prime_implicants_bounded,
@@ -565,7 +566,7 @@ pub fn compute_clinch(
         as_of: input.as_of.clone(),
         targets,
         statuses,
-        solver: highs_available(),
+        solver: solver_available(),
         runtime_ms: started.elapsed().as_millis() as u64,
     })
 }
@@ -1164,7 +1165,7 @@ pub fn compute_scenarios(
         games: week_games.iter().map(|&g| idx.game_ids[g].clone()).collect(),
         carried: carried.iter().map(|&g| idx.game_ids[g].clone()).collect(),
         scenarios: scenarios_out,
-        solver: highs_available(),
+        solver: solver_available(),
         earlier: earlier_res.map(|er| er.reports),
         runtime_ms: started.elapsed().as_millis() as u64,
     })

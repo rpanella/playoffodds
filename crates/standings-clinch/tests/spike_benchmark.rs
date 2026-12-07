@@ -1128,10 +1128,10 @@ fn bench_2025_nyj_sov_and_d85_cases() {
             g.away_score = None;
         }
     }
-    let ver = standings_clinch::highs_version();
-    eprintln!("highs_available = {}, highs_version = {:?}", standings_clinch::highs_available(), ver);
-    assert!(standings_clinch::highs_available(), "HiGHS DLL must load!");
-    assert_eq!(ver, Some("1.16.0"), "HiGHS must be pinned to 1.16.0!");
+    let ver = standings_clinch::solver_version();
+    eprintln!("solver_available = {}, solver_version = {:?}", standings_clinch::solver_available(), ver);
+    assert!(standings_clinch::solver_available(), "the CP-SAT helper must start (STANDINGS_PYTHON)");
+    assert_eq!(ver, Some(standings_clinch::cpsat::ORTOOLS_VERSION));
     let t_nyj = Instant::now();
     let out_nyj = compute_scenarios(
         &full_2025,

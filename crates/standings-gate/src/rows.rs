@@ -168,7 +168,7 @@ impl<'a> Question<'a> {
             cols,
             full,
         )
-        .expect("the HiGHS library did not load (set HIGHS_LIB_PATH)");
+        .expect("the model of a list with open games");
         model.set_verify_presolve_off(true);
         if wrong_row {
             model.add_wrong_row_for_test(0);

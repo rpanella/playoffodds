@@ -9,7 +9,7 @@ use standings_core::{
 };
 
 use crate::cegar::CegarAnswer;
-use crate::highs_ffi::{HighsModel, HighsSolveResult, MipExpr, gcd_i64};
+use crate::model::{IntModel, MipExpr, SolveResult, gcd_i64};
 use crate::implicants::{MASK_ANY, MASK_AWAY, MASK_HOME, MASK_TIE};
 
 struct DeferredMccormickSov {
@@ -59,7 +59,7 @@ pub struct HighsCegarBackend<'a> {
     week_games: Vec<usize>,
     week_col: Vec<Option<usize>>,
 
-    model: HighsModel,
+    model: IntModel,
     /// Per open game `k`: `(wh, wt, wha)` binary columns where `wha == wh + wt` (`p_home = wh + wha = 2*wh + wt`).
     wh_cols: Vec<i32>,
     wt_cols: Vec<i32>,
@@ -99,12 +99,9 @@ pub struct HighsCegarBackend<'a> {
     wc_miss_dw_cols: [Option<i32>; MAX_TEAMS],
     /// Per-cube gate (`1` = relaxed, `0` = active) on flushed McCormick SOV clauses so non-SOV cubes strip them in presolve.
     sov_gate_col: i32,
-    initial_obj: MipExpr,
-    initial_minimize: bool,
-    obj_cleared: bool,
     enable_mccormick: bool,
     pub used_sov: bool,
-    sol_buf: Vec<f64>,
+    sol_buf: Vec<i64>,
     pub total_cuts_added: usize,
 }
 
@@ -124,7 +121,7 @@ impl<'a> HighsCegarBackend<'a> {
         week_col: Vec<Option<usize>>,
         enable_mccormick: bool,
     ) -> Option<Self> {
-        let mut model = HighsModel::new()?;
+        let mut model = IntModel::new();
         let num_open = open_games.len();
         let mut wh_cols = Vec::with_capacity(num_open);
         let mut wt_cols = Vec::with_capacity(num_open);
@@ -216,9 +213,6 @@ impl<'a> HighsCegarBackend<'a> {
             top_dw_ceq_cols: [None; MAX_TEAMS],
             wc_miss_dw_cols: [None; MAX_TEAMS],
             sov_gate_col,
-            initial_obj: MipExpr::constant(0),
-            initial_minimize: true,
-            obj_cleared: false,
             enable_mccormick,
             used_sov: false,
             sol_buf: Vec::new(),
@@ -824,16 +818,13 @@ impl<'a> HighsCegarBackend<'a> {
                     }
                 }
             }
-            self.initial_minimize = true;
         } else {
             for &i in &rivals {
                 obj.add_term(self.gt_cols[i].unwrap(), 100);
                 obj.add_scaled(&self.conf_exprs[i], 1);
             }
-            self.initial_minimize = false;
         }
-        self.initial_obj = obj.clone();
-        self.model.set_objective(&obj, self.initial_minimize);
+        self.model.set_objective(&obj, self.want_make);
     }
 
     fn post_top_seed_make_dominance(&mut self, rivals: &[usize], own_div: usize) {
@@ -2360,11 +2351,6 @@ impl<'a> HighsCegarBackend<'a> {
         }
 
         self.apply_cube_bounds(cube);
-        if self.obj_cleared {
-            self.model
-                .set_objective(&self.initial_obj, self.initial_minimize);
-            self.obj_cleared = false;
-        }
 
         let started = Instant::now();
         let prev_grace = self.model.verify_grace_secs;
@@ -2402,11 +2388,17 @@ impl<'a> HighsCegarBackend<'a> {
                         && self.model.col_in_rows[wt as usize] <= 1
                         && self.model.col_in_rows[wha as usize] <= 1
                     {
-                        let bh = self.model.temp_bounds[wh as usize];
-                        let bt = self.model.temp_bounds[wt as usize];
-                        let bha = self.model.temp_bounds[wha as usize];
+                        let bh = self.model.solve_bounds(wh);
+                        let bt = self.model.solve_bounds(wt);
+                        let bha = self.model.solve_bounds(wha);
                         if bh.0 != bh.1 || bt.0 != bt.1 || bha.0 != bha.1 {
-                            pinned_k.push((k, bh, bt, bha));
+                            // Put back after the solve: the bounds that were asked for.
+                            pinned_k.push((
+                                k,
+                                self.model.temp_col_bounds(wh),
+                                self.model.temp_col_bounds(wt),
+                                self.model.temp_col_bounds(wha),
+                            ));
                             let (vh, vt, vha) = if bh.1 >= 1 && bt.0 <= 0 && bha.1 >= 1 {
                                 (1, 0, 1)
                             } else if bh.0 <= 0 && bt.0 <= 0 && bha.0 <= 0 {
@@ -2421,7 +2413,7 @@ impl<'a> HighsCegarBackend<'a> {
                     }
                 }
             }
-            let res = self.model.solve(rem_secs, &mut self.sol_buf);
+            let res = self.model.solve_timed(rem_secs, &mut self.sol_buf);
             for (k, bh, bt, bha) in pinned_k {
                 self.model
                     .set_temp_col_bounds(self.wh_cols[k], bh.0, bh.1);
@@ -2431,7 +2423,7 @@ impl<'a> HighsCegarBackend<'a> {
                     .set_temp_col_bounds(self.wha_cols[k], bha.0, bha.1);
             }
             match res {
-                HighsSolveResult::Infeasible => {
+                SolveResult::Infeasible => {
                     let mut core_cube = cube.to_vec();
                     for (v, &opt_k) in self.week_col.iter().enumerate() {
                         match opt_k {
@@ -2455,12 +2447,12 @@ impl<'a> HighsCegarBackend<'a> {
                         cegar_cuts: cuts_here,
                     };
                 }
-                HighsSolveResult::Unknown => break CegarAnswer::Unknown,
-                HighsSolveResult::Feasible => {
+                SolveResult::Unknown => break CegarAnswer::Unknown,
+                SolveResult::Feasible => {
                     self.scratch.copy_from(&self.base);
                     for (k, &g) in self.open_games.iter().enumerate() {
-                        let wh = self.sol_buf[self.wh_cols[k] as usize].round() as i32;
-                        let wt = self.sol_buf[self.wt_cols[k] as usize].round() as i32;
+                        let wh = self.sol_buf[self.wh_cols[k] as usize] as i32;
+                        let wt = self.sol_buf[self.wt_cols[k] as usize] as i32;
                         let hp = (2 * wh + wt).clamp(0, 2);
                         vals[k] = hp;
                         self.scratch
@@ -3088,7 +3080,7 @@ impl<'a> HighsCegarBackend<'a> {
             for c_win in check_set.iter() {
                 if c_win != self.team
                     && let Some(dw_c) = self.top_dw_cols[c_win]
-                    && self.sol_buf[dw_c as usize].round() as i32 == 0
+                    && self.sol_buf[dw_c as usize] == 0
                 {
                     spoofed_div = Some((self.idx.div_of[c_win], dw_c));
                     break;
@@ -3118,7 +3110,7 @@ impl<'a> HighsCegarBackend<'a> {
                             None,
                         )
                 }) && let Some(dw_c) = self.wc_miss_dw_cols[c_win]
-                    && self.sol_buf[dw_c as usize].round() as i32 == 0
+                    && self.sol_buf[dw_c as usize] == 0
                 {
                     spoofed_div = Some((d, dw_c));
                     break;

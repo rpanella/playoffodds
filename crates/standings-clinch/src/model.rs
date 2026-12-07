@@ -1,0 +1,619 @@
+//! The solver's model in exact integers: integer columns, each with a domain, and linear rows with integer
+//! coefficients. Building it needs no solver; a solve hands it to the CP-SAT helper (`cpsat.rs`).
+//!
+//! Every number is an `i64`. Sums and products are formed in `i128` and checked when they are narrowed, so a model
+//! too large for the solver stops the run instead of wrapping around.
+
+use std::cell::Cell;
+use std::time::Instant;
+
+use crate::cpsat;
+
+/// A sum or product that left the range of the model's numbers. The models here stay far below it (their largest
+/// coefficients are in the thousands), so this is a fault in the code that builds the model, not a case to handle.
+#[track_caller]
+fn narrow(v: i128) -> i64 {
+    i64::try_from(v).expect("a number of the solver's model does not fit in 64 bits")
+}
+
+fn wide(a: i64, b: i64) -> i128 {
+    i128::from(a) * i128::from(b)
+}
+
+/// An integer linear expression over the model's columns: `constant + sum coeff_j * col_j`.
+#[derive(Debug, Clone)]
+pub struct MipExpr {
+    pub constant: i64,
+    /// Sorted by column, without zero coefficients.
+    pub terms: Vec<(i32, i64)>,
+}
+
+impl MipExpr {
+    pub fn constant(c: i64) -> Self {
+        Self { constant: c, terms: Vec::new() }
+    }
+
+    pub fn var(col: i32, coeff: i64) -> Self {
+        if coeff == 0 { Self::constant(0) } else { Self { constant: 0, terms: vec![(col, coeff)] } }
+    }
+
+    pub fn add_constant(&mut self, c: i64) {
+        self.constant = narrow(i128::from(self.constant) + i128::from(c));
+    }
+
+    pub fn add_term(&mut self, col: i32, coeff: i64) {
+        if coeff == 0 {
+            return;
+        }
+        match self.terms.binary_search_by_key(&col, |&(k, _)| k) {
+            Ok(pos) => {
+                self.terms[pos].1 = narrow(i128::from(self.terms[pos].1) + i128::from(coeff));
+                if self.terms[pos].1 == 0 {
+                    self.terms.remove(pos);
+                }
+            }
+            Err(pos) => self.terms.insert(pos, (col, coeff)),
+        }
+    }
+
+    pub fn add_scaled(&mut self, other: &Self, scale: i64) {
+        if scale == 0 {
+            return;
+        }
+        self.constant = narrow(i128::from(self.constant) + wide(other.constant, scale));
+        if other.terms.is_empty() {
+            return;
+        }
+        let mut merged = Vec::with_capacity(self.terms.len() + other.terms.len());
+        let (mut i, mut j) = (0, 0);
+        while i < self.terms.len() || j < other.terms.len() {
+            let ka = self.terms.get(i).map_or(i32::MAX, |t| t.0);
+            let kb = other.terms.get(j).map_or(i32::MAX, |t| t.0);
+            let mut v = 0i128;
+            if ka <= kb {
+                v += i128::from(self.terms[i].1);
+                i += 1;
+            }
+            if kb <= ka {
+                v += wide(other.terms[j].1, scale);
+                j += 1;
+            }
+            if v != 0 {
+                merged.push((ka.min(kb), narrow(v)));
+            }
+        }
+        self.terms = merged;
+    }
+
+    /// `a * scale_a - b * scale_b`, with the common factor of the two scales taken out.
+    pub fn cross_diff(a: &Self, scale_a: i64, b: &Self, scale_b: i64) -> Self {
+        let g = gcd_i64(scale_a.abs(), scale_b.abs()).max(1);
+        let mut out = Self::constant(0);
+        out.add_scaled(a, scale_a / g);
+        out.add_scaled(b, -(scale_b / g));
+        out
+    }
+
+    pub fn negated(&self) -> Self {
+        Self {
+            constant: narrow(-i128::from(self.constant)),
+            terms: self.terms.iter().map(|&(k, c)| (k, narrow(-i128::from(c)))).collect(),
+        }
+    }
+
+    /// The least and the greatest value the expression can take when every column stays inside `col_bounds`.
+    pub fn bounds(&self, col_bounds: &[(i64, i64)]) -> (i64, i64) {
+        let (lo, hi) = terms_range(&self.terms, col_bounds);
+        (narrow(lo + i128::from(self.constant)), narrow(hi + i128::from(self.constant)))
+    }
+}
+
+fn terms_range(terms: &[(i32, i64)], col_bounds: &[(i64, i64)]) -> (i128, i128) {
+    let (mut lo, mut hi) = (0i128, 0i128);
+    let too_large = "a sum of the solver's model does not fit in 128 bits";
+    for &(col, coeff) in terms {
+        let (vl, vu) = col_bounds[col as usize];
+        let (a, b) = (wide(coeff, vl), wide(coeff, vu));
+        lo = lo.checked_add(a.min(b)).expect(too_large);
+        hi = hi.checked_add(a.max(b)).expect(too_large);
+    }
+    (lo, hi)
+}
+
+pub fn gcd_i64(mut x: i64, mut y: i64) -> i64 {
+    while y != 0 {
+        let t = x % y;
+        x = y;
+        y = t;
+    }
+    x.abs()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SolveResult {
+    Feasible,
+    Infeasible,
+    /// The solve ran out of its limit.
+    Unknown,
+}
+
+/// What one solve may use. `effort` is CP-SAT's deterministic time, a count of work that does not depend on the
+/// machine or its load; `seconds` is a clock, and only the paths that still run on clocks pass it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SolveLimits {
+    pub effort: Option<f64>,
+    pub seconds: Option<f64>,
+}
+
+/// A row `lo <= sum coeff_j * col_j <= hi`. Both sides are finite: a side the caller left open is the least or the
+/// greatest value the sum can take.
+pub(crate) struct Row {
+    pub lo: i64,
+    pub hi: i64,
+    pub terms: Vec<(i32, i64)>,
+}
+
+pub struct IntModel {
+    /// The domain of each column. It only ever narrows: the rows built so far (their big-M constants and their open
+    /// sides) rely on the domains they were built with.
+    pub col_int_bounds: Vec<(i64, i64)>,
+    /// The bounds asked for each column for the next solves, used to pin the games of a way and to switch gated rows
+    /// on and off. A solve uses their intersection with the column's domain.
+    temp_bounds: Vec<(i64, i64)>,
+    /// The number of rows each column appears in.
+    pub col_in_rows: Vec<u32>,
+    rows: Vec<Row>,
+    /// Columns with a preferred end of their bounds (`true`: the low end), given to the solver as a hint for its
+    /// first solution. It steers which solution is found, never whether one exists.
+    preferred: Vec<(i32, bool)>,
+    /// A row that no assignment satisfies, or a column whose domain is empty.
+    infeasible: bool,
+    /// Scratch for a solve: each column's bounds for that solve.
+    effective: Vec<(i64, i64)>,
+    remote: cpsat::Remote,
+    /// CP-SAT's deterministic time used by this model's solves so far.
+    pub effort_used: f64,
+    /// `solve_timed` only: an "infeasible" counts when a second solve without presolve says the same.
+    pub verify_presolve_off: bool,
+    /// `solve_timed` only: seconds the second solve gets at least.
+    pub verify_grace_secs: f64,
+    /// `solve_timed` only.
+    pub hard_deadline: Option<Instant>,
+}
+
+impl Default for IntModel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl IntModel {
+    pub fn new() -> Self {
+        Self {
+            col_int_bounds: Vec::with_capacity(256),
+            temp_bounds: Vec::with_capacity(256),
+            col_in_rows: Vec::with_capacity(256),
+            rows: Vec::with_capacity(256),
+            preferred: Vec::new(),
+            infeasible: false,
+            effective: Vec::new(),
+            remote: cpsat::Remote::default(),
+            effort_used: 0.0,
+            verify_presolve_off: false,
+            verify_grace_secs: 0.0,
+            hard_deadline: None,
+        }
+    }
+
+    pub fn add_binary_var(&mut self) -> i32 {
+        self.add_int_var(0, 1)
+    }
+
+    pub fn add_int_var(&mut self, lb: i64, ub: i64) -> i32 {
+        let col = i32::try_from(self.col_int_bounds.len()).expect("too many columns");
+        if lb > ub {
+            self.infeasible = true;
+        }
+        self.col_int_bounds.push((lb, ub));
+        self.temp_bounds.push((lb, ub));
+        self.col_in_rows.push(0);
+        col
+    }
+
+    /// Narrows the column's domain to its part inside `lb..=ub`. A domain can never widen again; when nothing is
+    /// left of it, the model has no solution.
+    pub fn set_col_bounds(&mut self, col: i32, lb: i64, ub: i64) {
+        let (old_lb, old_ub) = self.col_int_bounds[col as usize];
+        let (lb, ub) = (lb.max(old_lb), ub.min(old_ub));
+        if lb > ub {
+            self.infeasible = true;
+            return;
+        }
+        self.col_int_bounds[col as usize] = (lb, ub);
+    }
+
+    /// Sets the column's bounds for the next solves and leaves its domain alone.
+    pub fn set_temp_col_bounds(&mut self, col: i32, lb: i64, ub: i64) {
+        self.temp_bounds[col as usize] = (lb, ub);
+    }
+
+    /// The bounds asked for the column for the next solves.
+    pub fn temp_col_bounds(&self, col: i32) -> (i64, i64) {
+        self.temp_bounds[col as usize]
+    }
+
+    /// The bounds the next solve uses for the column: what was asked for it, inside its domain. They are empty
+    /// (`lo > hi`) when the two do not meet, and the solve is then infeasible.
+    pub fn solve_bounds(&self, col: i32) -> (i64, i64) {
+        let ((dl, du), (tl, tu)) = (self.col_int_bounds[col as usize], self.temp_bounds[col as usize]);
+        (dl.max(tl), du.min(tu))
+    }
+
+    /// Asks the solver to look first where `expr` is small (`minimize`) or large.
+    pub fn set_objective(&mut self, expr: &MipExpr, minimize: bool) {
+        self.preferred.clear();
+        self.preferred.extend(expr.terms.iter().map(|&(col, coeff)| (col, (coeff > 0) == minimize)));
+    }
+
+    fn add_row(&mut self, lo: Option<i64>, hi: Option<i64>, expr: &MipExpr) {
+        let (least, most) = terms_range(&expr.terms, &self.col_int_bounds);
+        let lo = lo.map_or(least, |v| i128::from(v) - i128::from(expr.constant)).max(least);
+        let hi = hi.map_or(most, |v| i128::from(v) - i128::from(expr.constant)).min(most);
+        if lo > hi {
+            self.infeasible = true;
+            return;
+        }
+        if expr.terms.is_empty() || (lo == least && hi == most) {
+            return;
+        }
+        for &(col, _) in &expr.terms {
+            self.col_in_rows[col as usize] += 1;
+        }
+        self.rows.push(Row { lo: narrow(lo), hi: narrow(hi), terms: expr.terms.clone() });
+    }
+
+    /// Adds `expr >= rhs`.
+    pub fn add_ge(&mut self, expr: &MipExpr, rhs: i64) {
+        self.add_row(Some(rhs), None, expr);
+    }
+
+    /// Adds `expr <= rhs`.
+    pub fn add_le(&mut self, expr: &MipExpr, rhs: i64) {
+        self.add_row(None, Some(rhs), expr);
+    }
+
+    /// Adds `expr == rhs`.
+    pub fn add_eq(&mut self, expr: &MipExpr, rhs: i64) {
+        self.add_row(Some(rhs), Some(rhs), expr);
+    }
+
+    /// `bin == 1 => expr >= rhs` (with `negated`: `bin == 0 => expr >= rhs`).
+    pub fn add_indicator_ge(&mut self, bin_col: i32, negated: bool, expr: &MipExpr, rhs: i64) {
+        let (min_val, _) = expr.bounds(&self.col_int_bounds);
+        if min_val >= rhs {
+            return;
+        }
+        let m = narrow(i128::from(rhs) - i128::from(min_val));
+        let mut row = expr.clone();
+        if !negated {
+            row.add_term(bin_col, -m);
+            self.add_ge(&row, min_val);
+        } else {
+            row.add_term(bin_col, m);
+            self.add_ge(&row, rhs);
+        }
+    }
+
+    /// `bin == 1 => expr <= rhs` (with `negated`: `bin == 0 => expr <= rhs`).
+    pub fn add_indicator_le(&mut self, bin_col: i32, negated: bool, expr: &MipExpr, rhs: i64) {
+        let (_, max_val) = expr.bounds(&self.col_int_bounds);
+        if max_val <= rhs {
+            return;
+        }
+        let m = narrow(i128::from(max_val) - i128::from(rhs));
+        let mut row = expr.clone();
+        if !negated {
+            row.add_term(bin_col, m);
+            self.add_le(&row, max_val);
+        } else {
+            row.add_term(bin_col, -m);
+            self.add_le(&row, rhs);
+        }
+    }
+
+    /// A new binary column `b` with `b == 1 <=> expr >= rhs`.
+    pub fn reify_ge(&mut self, expr: &MipExpr, rhs: i64) -> i32 {
+        let (lo, hi) = expr.bounds(&self.col_int_bounds);
+        let b = self.add_binary_var();
+        if lo >= rhs {
+            self.set_col_bounds(b, 1, 1);
+            return b;
+        }
+        if hi < rhs {
+            self.set_col_bounds(b, 0, 0);
+            return b;
+        }
+        self.add_indicator_ge(b, false, expr, rhs);
+        self.add_indicator_le(b, true, expr, rhs - 1);
+        b
+    }
+
+    /// The product `bin * expr` as a linear expression: `lo * bin + w`, with a new column `w = bin * (expr - lo)`.
+    pub fn add_mccormick_product(&mut self, bin_col: i32, expr: &MipExpr) -> MipExpr {
+        let (lo, hi) = expr.bounds(&self.col_int_bounds);
+        if lo == hi {
+            return MipExpr::var(bin_col, lo);
+        }
+        let span = narrow(i128::from(hi) - i128::from(lo));
+        let w = self.add_int_var(0, span);
+        // w <= span * bin
+        let mut r1 = MipExpr::var(w, 1);
+        r1.add_term(bin_col, -span);
+        self.add_le(&r1, 0);
+        // w <= expr - lo
+        let mut r2 = MipExpr::var(w, 1);
+        r2.add_scaled(expr, -1);
+        self.add_le(&r2, narrow(-i128::from(lo)));
+        // w >= (expr - lo) - span * (1 - bin)
+        let mut r3 = MipExpr::var(w, 1);
+        r3.add_scaled(expr, -1);
+        r3.add_term(bin_col, -span);
+        self.add_ge(&r3, narrow(-i128::from(hi)));
+
+        let mut out = MipExpr::var(w, 1);
+        out.add_term(bin_col, lo);
+        out
+    }
+
+    /// A clause over literals `(col, positive)`: at least one of them holds.
+    pub fn add_clause(&mut self, lits: &[(i32, bool)]) {
+        let mut expr = MipExpr::constant(0);
+        for &(col, pos) in lits {
+            if pos {
+                expr.add_term(col, 1);
+            } else {
+                expr.add_constant(1);
+                expr.add_term(col, -1);
+            }
+        }
+        self.add_ge(&expr, 1);
+    }
+
+    /// One solve under the bounds set for it. On `Feasible`, `out` holds a value for every column.
+    pub fn solve(&mut self, limits: SolveLimits, presolve: bool, out: &mut Vec<i64>) -> SolveResult {
+        if self.infeasible {
+            return SolveResult::Infeasible;
+        }
+        self.effective.clear();
+        for col in 0..self.col_int_bounds.len() {
+            let (lo, hi) = self.solve_bounds(col as i32);
+            if lo > hi {
+                return SolveResult::Infeasible;
+            }
+            self.effective.push((lo, hi));
+        }
+        let (result, effort) =
+            cpsat::solve(&mut self.remote, &self.rows, &self.effective, &self.preferred, limits, presolve, out);
+        self.effort_used += effort;
+        result
+    }
+
+    /// A solve under a clock, as the paths that still run on clocks ask for it. With `verify_presolve_off`, an
+    /// "infeasible" is returned only when a second solve without presolve says the same.
+    pub fn solve_timed(&mut self, time_limit_secs: f64, out: &mut Vec<i64>) -> SolveResult {
+        // A thread's first solve starts its helper; that is kept out of the solve's own limit.
+        cpsat::start_helper();
+        let started = Instant::now();
+        let hard = match (self.hard_deadline, thread_hard_deadline()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        // What is left of `want` seconds before the deadline, if it is worth a solve.
+        let left = |want: f64, least: f64| -> Option<f64> {
+            let secs = hard.map_or(want, |h| want.min(h.saturating_duration_since(Instant::now()).as_secs_f64()));
+            (secs >= least).then_some(secs)
+        };
+        let Some(first) = left(time_limit_secs.max(0.005), 0.005) else {
+            return SolveResult::Unknown;
+        };
+        let limits = |seconds: f64| SolveLimits { effort: None, seconds: Some(seconds) };
+        let result = self.solve(limits(first), true, out);
+        if result != SolveResult::Infeasible || !self.verify_presolve_off {
+            return result;
+        }
+        let grace = if first >= 0.45 { self.verify_grace_secs } else { self.verify_grace_secs.min(first) };
+        let Some(second) = left((first - started.elapsed().as_secs_f64()).max(grace), 0.01) else {
+            return SolveResult::Unknown;
+        };
+        self.solve(limits(second), false, out)
+    }
+}
+
+impl Drop for IntModel {
+    fn drop(&mut self) {
+        cpsat::forget(&self.remote);
+    }
+}
+
+thread_local! {
+    static THREAD_HARD_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// A clock deadline for every `solve_timed` on this thread while the guard lives.
+pub struct HardDeadlineGuard {
+    prev: Option<Instant>,
+}
+
+impl HardDeadlineGuard {
+    pub fn set(dl: Option<Instant>) -> Self {
+        Self { prev: THREAD_HARD_DEADLINE.with(|c| c.replace(dl)) }
+    }
+}
+
+impl Drop for HardDeadlineGuard {
+    fn drop(&mut self) {
+        THREAD_HARD_DEADLINE.with(|c| c.set(self.prev));
+    }
+}
+
+pub fn thread_hard_deadline() -> Option<Instant> {
+    THREAD_HARD_DEADLINE.with(|c| c.get())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_domain_only_narrows() {
+        let mut m = IntModel::new();
+        let x = m.add_int_var(0, 5);
+        m.set_col_bounds(x, 2, 9);
+        assert_eq!(m.col_int_bounds[x as usize], (2, 5));
+        m.set_col_bounds(x, 0, 3);
+        assert_eq!(m.col_int_bounds[x as usize], (2, 3));
+        assert!(!m.infeasible);
+        // A pin for the next solves is not lost when the domain narrows past it.
+        let y = m.add_int_var(0, 5);
+        m.set_temp_col_bounds(y, 1, 1);
+        m.set_col_bounds(y, 3, 5);
+        assert_eq!(m.solve_bounds(y), (3, 1));
+        assert_eq!(m.solve(SolveLimits::default(), true, &mut Vec::new()), SolveResult::Infeasible);
+        m.set_temp_col_bounds(y, 0, 9);
+        assert_eq!(m.solve_bounds(y), (3, 5));
+        // The fault of plan 17.2: a column first fixed to 1 and then to 0 lost the contradiction.
+        m.set_col_bounds(x, 2, 2);
+        m.set_col_bounds(x, 3, 3);
+        assert!(m.infeasible);
+        assert_eq!(m.solve(SolveLimits::default(), true, &mut Vec::new()), SolveResult::Infeasible);
+    }
+
+    #[test]
+    fn open_sides_of_a_row_are_finite() {
+        let mut m = IntModel::new();
+        let x = m.add_int_var(0, 4);
+        let y = m.add_int_var(-3, 3);
+        let mut e = MipExpr::var(x, 2);
+        e.add_term(y, -1);
+        e.add_constant(10);
+        m.add_ge(&e, 12);
+        // 2x - y >= 2, and 2x - y is at most 11.
+        assert_eq!((m.rows[0].lo, m.rows[0].hi), (2, 11));
+        m.add_le(&e, 100);
+        assert_eq!(m.rows.len(), 1, "a row that every assignment satisfies is not kept");
+        m.add_ge(&e, 22);
+        assert!(m.infeasible, "a row that no assignment satisfies");
+    }
+
+    #[test]
+    #[should_panic(expected = "does not fit in 64 bits")]
+    fn an_overflowing_product_stops_the_run() {
+        let mut e = MipExpr::var(0, i64::MAX / 2);
+        e.add_scaled(&MipExpr::var(0, i64::MAX / 2), 3);
+    }
+
+    #[test]
+    #[should_panic(expected = "does not fit in 128 bits")]
+    fn an_overflowing_row_stops_the_run() {
+        let mut m = IntModel::new();
+        let mut sum = MipExpr::constant(0);
+        for _ in 0..3 {
+            sum.add_term(m.add_int_var(i64::MAX, i64::MAX), i64::MAX);
+        }
+        m.add_ge(&sum, 0);
+    }
+
+    fn value(e: &MipExpr, sol: &[i64]) -> i64 {
+        e.constant + e.terms.iter().map(|&(c, a)| a * sol[c as usize]).sum::<i64>()
+    }
+
+    /// One model through its life on the helper: columns, rows and bounds that arrive after the first solve.
+    #[test]
+    fn the_helper_follows_a_model_as_it_grows() {
+        assert!(cpsat::solver_available(), "the CP-SAT helper must start (set STANDINGS_PYTHON)");
+        for presolve in [true, false] {
+            let mut m = IntModel::new();
+            let mut sol = Vec::new();
+            let x = m.add_int_var(0, 5);
+            let y = m.add_int_var(0, 5);
+            let mut sum = MipExpr::var(x, 1);
+            sum.add_term(y, 1);
+            m.add_ge(&sum, 7);
+            assert_eq!(m.solve(SolveLimits::default(), presolve, &mut sol), SolveResult::Feasible);
+            assert!(sol.len() == 2 && value(&sum, &sol) >= 7);
+
+            // Bounds for one solve, then back.
+            m.set_temp_col_bounds(x, 0, 1);
+            assert_eq!(m.solve(SolveLimits::default(), presolve, &mut sol), SolveResult::Infeasible);
+            m.set_temp_col_bounds(x, 0, 5);
+
+            // A row and a column added after the model went over.
+            let mut diff = MipExpr::var(x, 1);
+            diff.add_term(y, -1);
+            m.add_eq(&diff, 1);
+            let b = m.reify_ge(&MipExpr::var(y, 1), 4);
+            assert_eq!(m.solve(SolveLimits::default(), presolve, &mut sol), SolveResult::Feasible);
+            assert!(sol.len() == 3 && value(&sum, &sol) >= 7 && value(&diff, &sol) == 1);
+            assert_eq!(sol[b as usize] == 1, sol[y as usize] >= 4);
+
+            // Bounds wider than the domain do not widen it; an empty intersection has no solution.
+            m.set_temp_col_bounds(b, 0, 0);
+            assert_eq!(m.solve(SolveLimits::default(), presolve, &mut sol), SolveResult::Feasible);
+            assert_eq!((sol[x as usize], sol[y as usize]), (4, 3));
+            m.set_col_bounds(y, 4, 5);
+            m.set_temp_col_bounds(y, 0, 9);
+            assert_eq!(m.solve(SolveLimits::default(), presolve, &mut sol), SolveResult::Infeasible);
+            m.set_temp_col_bounds(b, 0, 1);
+            assert_eq!(m.solve(SolveLimits::default(), presolve, &mut sol), SolveResult::Feasible);
+            assert_eq!((sol[x as usize], sol[y as usize], sol[b as usize]), (5, 4, 1));
+            assert!(m.effort_used >= 0.0);
+        }
+    }
+
+    #[test]
+    fn models_on_one_helper_stay_apart() {
+        assert!(cpsat::solver_available(), "the CP-SAT helper must start (set STANDINGS_PYTHON)");
+        let mut sol = Vec::new();
+        let mut models: Vec<IntModel> = (0..3)
+            .map(|k| {
+                let mut m = IntModel::new();
+                let x = m.add_int_var(0, 9);
+                m.add_eq(&MipExpr::var(x, 1), k);
+                m
+            })
+            .collect();
+        for round in 0..2 {
+            for (k, m) in models.iter_mut().enumerate() {
+                assert_eq!(m.solve(SolveLimits::default(), true, &mut sol), SolveResult::Feasible, "round {round}");
+                assert_eq!(sol, vec![k as i64]);
+            }
+            // A dropped model is forgotten by the helper, and the others are still there.
+            models.remove(0);
+            let mut m = IntModel::new();
+            let x = m.add_int_var(0, 9);
+            m.add_eq(&MipExpr::var(x, 1), 9);
+            assert_eq!(m.solve(SolveLimits::default(), true, &mut sol), SolveResult::Feasible);
+            assert_eq!(sol, vec![9]);
+            models.insert(0, IntModel::new());
+            let x = models[0].add_int_var(0, 9);
+            models[0].add_eq(&MipExpr::var(x, 1), 0);
+        }
+    }
+
+    #[test]
+    fn the_pinned_version_is_the_one_in_the_requirements_file() {
+        assert_eq!(include_str!("../requirements.txt").trim(), format!("ortools=={}", cpsat::ORTOOLS_VERSION));
+    }
+
+    #[test]
+    fn scaled_sums_merge_by_column() {
+        let mut a = MipExpr::var(1, 2);
+        a.add_term(3, 5);
+        let mut b = MipExpr::var(0, 1);
+        b.add_term(3, -5);
+        b.add_constant(7);
+        a.add_scaled(&b, 1);
+        assert_eq!((a.constant, a.terms.clone()), (7, vec![(0, 1), (1, 2)]));
+        assert_eq!(MipExpr::cross_diff(&a, 4, &b, 6).terms, vec![(0, -1), (1, 4), (3, 15)]);
+    }
+}

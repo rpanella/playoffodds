@@ -4,7 +4,7 @@
 //!   tiebreaker-consistent conference completion candidate for `exact_combinatorial_search` to confirm).
 //! - `clinch_model`: proves a team has clinched `Playoffs`, `Division`, or `TopSeed` (or proposes a
 //!   tiebreaker-consistent miss candidate).
-//! - Built directly into `HighsModel` via native C API calls (`0.2ms` construction, zero LP text
+//! - Built directly into `IntModel` via native C API calls (`0.2ms` construction, zero LP text
 //!   serialization/parsing), and every `Infeasible` result is verified with BOTH `presolve = "on"`
 //!   AND `presolve = "off"` (`D73` / `D83`).
 
@@ -15,7 +15,8 @@ use standings_core::{
     ClinchTarget, MAX_TEAMS, Outcome, RulesModule, SeasonIndex, SeasonState, verify_completion,
 };
 
-use crate::highs_ffi::{HighsModel, HighsSolveResult, MipExpr, gcd_i64, highs_available};
+use crate::cpsat::solver_available;
+use crate::model::{IntModel, MipExpr, SolveResult, gcd_i64};
 use crate::implicants::{MASK_ANY, MASK_AWAY, MASK_HOME, MASK_TIE, allowed_count};
 use crate::points_bnb::exact_combinatorial_search_game_only;
 
@@ -35,7 +36,7 @@ pub enum OneshotAnswer {
 enum BuiltModel {
     Impossible,
     Model {
-        model: HighsModel,
+        model: IntModel,
         state_after_team: SeasonState,
         games: Vec<usize>,
         h_cols: Vec<i32>,
@@ -118,7 +119,7 @@ impl VarBank {
         }
     }
 
-    fn bin(&mut self, model: &mut HighsModel, name: &str) -> i32 {
+    fn bin(&mut self, model: &mut IntModel, name: &str) -> i32 {
         if let Some(&c) = self.by_name.get(name) {
             c
         } else {
@@ -279,7 +280,7 @@ fn build_elimination_model(
         return None;
     }
 
-    let mut model = HighsModel::new()?;
+    let mut model = IntModel::new();
     model.verify_presolve_off = true;
     let mut vars = VarBank::new();
 
@@ -431,7 +432,7 @@ fn build_elimination_model(
     let mut times_points_cache: HashMap<(i32, usize), i32> = HashMap::new();
     let mut times_team_cache: HashMap<i32, i32> = HashMap::new();
 
-    let mut build_sov_for = |model: &mut HighsModel, i: usize, level_points: i64| -> (MipExpr, i64, i64) {
+    let mut build_sov_for = |model: &mut IntModel, i: usize, level_points: i64| -> (MipExpr, i64, i64) {
         let mut i_base = 0i64;
         let mut i_den = 0i64;
         let mut i_max = 0i64;
@@ -507,7 +508,7 @@ fn build_elimination_model(
                             let c_var = if mccormick_int {
                                 model.add_int_var(0, span_o)
                             } else {
-                                model.add_continuous_var(0, span_o)
+                                model.add_int_var(0, span_o)
                             };
                             let mut r1 = MipExpr::var(c_var, 1);
                             r1.add_term(w_col, -span_o);
@@ -532,7 +533,7 @@ fn build_elimination_model(
                                 let c_var = if mccormick_int {
                                     model.add_int_var(0, span_t)
                                 } else {
-                                    model.add_continuous_var(0, span_t)
+                                    model.add_int_var(0, span_t)
                                 };
                                 let mut r1 = MipExpr::var(c_var, 1);
                                 r1.add_term(w_col, -span_t);
@@ -556,7 +557,7 @@ fn build_elimination_model(
         (lin, constant, max_pos.max(max_neg) + 10)
     };
 
-    let conf_at_least = |model: &mut HighsModel, i: usize, flag_col: i32| {
+    let conf_at_least = |model: &mut IntModel, i: usize, flag_col: i32| {
         let c_den = 2 * conf_all(i);
         let c_base = 2 * i64::from(s.cw[i]) + i64::from(s.ct[i]);
         let big = c_den * t_conf_den + 10;
@@ -566,7 +567,7 @@ fn build_elimination_model(
         model.add_ge(&e, t_conf_num * c_den - big - c_base * t_conf_den);
     };
 
-    let conf_at_most = |model: &mut HighsModel,
+    let conf_at_most = |model: &mut IntModel,
                         i: usize,
                         active: &MipExpr,
                         active_cnt: i64,
@@ -585,7 +586,7 @@ fn build_elimination_model(
         );
     };
 
-    let add_div_order = |model: &mut HighsModel,
+    let add_div_order = |model: &mut IntModel,
                          vars: &mut VarBank,
                          label: &str,
                          level: &[usize],
@@ -926,7 +927,7 @@ fn build_elimination_model(
         }
     };
 
-    let mut add_sov_row = |model: &mut HighsModel,
+    let mut add_sov_row = |model: &mut IntModel,
                            vars: &mut VarBank,
                            prefix: &str,
                            i: usize,
@@ -1214,7 +1215,7 @@ fn build_elimination_model(
         }
         if with_conf {
             let mut ceq_hi_emitted = HashSet::new();
-            let mut ensure_ceq_hi = |model: &mut HighsModel, vars: &mut VarBank, i: usize| {
+            let mut ensure_ceq_hi = |model: &mut IntModel, vars: &mut VarBank, i: usize| {
                 if ceq_hi_emitted.insert(i) {
                     let c_den = 2 * conf_all(i);
                     let c_base = 2 * i64::from(s.cw[i]) + i64::from(s.ct[i]);
@@ -1812,7 +1813,7 @@ fn build_elimination_model(
 
         if with_conf {
             let mut ceq_hi_emitted = HashSet::new();
-            let mut ensure_ceq_hi = |model: &mut HighsModel, vars: &mut VarBank, i: usize| {
+            let mut ensure_ceq_hi = |model: &mut IntModel, vars: &mut VarBank, i: usize| {
                 if ceq_hi_emitted.insert(i) {
                     let c_den = 2 * conf_all(i);
                     let c_base = 2 * i64::from(s.cw[i]) + i64::from(s.ct[i]);
@@ -2107,7 +2108,7 @@ fn build_clinch_model(
         return None;
     }
 
-    let mut model = HighsModel::new()?;
+    let mut model = IntModel::new();
     model.verify_presolve_off = true;
     let mut vars = VarBank::new();
 
@@ -2247,7 +2248,7 @@ fn build_clinch_model(
     let t_conf_den = 2 * conf_all(team);
     let t_conf_num = 2 * i64::from(s.cw[team]) + i64::from(s.ct[team]);
 
-    let conf_at_least_cond = |model: &mut HighsModel,
+    let conf_at_least_cond = |model: &mut IntModel,
                               i: usize,
                               active: &MipExpr,
                               active_cnt: i64,
@@ -2266,7 +2267,7 @@ fn build_clinch_model(
         );
     };
 
-    let conf_equals = |model: &mut HighsModel, i: usize, flag_col: i32| {
+    let conf_equals = |model: &mut IntModel, i: usize, flag_col: i32| {
         let c_den = 2 * conf_all(i);
         let c_base = 2 * i64::from(s.cw[i]) + i64::from(s.ct[i]);
         let big = c_den * t_conf_den + 10;
@@ -2280,7 +2281,7 @@ fn build_clinch_model(
         model.add_le(&hi_e, t_conf_num * c_den + big - c_base * t_conf_den);
     };
 
-    let add_div_order_clinch = |model: &mut HighsModel,
+    let add_div_order_clinch = |model: &mut IntModel,
                                 vars: &mut VarBank,
                                 label: &str,
                                 level: &[usize],
@@ -2618,7 +2619,7 @@ fn build_clinch_model(
         add_div_order_clinch(&mut model, &mut vars, "do", &lvl, &own_level, "odw_", "eq_", None);
     }
 
-    let add_sov_row_clinch = |model: &mut HighsModel,
+    let add_sov_row_clinch = |model: &mut IntModel,
                               vars: &mut VarBank,
                               prefix: &str,
                               i: usize,
@@ -3322,7 +3323,7 @@ fn solve_oneshot_inner(
     deadline: Option<Instant>,
     confirm_presolve_off: bool,
 ) -> OneshotAnswer {
-    if !highs_available() {
+    if !solver_available() {
         return OneshotAnswer::Unknown;
     }
     if want_make && target != ClinchTarget::TopSeed && target != ClinchTarget::Playoffs {
@@ -3449,26 +3450,26 @@ fn solve_oneshot_inner(
             } => {
                 model.verify_presolve_off = confirm_presolve_off;
                 model.verify_grace_secs = grace_secs;
-                match model.solve(solve_secs, &mut sol_buf) {
-                    HighsSolveResult::Infeasible => {
+                match model.solve_timed(solve_secs, &mut sol_buf) {
+                    SolveResult::Infeasible => {
                         return OneshotAnswer::Unsat {
                             used_sov: sov || !want_make,
                         };
                     }
-                    HighsSolveResult::Unknown => {
+                    SolveResult::Unknown => {
                         if want_make && full && !sov && tiers.iter().any(|&(_, sv)| sv) {
                             continue;
                         }
                         return OneshotAnswer::Unknown;
                     }
-                    HighsSolveResult::Feasible => {
+                    SolveResult::Feasible => {
                         let mut cand = state_after_team;
                         for (k, &g) in games.iter().enumerate() {
                             let h_val = sol_buf[h_cols[k] as usize];
                             let a_val = sol_buf[a_cols[k] as usize];
-                            let out = if h_val > 0.5 {
+                            let out = if h_val > 0 {
                                 Outcome::HomeWin
-                            } else if a_val > 0.5 {
+                            } else if a_val > 0 {
                                 Outcome::AwayWin
                             } else {
                                 Outcome::Tie

@@ -18,6 +18,7 @@ dist/
 build/
 coverage/
 /crates/target
+/crates/.venv
 public/build/
 public/hot
 .phpunit.cache/
