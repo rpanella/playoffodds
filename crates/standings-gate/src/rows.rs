@@ -25,6 +25,8 @@ pub struct RowOptions {
     pub learned: bool,
     /// Only this team's lists.
     pub team: Option<String>,
+    /// Counterexamples of each list to hand back in `RowReport::counterexample_lines`, for a test of another model.
+    pub keep_per_list: usize,
 }
 
 #[derive(Default)]
@@ -38,6 +40,8 @@ pub struct RowReport {
     pub undecided: usize,
     /// One line for each of the first failures, with the completion, so it can be replayed.
     pub fails: Vec<String>,
+    /// `CX <list> <completion>`: real counterexamples, each with a result for every game open in the season.
+    pub counterexample_lines: Vec<String>,
 }
 
 impl RowReport {
@@ -164,6 +168,7 @@ fn one_list(season: &Season, list: &List, opts: &RowOptions, rng: &mut Rng, repo
     };
 
     report.lists += 1;
+    let mut kept = 0;
     let mut plain: Option<Vec<HighsCegarBackend<'_>>> = None;
     let mut taught: Option<Vec<HighsCegarBackend<'_>>> = None;
     let mut seen: Vec<Vec<Outcome>> = Vec::new();
@@ -182,6 +187,15 @@ fn one_list(season: &Season, list: &List, opts: &RowOptions, rng: &mut Rng, repo
 
         if is_counterexample(&results) {
             report.counterexamples += 1;
+            if kept < opts.keep_per_list {
+                kept += 1;
+                let state = state_of(&results);
+                let games: Vec<String> = (0..idx.game_ids.len())
+                    .filter(|&g| season.baseline.result[g] == Outcome::Unplayed)
+                    .map(|g| format!("{}={}", idx.game_ids[g], letter_of(state.result[g])))
+                    .collect();
+                report.counterexample_lines.push(format!("CX {} {}", list.label(season), games.join(",")));
+            }
             let cube: Vec<u8> = results.iter().map(|&r| mask_of(r)).collect();
             let models = plain.get_or_insert_with(|| MODELS.iter().map(|&(full, _)| build(full)).collect());
             for (model, &(_, name)) in models.iter_mut().zip(&MODELS) {

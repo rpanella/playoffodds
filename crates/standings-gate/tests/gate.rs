@@ -1,10 +1,14 @@
 //! The gate's own negative tests: each check must find the faults it is there for.
 
+use std::time::{Duration, Instant};
+
 use serde_json::{Value, json};
+use standings_clinch::{ClinchOptions, ScenarioOptions, compute_clinch, compute_scenarios};
 use standings_core::{ClinchTarget, Outcome, verify_completion};
 use standings_gate::check::{CheckOptions, check_output};
+use standings_gate::lists::{ListReport, compare_lists, compare_statuses, load_expected};
 use standings_gate::rows::{RowOptions, row_test};
-use standings_gate::{data_dir, data_names, load_season, mask_of, parse_results, read_text};
+use standings_gate::{data_dir, data_names, input_path, load_season, mask_of, parse_results, read_input, read_text};
 
 fn false_lists() -> Vec<Value> {
     let names = data_names("false-lists", ".json");
@@ -85,7 +89,7 @@ fn the_checker_passes_a_true_way() {
 /// into "the row test is clean on the small seasons".
 #[test]
 fn the_row_test_flags_the_known_wrong_clauses() {
-    let opts = RowOptions { samples: 40, seed: 1, learned: false, team: Some("T".to_string()) };
+    let opts = RowOptions { samples: 40, seed: 1, learned: false, team: Some("T".to_string()), keep_per_list: 0 };
     for name in ["wildcard-three-clubs-sweep", "wildcard-three-clubs-sweep-open-decider", "wildcard-four-clubs-two-places"] {
         let report = row_test(&load_season(name).unwrap(), &opts);
         assert!(report.excluded > 0, "{name}: a real counterexample is excluded by the model");
@@ -93,4 +97,32 @@ fn the_row_test_flags_the_known_wrong_clauses() {
     }
     let clean = row_test(&load_season("division-unbreakable-three-clubs").unwrap(), &opts);
     assert!(clean.counterexamples > 0 && !clean.failed());
+}
+
+/// The quick end of the gate's `weeks` command: two late weeks whose lists the engine finishes in a second.
+#[test]
+fn the_engine_matches_the_reference_on_two_late_weeks() {
+    for name in ["2021w18", "2022w17"] {
+        let season = load_season(name).unwrap();
+        let expected = load_expected(&season).unwrap();
+        let input = read_input(&input_path(name).unwrap()).unwrap();
+        let clinch = compute_clinch(&input, &ClinchOptions { destiny: true, workers: 2, ..ClinchOptions::default() }).unwrap();
+        let scenarios = compute_scenarios(
+            &input,
+            &ScenarioOptions {
+                question_time_limit: Some(Duration::from_secs(120)),
+                total_time_limit: Some(Duration::from_secs(120)),
+                started_at: Some(Instant::now()),
+                workers: 2,
+                ..ScenarioOptions::default()
+            },
+        )
+        .unwrap();
+        let mut report = ListReport::default();
+        compare_statuses(&season, &expected, &serde_json::to_value(&clinch).unwrap(), &mut report).unwrap();
+        compare_lists(&season, &expected, &serde_json::to_value(&scenarios).unwrap(), &mut report).unwrap();
+        assert!(report.mismatches.is_empty(), "{name}: {:?}", report.mismatches);
+        assert!(report.lists > 0 && report.equal == report.lists, "{name}: every list complete and equal");
+        assert_eq!(report.statuses, 96);
+    }
 }

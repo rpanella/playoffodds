@@ -1,21 +1,30 @@
-//! gate rows [--samples N] [--seed N] [--learned] [--team ID] [--jobs N] [--fails FILE] <what>...
+//! gate rows [--samples N] [--seed N] [--learned] [--team ID] [--jobs N] [--fails FILE] [--keep-per-list N --counterexamples FILE] <what>...
 //! gate check [--ways N] [--probes N] [--full] [--seed N] [--team ID] [--findings FILE] <season> <scenarios-output.json>
+//! gate weeks [--total-ms N] [--workers N] [--jobs N] [--from DIR] [--keep DIR] [--check] [--ways N] [--probes N] <week>...
 //!
 //! `<what>` is `weeks` (the benchmark weeks), `seasons` (the small hand-built seasons), `all`, the name of one of
 //! them, or a path to an input file; `<season>` is one such name or path. `check` looks at 200 ways and 300 outside
 //! results of each list unless told otherwise; `--full` looks at everything. A command ends with a failure status
 //! when its check finds anything.
+//!
+//! `weeks` runs the engine (the `standings` binary beside this one) on benchmark weeks, as the site would, and
+//! compares its statuses and lists with the expected data; `--check` also puts each output through the checker.
+//! `--from DIR` reads `<week>.clinch.json` and `<week>.scenarios.json` from an earlier run kept with `--keep DIR`.
 
 use std::process::ExitCode;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
+use std::io::Write;
 use std::path::Path;
+use std::process::{Command, Stdio};
 
+use serde_json::Value;
 use standings_gate::check::{CheckOptions, check_output};
+use standings_gate::lists::{ListReport, compare_lists, compare_statuses, load_expected};
 use standings_gate::rows::{RowOptions, RowReport, row_test};
-use standings_gate::{data_names, load_season, read_text};
+use standings_gate::{data_names, input_path, load_season, read_text};
 
 struct Args {
     flags: Vec<String>,
@@ -36,8 +45,11 @@ impl Args {
     }
 }
 
-const VALUE_FLAGS: [&str; 8] = ["--samples", "--seed", "--team", "--jobs", "--fails", "--ways", "--probes", "--findings"];
-const PLAIN_FLAGS: [&str; 2] = ["--learned", "--full"];
+const VALUE_FLAGS: [&str; 14] = [
+    "--samples", "--seed", "--team", "--jobs", "--fails", "--ways", "--probes", "--findings", "--total-ms", "--workers", "--from", "--keep",
+    "--keep-per-list", "--counterexamples",
+];
+const PLAIN_FLAGS: [&str; 3] = ["--learned", "--full", "--check"];
 
 fn parse(args: &[String]) -> Result<Args, String> {
     let (mut flags, mut rest) = (Vec::new(), Vec::new());
@@ -89,6 +101,7 @@ fn rows(args: &Args) -> Result<bool, String> {
         seed: args.number("--seed", 1),
         learned: args.has("--learned"),
         team: args.value("--team").map(str::to_string),
+        keep_per_list: args.number("--keep-per-list", 0) as usize,
     };
     let jobs = (args.number("--jobs", 4) as usize).clamp(1, names.len());
     let started = Instant::now();
@@ -113,6 +126,7 @@ fn rows(args: &Args) -> Result<bool, String> {
 
     let mut total = RowReport::default();
     let mut fails: Vec<String> = Vec::new();
+    let mut counterexamples: Vec<String> = Vec::new();
     for (i, result) in done {
         let r = result?;
         println!(
@@ -125,6 +139,12 @@ fn rows(args: &Args) -> Result<bool, String> {
         total.excluded += r.excluded;
         total.undecided += r.undecided;
         fails.extend(r.fails);
+        counterexamples.extend(r.counterexample_lines);
+    }
+    if let Some(path) = args.value("--counterexamples") {
+        std::fs::write(path, counterexamples.join("
+") + "
+").map_err(|e| format!("{path}: {e}"))?;
     }
     println!(
         "rows TOTAL: lists {} samples {} counterexamples {} excluded {} undecided {} ({:.0} s)",
@@ -154,8 +174,7 @@ fn check(args: &Args) -> Result<bool, String> {
     let season = load_season(season)?;
     let text = read_text(Path::new(output))?;
     // The engine's output is the first line; a solver library may print after it.
-    let doc: serde_json::Value =
-        serde_json::from_str(text.lines().next().unwrap_or("")).map_err(|e| format!("{output}: {e}"))?;
+    let doc: Value = serde_json::from_str(text.lines().next().unwrap_or("")).map_err(|e| format!("{output}: {e}"))?;
     let full = args.has("--full");
     let opts = CheckOptions {
         max_ways: if full { 0 } else { args.number("--ways", 200) as usize },
@@ -192,15 +211,168 @@ fn check(args: &Args) -> Result<bool, String> {
     Ok(!r.failed())
 }
 
+/// Runs the engine's command line on an input and returns its output. The output is the first line it prints.
+fn engine(command: &str, input: &str, flags: &[String]) -> Result<Value, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name(if cfg!(windows) { "standings.exe" } else { "standings" });
+    let mut child = Command::new(&exe)
+        .arg(command)
+        .args(flags)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{}: {e}", exe.display()))?;
+    child.stdin.take().unwrap().write_all(input.as_bytes()).map_err(|e| e.to_string())?;
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("standings {command} ended with {}: {}", out.status, err.chars().take(400).collect::<String>()));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    serde_json::from_str(text.lines().next().unwrap_or("")).map_err(|e| format!("standings {command}: {e}"))
+}
+
+struct WeekResult {
+    report: ListReport,
+    false_ways: usize,
+    suspects: usize,
+    findings: Vec<String>,
+    scenarios_ms: u64,
+    incomplete: usize,
+}
+
+fn one_week(name: &str, args: &Args) -> Result<WeekResult, String> {
+    let season = load_season(name)?;
+    let expected = load_expected(&season)?;
+    let read = |kind: &str| -> Result<Option<Value>, String> {
+        let Some(dir) = args.value("--from") else { return Ok(None) };
+        let path = Path::new(dir).join(format!("{name}.{kind}.json"));
+        let text = read_text(&path)?;
+        serde_json::from_str(text.lines().next().unwrap_or("")).map(Some).map_err(|e| format!("{}: {e}", path.display()))
+    };
+    let input = read_text(&input_path(name)?)?;
+    let clinch = match read("clinch")? {
+        Some(v) => v,
+        None => engine("clinch", &input, &[])?,
+    };
+    let scenarios = match read("scenarios")? {
+        Some(v) => v,
+        None => engine(
+            "scenarios",
+            &input,
+            &["--workers".to_string(), args.number("--workers", 4).to_string(), "--total-ms".to_string(), args.number("--total-ms", 240_000).to_string()],
+        )?,
+    };
+    if let Some(dir) = args.value("--keep") {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{dir}: {e}"))?;
+        for (kind, doc) in [("clinch", &clinch), ("scenarios", &scenarios)] {
+            let path = Path::new(dir).join(format!("{name}.{kind}.json"));
+            std::fs::write(&path, doc.to_string()).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+    }
+    let mut report = ListReport::default();
+    compare_statuses(&season, &expected, &clinch, &mut report)?;
+    compare_lists(&season, &expected, &scenarios, &mut report)?;
+    let (mut false_ways, mut suspects, mut findings) = (0, 0, Vec::new());
+    if args.has("--check") {
+        let opts = CheckOptions {
+            max_ways: args.number("--ways", 200) as usize,
+            max_probes: args.number("--probes", 300) as usize,
+            seed: args.number("--seed", 1),
+            team: None,
+        };
+        let r = check_output(&season, &scenarios, &opts)?;
+        (false_ways, suspects, findings) = (r.false_ways, r.suspects, r.findings);
+    }
+    let incomplete = scenarios["scenarios"].as_array().map_or(0, |l| l.iter().filter(|s| s["complete"] == false).count());
+    Ok(WeekResult { report, false_ways, suspects, findings, scenarios_ms: scenarios["runtime_ms"].as_u64().unwrap_or(0), incomplete })
+}
+
+fn weeks(args: &Args) -> Result<bool, String> {
+    let names = expand(&args.rest);
+    if names.is_empty() {
+        return Err("weeks: name weeks or single weeks".to_string());
+    }
+    let jobs = (args.number("--jobs", 2) as usize).clamp(1, names.len());
+    let next = AtomicUsize::new(0);
+    let done: Mutex<Vec<(usize, Result<WeekResult, String>)>> = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..jobs {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= names.len() {
+                        break;
+                    }
+                    let result = one_week(&names[i], args);
+                    done.lock().unwrap().push((i, result));
+                }
+            });
+        }
+    });
+    let mut done = done.into_inner().unwrap();
+    done.sort_by_key(|(i, _)| *i);
+    let (mut total, mut false_ways, mut suspects, mut incomplete) = (ListReport::default(), 0, 0, 0);
+    for (i, result) in done {
+        let w = result?;
+        let r = &w.report;
+        println!(
+            "weeks {}: lists {} equal {} engine-unfinished {} reference-unfinished {} both-unfinished {} | statuses {} destiny-unanswered {} | mismatches {} | false ways {} suspects {} | {:.0} s",
+            names[i],
+            r.lists,
+            r.equal,
+            r.engine_partial,
+            r.reference_partial,
+            r.both_partial,
+            r.statuses,
+            r.destiny_unanswered,
+            r.mismatches.len(),
+            w.false_ways,
+            w.suspects,
+            w.scenarios_ms as f64 / 1000.0
+        );
+        for line in r.mismatches.iter().chain(&w.findings).take(12) {
+            println!("  {}", line.chars().take(220).collect::<String>());
+        }
+        total.lists += r.lists;
+        total.equal += r.equal;
+        total.engine_partial += r.engine_partial;
+        total.reference_partial += r.reference_partial;
+        total.both_partial += r.both_partial;
+        total.statuses += r.statuses;
+        total.destiny_unanswered += r.destiny_unanswered;
+        total.mismatches.extend(r.mismatches.iter().cloned());
+        false_ways += w.false_ways;
+        suspects += w.suspects;
+        incomplete += w.incomplete;
+    }
+    println!(
+        "weeks TOTAL: lists {} equal {} engine-unfinished {} reference-unfinished {} both-unfinished {} (engine lists not complete: {}) | statuses {} destiny-unanswered {} | mismatches {} | false ways {} suspects {}",
+        total.lists,
+        total.equal,
+        total.engine_partial,
+        total.reference_partial,
+        total.both_partial,
+        incomplete,
+        total.statuses,
+        total.destiny_unanswered,
+        total.mismatches.len(),
+        false_ways,
+        suspects
+    );
+    Ok(!total.failed() && false_ways + suspects == 0)
+}
+
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let Some(command) = argv.first() else {
-        eprintln!("usage: gate rows|check ... (see the head of crates/standings-gate/src/main.rs)");
+        eprintln!("usage: gate rows|check|weeks ... (see the head of crates/standings-gate/src/main.rs)");
         return ExitCode::from(2);
     };
     let result = parse(&argv[1..]).and_then(|args| match command.as_str() {
         "rows" => rows(&args),
         "check" => check(&args),
+        "weeks" => weeks(&args),
         other => Err(format!("unknown command {other}")),
     });
     match result {

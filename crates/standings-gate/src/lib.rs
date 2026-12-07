@@ -5,6 +5,7 @@
 //! small hand-built seasons for ties that real weeks rarely produce (`seasons/`).
 
 pub mod check;
+pub mod lists;
 pub mod rows;
 
 use std::io::Read;
@@ -57,20 +58,26 @@ pub fn data_names(folder: &str, suffix: &str) -> Vec<String> {
     names
 }
 
-/// A benchmark week (`2023w15`), a small season by name, or a path to an input file.
-pub fn load_season(name: &str) -> Result<Season, String> {
+/// The input file of a benchmark week (`2023w15`) or a small season by name, or the path itself.
+pub fn input_path(name: &str) -> Result<PathBuf, String> {
     let week = data_dir().join("weeks").join(format!("{name}.input.json.gz"));
     let small = data_dir().join("seasons").join(format!("{name}.input.json"));
     if week.exists() {
-        Season::load(name, &week)
+        Ok(week)
     } else if small.exists() {
-        Season::load(name, &small)
+        Ok(small)
     } else if Path::new(name).exists() {
-        let stem = Path::new(name).file_name().and_then(|n| n.to_str()).unwrap_or(name);
-        Season::load(stem.split('.').next().unwrap_or(stem), Path::new(name))
+        Ok(PathBuf::from(name))
     } else {
         Err(format!("no week, small season or file named {name}"))
     }
+}
+
+/// A benchmark week, a small season by name, or an input file by path.
+pub fn load_season(name: &str) -> Result<Season, String> {
+    let path = input_path(name)?;
+    let stem = Path::new(name).file_name().and_then(|n| n.to_str()).unwrap_or(name);
+    Season::load(stem.split('.').next().unwrap_or(stem), &path)
 }
 
 /// Reads a JSON file, gunzipping one whose name ends in `.gz`.
