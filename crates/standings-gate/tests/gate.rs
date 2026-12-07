@@ -85,29 +85,33 @@ fn the_checker_passes_a_true_way() {
     assert_eq!((report.ways_checked, report.false_ways), (1, 0));
 }
 
-/// The wrong clauses known on 2026-12-06 (plan sections 16.2 and 17.2). Phase 1 deletes them; this test then turns
-/// into "the row test is clean on the small seasons".
+/// The small seasons are the ties in which three clause families of the model excluded real counterexamples (the sweep
+/// clauses, `swp3c` and `pwccom3`; plan sections 16.2 and 17.2). The families are deleted, and the seasons stay so
+/// that a clause like them is caught if one comes back.
 #[test]
-fn the_row_test_flags_the_known_wrong_clauses() {
-    let opts = RowOptions { samples: 40, seed: 1, learned: false, team: Some("T".to_string()), keep_per_list: 0 };
-    for name in ["wildcard-three-clubs-sweep", "wildcard-three-clubs-sweep-open-decider", "wildcard-four-clubs-two-places"] {
-        let report = row_test(&load_season(name).unwrap(), &opts);
-        assert!(report.excluded > 0, "{name}: a real counterexample is excluded by the model");
-        assert!(report.failed());
+fn the_row_test_is_clean_on_the_small_seasons() {
+    let opts = RowOptions { samples: 40, seed: 1, learned: false, team: Some("T".to_string()), keep_per_list: 0, wrong_row: false };
+    for name in data_names("seasons", ".input.json") {
+        let report = row_test(&load_season(&name).unwrap(), &opts);
+        assert!(report.counterexamples > 0 && !report.failed(), "{name}: {:?}", report.fails);
     }
-    let clean = row_test(&load_season("division-unbreakable-three-clubs").unwrap(), &opts);
-    assert!(clean.counterexamples > 0 && !clean.failed());
 
-    // Sixteen completions of real weeks that the `swp3c` clause excluded with every game open (16.2). With the team's
-    // later games settled as the engine settles them, all sixteen are still counterexamples and one is still excluded.
+    // Sixteen completions of real weeks that the `swp3c` clause excluded with every game open (16.2).
     let mut counterexamples = 0;
     for week in data_names("known-excluded", ".txt") {
         let lines = read_text(&data_dir().join("known-excluded").join(format!("{week}.txt"))).unwrap();
         let report = replay(&load_season(&week).unwrap(), &lines).unwrap();
         counterexamples += report.counterexamples;
-        assert_eq!(report.excluded > 0, week == "2023w15", "{week}");
+        assert!(!report.failed(), "{week}: {:?}", report.fails);
     }
     assert_eq!(counterexamples, 16);
+}
+
+#[test]
+fn the_row_test_flags_a_wrong_row() {
+    let opts = RowOptions { samples: 40, seed: 1, learned: false, team: Some("T".to_string()), keep_per_list: 0, wrong_row: true };
+    let report = row_test(&load_season("division-unbreakable-three-clubs").unwrap(), &opts);
+    assert!(report.excluded > 0 && report.failed(), "a row that excludes real counterexamples is reported");
 }
 
 /// The quick end of the gate's `weeks` command: two late weeks whose lists the engine finishes in a second.

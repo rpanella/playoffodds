@@ -27,6 +27,8 @@ pub struct RowOptions {
     pub team: Option<String>,
     /// Counterexamples of each list to hand back in `RowReport::counterexample_lines`, for a test of another model.
     pub keep_per_list: usize,
+    /// For the test of this test: every model gets a row that is wrong on purpose, which must be reported.
+    pub wrong_row: bool,
 }
 
 #[derive(Default)]
@@ -149,7 +151,7 @@ impl<'a> Question<'a> {
 
     /// The model. Every open game is handed over as a game of the way, so a way pins the whole model; the rows do
     /// not depend on which games those are.
-    fn build(&self, full: bool) -> HighsCegarBackend<'a> {
+    fn build(&self, full: bool, wrong_row: bool) -> HighsCegarBackend<'a> {
         let cols: Vec<Option<usize>> = (0..self.open.len()).map(Some).collect();
         let List { team, target, want_make, .. } = *self.list;
         let mut model = HighsCegarBackend::new(
@@ -168,11 +170,14 @@ impl<'a> Question<'a> {
         )
         .expect("the HiGHS library did not load (set HIGHS_LIB_PATH)");
         model.set_verify_presolve_off(true);
+        if wrong_row {
+            model.add_wrong_row_for_test(0);
+        }
         model
     }
 
-    fn models(&self) -> Vec<HighsCegarBackend<'a>> {
-        MODELS.iter().map(|&(full, _)| self.build(full)).collect()
+    fn models(&self, wrong_row: bool) -> Vec<HighsCegarBackend<'a>> {
+        MODELS.iter().map(|&(full, _)| self.build(full, wrong_row)).collect()
     }
 
     /// The finished season when the open games end as `results` (one for each of `open`).
@@ -234,7 +239,7 @@ pub fn replay(season: &Season, lines: &str) -> Result<RowReport, String> {
         }
         report.counterexamples += 1;
         let cube: Vec<u8> = results.iter().map(|&r| mask_of(r)).collect();
-        for (model, &(_, name)) in q.models().iter_mut().zip(&MODELS) {
+        for (model, &(_, name)) in q.models(false).iter_mut().zip(&MODELS) {
             match model.solve_cube_capped(&cube, Some(MAX_CORRECTIONS), None) {
                 CegarAnswer::Sat { .. } => {}
                 CegarAnswer::Unsat { .. } => {
@@ -294,7 +299,7 @@ fn one_list(season: &Season, list: &List, opts: &RowOptions, rng: &mut Rng, repo
                 report.counterexample_lines.push(format!("CX {} {}", list.label(season), games.join(",")));
             }
             let cube: Vec<u8> = results.iter().map(|&r| mask_of(r)).collect();
-            let models = plain.get_or_insert_with(|| q.models());
+            let models = plain.get_or_insert_with(|| q.models(opts.wrong_row));
             for (model, &(_, name)) in models.iter_mut().zip(&MODELS) {
                 match model.solve_cube_capped(&cube, Some(MAX_CORRECTIONS), None) {
                     CegarAnswer::Sat { .. } => {}
@@ -339,7 +344,7 @@ fn one_list(season: &Season, list: &List, opts: &RowOptions, rng: &mut Rng, repo
                     break;
                 }
             }
-            let models = taught.get_or_insert_with(|| q.models());
+            let models = taught.get_or_insert_with(|| q.models(opts.wrong_row));
             for (model, &(_, name)) in models.iter_mut().zip(&MODELS) {
                 match model.solve_cube_capped(&cube, Some(MAX_CORRECTIONS), None) {
                     CegarAnswer::Sat { witness_results, .. } => {

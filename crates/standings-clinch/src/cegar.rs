@@ -2039,7 +2039,6 @@ impl<'a> SeasonCegarSolver<'a> {
                 }
 
                 let mut wc_eq_of = [None::<Literal>; MAX_TEAMS];
-                let mut wc_resc_of = [None::<Literal>; MAX_TEAMS];
                 let mut other_div_groups: Vec<(usize, Vec<usize>, Vec<Literal>)> = Vec::new();
 
                 for d in divs {
@@ -2088,25 +2087,6 @@ impl<'a> SeasonCegarSolver<'a> {
                             self.post_clause_lits([!wc_eq, !dw_i]);
                             self.post_clause_lits([!eq_i, dw_i, wc_eq]);
                             wc_eq_of[i] = Some(wc_eq);
-
-                            let i_conf_den =
-                                2 * i32::from(self.idx.scheduled_conf_games_count[i]);
-                            if !self.already_swept_by(self.team, i) && i_conf_den > 0 {
-                                let idiff = LinExpr::cross_diff(
-                                    &self.conf_exprs[i].clone(),
-                                    t_conf_den,
-                                    &self.conf_exprs[self.team].clone(),
-                                    i_conf_den,
-                                );
-                                let (i_ge_t, _) = self.ge_lit(&idiff, 0);
-                                let (i_gt_t, _) = self.ge_lit(&idiff, 1);
-                                let cnt_i = cnt_lits[i].unwrap();
-                                let resc = self.solver.new_literal();
-                                self.post_clause_lits([!resc, wc_eq]);
-                                self.post_clause_lits([!resc, i_ge_t]);
-                                self.post_clause_lits([!resc, !cnt_i, !i_gt_t]);
-                                wc_resc_of[i] = Some(resc);
-                            }
                         }
                         if !self.pumpkin_globally_unsat {
                             let tag = self.solver.new_constraint_tag();
@@ -2216,69 +2196,6 @@ impl<'a> SeasonCegarSolver<'a> {
                                     cge_cl.push(iw);
                                 }
                                 self.post_clause_lits(cge_cl);
-
-                                let can_team_sweep_i = self.base.h2h_t[self.team * MAX_TEAMS + i] == 0
-                                    && ((self.base.h2h_w[self.team * MAX_TEAMS + i] > 0
-                                        && open_it.is_empty())
-                                        || open_it.len() == 1);
-                                if can_team_sweep_i {
-                                    let opt_team_not_win_g0 = open_it.first().map(|&g0| {
-                                        let gk = self.col_of_game[g0].unwrap();
-                                        let p_expr = LinExpr::from_raw(0, vec![(gk, 1)]);
-                                        let (wh, _) = self.ge_lit(&p_expr, 2);
-                                        let (wha, _) = self.ge_lit(&p_expr, 1);
-                                        if self.idx.home[g0] == self.team { !wha } else { wh }
-                                    });
-
-                                    let mut swp_entry1 = vec![!cnt_i, dw_i, gt_i];
-                                    swp_entry1.extend_from_slice(&own_pruned_guard);
-                                    if let Some(tnw) = opt_team_not_win_g0 {
-                                        swp_entry1.push(tnw);
-                                    }
-                                    for &z in &rivals {
-                                        if self.idx.div_of[z] != own_div
-                                            && self.idx.div_of[z] != d
-                                            && !self.already_swept_by(self.team, z)
-                                            && let Some(weq) = wc_eq_of[z]
-                                        {
-                                            swp_entry1.push(weq);
-                                        }
-                                    }
-                                    self.post_clause_lits(swp_entry1);
-
-                                    let mut swp_entry2 = vec![!cnt_i, dw_i, gt_i];
-                                    swp_entry2.extend_from_slice(&own_pruned_guard);
-                                    if let Some(tnw) = opt_team_not_win_g0 {
-                                        swp_entry2.push(tnw);
-                                    }
-                                    for &z in &rivals {
-                                        if self.idx.div_of[z] != own_div
-                                            && self.idx.div_of[z] != d
-                                            && !self.already_swept_by(z, i)
-                                            && let Some(weq) = wc_eq_of[z]
-                                        {
-                                            swp_entry2.push(weq);
-                                        }
-                                    }
-                                    self.post_clause_lits(swp_entry2);
-
-                                    let (i_gt_t, _) = self.ge_lit(&idiff, 1);
-                                    let mut swp_cl = vec![!cnt_i, dw_i, gt_i, i_gt_t];
-                                    swp_cl.extend_from_slice(&own_pruned_guard);
-                                    if let Some(tnw) = opt_team_not_win_g0 {
-                                        swp_cl.push(tnw);
-                                    }
-                                    for &z in &rivals {
-                                        if self.idx.div_of[z] != own_div
-                                            && self.idx.div_of[z] != d
-                                            && !self.already_swept_by(z, i)
-                                            && let Some(rc) = wc_resc_of[z]
-                                        {
-                                            swp_cl.push(rc);
-                                        }
-                                    }
-                                    self.post_clause_lits(swp_cl);
-                                }
                             }
                         }
                     }

@@ -111,6 +111,7 @@ fn rows(args: &Args) -> Result<bool, String> {
         learned: args.has("--learned"),
         team: args.value("--team").map(str::to_string),
         keep_per_list: args.number("--keep-per-list", 0) as usize,
+        wrong_row: false,
     };
     let jobs = (args.number("--jobs", 4) as usize).clamp(1, names.len());
     let started = Instant::now();
