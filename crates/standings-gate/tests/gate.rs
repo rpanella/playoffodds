@@ -85,14 +85,41 @@ fn the_checker_passes_a_true_way() {
     assert_eq!((report.ways_checked, report.false_ways), (1, 0));
 }
 
-/// The small seasons are the ties in which three clause families of the model excluded real counterexamples (the sweep
-/// clauses, `swp3c` and `pwccom3`; plan sections 16.2 and 17.2). The families are deleted, and the seasons stay so
-/// that a clause like them is caught if one comes back.
+/// Each small season is a tie in which the model once went wrong, with the team it went wrong for. They stay so that
+/// a fault like it is caught if one comes back.
+///
+/// - The first four: three clause families of the model excluded real counterexamples (the sweep clauses, `swp3c`
+///   and `pwccom3`; plan sections 16.2 and 17.2). The families are deleted.
+/// - `division-title-on-a-coin-toss` (the random season 9): a correction row took "wins its division under some
+///   resolution of a tie the rules cannot break" for "wins it", and left the wild-card race out of its premises.
+/// - `club-without-a-game` (the random season 51): the correction code stopped the run for a team without a game.
+/// - `top-seed-division-winner-misjudged` and `winless-club-at-strength-of-victory` (Codex's seasons): a correction row
+///   looked only at the clubs left at the conference-record step; and one left out a strength-of-victory comparison
+///   with a club that has beaten nobody.
+/// - `division-tie-with-a-club-outside-the-head-to-head` (the random season 103): rows for a division tie of three or
+///   more clubs applied the head-to-head step although one of the clubs had no game against the others, which makes
+///   the rules skip that step.
 #[test]
 fn the_row_test_is_clean_on_the_small_seasons() {
-    let opts = RowOptions { samples: 40, seed: 1, learned: false, team: Some("T".to_string()), keep_per_list: 0, wrong_row: false };
-    for name in data_names("seasons", ".input.json") {
-        let report = row_test(&load_season(&name).unwrap(), &opts);
+    let seasons = [
+        ("division-unbreakable-three-clubs", "T"),
+        ("wildcard-four-clubs-two-places", "T"),
+        ("wildcard-three-clubs-sweep", "T"),
+        ("wildcard-three-clubs-sweep-open-decider", "T"),
+        ("division-title-on-a-coin-toss", "S0"),
+        ("club-without-a-game", "x2"),
+        ("top-seed-division-winner-misjudged", "T"),
+        ("winless-club-at-strength-of-victory", "T"),
+        ("division-tie-with-a-club-outside-the-head-to-head", "W3"),
+    ];
+    assert_eq!(seasons.map(|(name, _)| name.to_string()).to_vec(), {
+        let mut stored = data_names("seasons", ".input.json");
+        stored.sort_by_key(|name| seasons.iter().position(|(n, _)| n == name));
+        stored
+    });
+    for (name, team) in seasons {
+        let opts = RowOptions { samples: 60, seed: 1, learned: true, team: Some(team.to_string()), keep_per_list: 0, wrong_row: false };
+        let report = row_test(&load_season(name).unwrap(), &opts);
         assert!(report.counterexamples > 0 && !report.failed(), "{name}: {:?}", report.fails);
     }
 
@@ -105,6 +132,17 @@ fn the_row_test_is_clean_on_the_small_seasons() {
         assert!(!report.failed(), "{week}: {:?}", report.fails);
     }
     assert_eq!(counterexamples, 16);
+}
+
+/// A random season is made from its seed alone: the same seed gives the same season, and its name is enough to find it.
+#[test]
+fn a_random_season_is_the_same_every_time() {
+    let text = |seed| serde_json::to_string(&standings_gate::random::random_input(seed)).unwrap();
+    assert_eq!(text(9), text(9));
+    assert_ne!(text(9), text(10));
+    assert_eq!(text(9), read_text(&data_dir().join("seasons").join("division-title-on-a-coin-toss.input.json")).unwrap().trim());
+    let season = load_season("random-9").unwrap();
+    assert!(!season.week.is_empty() && season.week.len() <= season.open_games().len());
 }
 
 #[test]

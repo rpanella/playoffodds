@@ -161,7 +161,7 @@ pub struct SeasonCegarSolver<'a> {
     pub target: ClinchTarget,
     pub want_make: bool,
     pub wins_out: bool,
-    pub all_ties: bool,
+    all_ties: bool,
 
     pub open_games: Vec<usize>,
     pub col_of_game: Vec<Option<usize>>,
@@ -224,6 +224,11 @@ impl<'a> SeasonCegarSolver<'a> {
         all_ties: bool,
         week_games: &[usize],
     ) -> Self {
+        // A question is asked in the plain reading of a tie the rules cannot break: a completion is a counterexample
+        // when some resolution makes it one. No caller asks for the other reading ("under every resolution"), and
+        // the models here are not written for it: under it they answered with completions that hold under some
+        // resolution only (Codex, review of phase 1 step 2).
+        assert!(!all_ties, "the all-ties reading is not a mode of a question");
         let mut base = baseline.clone();
         let mut in_week = vec![false; idx.game_ids.len()];
         for &wg in week_games {
@@ -2570,7 +2575,6 @@ impl<'a> SeasonCegarSolver<'a> {
                 self.team,
                 self.target,
                 self.want_make,
-                self.all_ties,
                 self.open_games.clone(),
                 self.col_of_game.clone(),
                 self.week_games.clone(),
@@ -2593,7 +2597,6 @@ impl<'a> SeasonCegarSolver<'a> {
                 self.team,
                 self.target,
                 self.want_make,
-                self.all_ties,
                 self.open_games.clone(),
                 self.col_of_game.clone(),
                 self.week_games.clone(),

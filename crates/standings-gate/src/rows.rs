@@ -7,9 +7,11 @@
 //! So: build the model as the engine builds it for a week question (the team's later games settled first), give
 //! every other open game a random result, and ask the seeding code whether that completion is a counterexample. If
 //! it is, pin the model to it: the model must be feasible. With `learned`, completions that are not counterexamples
-//! are put to a second copy of the model as ways with a few games left free, so that it learns correction rows; what
-//! it answers there is compared with every completion of those free games, and every counterexample seen before
-//! must still be feasible afterwards.
+//! are put to a second copy of the model, alone or as ways with a few games left free, so that it learns correction
+//! rows; what it answers there is compared with every completion of those free games, and every counterexample seen
+//! before must still be feasible afterwards.
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use standings_clinch::cegar::CegarAnswer;
 use standings_clinch::highs_cegar::HighsCegarBackend;
@@ -59,8 +61,6 @@ impl RowReport {
 }
 
 const MODELS: [(bool, &str); 2] = [(false, "linear"), (true, "full")];
-/// Correction rows a model may add on one question before the test gives up on it.
-const MAX_CORRECTIONS: usize = 256;
 
 pub fn row_test(season: &Season, opts: &RowOptions) -> RowReport {
     let mut report = RowReport::default();
@@ -77,7 +77,17 @@ pub fn row_test(season: &Season, opts: &RowOptions) -> RowReport {
             for (m, (want_make, wins_out)) in [(false, false), (true, false), (false, true)].into_iter().enumerate() {
                 let mut rng = Rng::new(opts.seed ^ ((team as u64) << 16) ^ ((t as u64) << 8) ^ m as u64);
                 let list = List { team, target, want_make, wins_out };
-                one_list(season, &list, opts, &mut rng, &mut report);
+                // A panic while a model is built or corrected is a fault of the engine, reported like the others.
+                let caught = catch_unwind(AssertUnwindSafe(|| one_list(season, &list, opts, &mut rng, &mut report)));
+                if let Err(panic) = caught {
+                    let message = panic
+                        .downcast_ref::<String>()
+                        .map(String::as_str)
+                        .or_else(|| panic.downcast_ref::<&str>().copied())
+                        .unwrap_or("no message");
+                    report.undecided += 1;
+                    report.fail(format!("FAIL {} panic: {message}", list.label(season)));
+                }
             }
         }
     }
@@ -161,7 +171,6 @@ impl<'a> Question<'a> {
             team,
             target,
             want_make,
-            false,
             self.open.clone(),
             self.col_of_game.clone(),
             self.open.clone(),
@@ -240,7 +249,7 @@ pub fn replay(season: &Season, lines: &str) -> Result<RowReport, String> {
         report.counterexamples += 1;
         let cube: Vec<u8> = results.iter().map(|&r| mask_of(r)).collect();
         for (model, &(_, name)) in q.models(false).iter_mut().zip(&MODELS) {
-            match model.solve_cube_capped(&cube, Some(MAX_CORRECTIONS), None) {
+            match model.solve_cube(&cube, None) {
                 CegarAnswer::Sat { .. } => {}
                 CegarAnswer::Unsat { .. } => {
                     report.excluded += 1;
@@ -301,7 +310,7 @@ fn one_list(season: &Season, list: &List, opts: &RowOptions, rng: &mut Rng, repo
             let cube: Vec<u8> = results.iter().map(|&r| mask_of(r)).collect();
             let models = plain.get_or_insert_with(|| q.models(opts.wrong_row));
             for (model, &(_, name)) in models.iter_mut().zip(&MODELS) {
-                match model.solve_cube_capped(&cube, Some(MAX_CORRECTIONS), None) {
+                match model.solve_cube(&cube, None) {
                     CegarAnswer::Sat { .. } => {}
                     CegarAnswer::Unsat { .. } => {
                         report.excluded += 1;
@@ -317,9 +326,10 @@ fn one_list(season: &Season, list: &List, opts: &RowOptions, rng: &mut Rng, repo
                 seen.push(results);
             }
         } else if opts.learned {
-            // A way around this completion with two to four games left free.
+            // A way around this completion with two to four games left free, or the completion alone, so that the
+            // model learns from exactly this rejected assignment.
             let mut free: Vec<usize> = Vec::new();
-            let wanted = 2 + rng.below(3) as usize;
+            let wanted = if rng.below(3) == 0 { 0 } else { 2 + rng.below(3) as usize };
             for _ in 0..16 {
                 let k = rng.below(open.len() as u64) as usize;
                 if free.len() < wanted && !free.contains(&k) && !(wins_out && own.contains(&k)) {
@@ -346,7 +356,7 @@ fn one_list(season: &Season, list: &List, opts: &RowOptions, rng: &mut Rng, repo
             }
             let models = taught.get_or_insert_with(|| q.models(opts.wrong_row));
             for (model, &(_, name)) in models.iter_mut().zip(&MODELS) {
-                match model.solve_cube_capped(&cube, Some(MAX_CORRECTIONS), None) {
+                match model.solve_cube(&cube, None) {
                     CegarAnswer::Sat { witness_results, .. } => {
                         let found: Vec<Outcome> = open.iter().map(|&g| witness_results[g]).collect();
                         let in_way = found.iter().zip(&cube).all(|(&r, &m)| (mask_of(r) & m) != 0);
@@ -375,7 +385,7 @@ fn one_list(season: &Season, list: &List, opts: &RowOptions, rng: &mut Rng, repo
         for results in &seen {
             let cube: Vec<u8> = results.iter().map(|&r| mask_of(r)).collect();
             for (model, &(_, name)) in models.iter_mut().zip(&MODELS) {
-                match model.solve_cube_capped(&cube, Some(MAX_CORRECTIONS), None) {
+                match model.solve_cube(&cube, None) {
                     CegarAnswer::Sat { .. } => {}
                     CegarAnswer::Unsat { .. } => {
                         report.excluded += 1;

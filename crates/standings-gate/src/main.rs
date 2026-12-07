@@ -4,8 +4,13 @@
 //!
 //! gate quick | full [--jobs N] [--workers N] [--total-ms N] [--keep DIR]
 //!
+//! gate input <season>
+//!
 //! `<what>` is `weeks` (the benchmark weeks), `quick` (the weeks in `data/quick.txt`, which the engine finishes within
-//! a minute), `seasons` (the small hand-built seasons), `all`, the name of one of them, or a path to an input file; `<season>` is one such name or path. `check` looks at 200 ways and 300 outside
+//! a minute), `seasons` (the small seasons in `data/seasons`), `all`, the name of one of them, `random:<first>-<last>`
+//! (random small seasons by seed, each also known as `random-<seed>`), or a path to an input file; `<season>` is one
+//! such name or path. `input` prints a season's input file, which is how a random season that showed a fault is
+//! stored. `check` looks at 200 ways and 300 outside
 //! results of each list unless told otherwise; `--full` looks at everything. A command ends with a failure status
 //! when its check finds anything.
 //!
@@ -17,8 +22,10 @@
 //! Name that Python in `STANDINGS_PYTHON` unless `python3` or `python` on the path has it. Without it the row test
 //! reports every question as unanswered.
 //!
-//! The two tiers of the gate: `quick` is the row test on the small seasons and the quick weeks, then `weeks --check`
-//! on the quick weeks; `full` is the row test with learned rows on everything, then `weeks --check` on all 39 weeks.
+//! The two tiers of the gate: `quick` is the row test on the quick weeks, the row test with learned rows on the small
+//! seasons and sixty random ones (thirty of each kind), then `weeks --check` on the quick weeks; `full` is the row
+//! test with learned rows on all 39 weeks, the small seasons and two thousand random ones, then `weeks --check` on
+//! all 39 weeks.
 
 use std::process::ExitCode;
 use std::sync::Mutex;
@@ -33,7 +40,7 @@ use serde_json::Value;
 use standings_gate::check::{CheckOptions, check_output};
 use standings_gate::lists::{ListReport, compare_lists, compare_statuses, load_expected};
 use standings_gate::rows::{RowOptions, RowReport, replay, row_test};
-use standings_gate::{data_dir, data_names, input_path, load_season, read_text};
+use standings_gate::{data_dir, data_names, input_path, load_input, load_season, read_text};
 
 struct Args {
     flags: Vec<String>,
@@ -98,7 +105,14 @@ fn expand(what: &[String]) -> Vec<String> {
                 names.extend(data_names("seasons", ".input.json"));
                 names.extend(data_names("weeks", ".input.json.gz"));
             }
-            other => names.push(other.to_string()),
+            other => match other.strip_prefix("random:").and_then(|range| range.split_once('-')) {
+                // `random:1-200`: the random small seasons with these seeds.
+                Some((first, last)) => {
+                    let (first, last): (u64, u64) = (first.parse().unwrap_or(1), last.parse().unwrap_or(0));
+                    names.extend((first..=last).map(|seed| format!("random-{seed}")));
+                }
+                None => names.push(other.to_string()),
+            },
         }
     }
     names
@@ -156,10 +170,13 @@ fn rows(args: &Args) -> Result<bool, String> {
     let mut counterexamples: Vec<String> = Vec::new();
     for (i, result) in done {
         let r = result?;
-        println!(
-            "rows {}: lists {} samples {} counterexamples {} excluded {} undecided {}",
-            names[i], r.lists, r.samples, r.counterexamples, r.excluded, r.undecided
-        );
+        // With many seasons, a line only for those that failed.
+        if names.len() <= 60 || r.failed() {
+            println!(
+                "rows {}: lists {} samples {} counterexamples {} excluded {} undecided {}",
+                names[i], r.lists, r.samples, r.counterexamples, r.excluded, r.undecided
+            );
+        }
         total.lists += r.lists;
         total.samples += r.samples;
         total.counterexamples += r.counterexamples;
@@ -169,9 +186,7 @@ fn rows(args: &Args) -> Result<bool, String> {
         counterexamples.extend(r.counterexample_lines);
     }
     if let Some(path) = args.value("--counterexamples") {
-        std::fs::write(path, counterexamples.join("
-") + "
-").map_err(|e| format!("{path}: {e}"))?;
+        std::fs::write(path, counterexamples.join("\n") + "\n").map_err(|e| format!("{path}: {e}"))?;
     }
     println!(
         "rows TOTAL: lists {} samples {} counterexamples {} excluded {} undecided {} ({:.0} s)",
@@ -395,13 +410,21 @@ fn tier(full: bool, args: &Args) -> Result<bool, String> {
     let pass = |names: &[&str]| -> Vec<String> {
         names.iter().filter_map(|n| args.value(n).map(|v| [n.to_string(), v.to_string()])).flatten().collect()
     };
-    let mut row_flags = pass(&["--jobs"]);
-    row_flags.extend(["--samples".to_string(), "200".to_string()]);
-    if full {
-        row_flags.push("--learned".to_string());
-    }
     let what = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
-    let rows_ok = rows(&Args { flags: row_flags, rest: what(if full { &["all"] } else { &["seasons", "quick"] }) })?;
+    let row_flags = |samples: &str, learned: bool| {
+        let mut flags = pass(&["--jobs"]);
+        flags.extend(["--samples".to_string(), samples.to_string()]);
+        if learned {
+            flags.push("--learned".to_string());
+        }
+        flags
+    };
+    // The weeks, then the small seasons, stored and random, which always run with learned rows.
+    let weeks_rows = rows(&Args { flags: row_flags("200", full), rest: what(if full { &["weeks"] } else { &["quick"] }) })?;
+    let small: [&str; 3] =
+        if full { ["seasons", "random:1-1000", "random:1000001-1001000"] } else { ["seasons", "random:1-30", "random:1000001-1000030"] };
+    let small_rows = rows(&Args { flags: row_flags("120", true), rest: what(&small) })?;
+    let rows_ok = weeks_rows && small_rows;
     let mut week_flags = pass(&["--jobs", "--workers", "--total-ms", "--keep"]);
     week_flags.push("--check".to_string());
     let weeks_ok = weeks(&Args { flags: week_flags, rest: what(if full { &["weeks"] } else { &["quick"] }) })?;
@@ -411,7 +434,7 @@ fn tier(full: bool, args: &Args) -> Result<bool, String> {
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let Some(command) = argv.first() else {
-        eprintln!("usage: gate rows|check|weeks|quick|full ... (see the head of crates/standings-gate/src/main.rs)");
+        eprintln!("usage: gate rows|check|weeks|quick|full|input ... (see the head of crates/standings-gate/src/main.rs)");
         return ExitCode::from(2);
     };
     let result = parse(&argv[1..]).and_then(|args| match command.as_str() {
@@ -420,6 +443,13 @@ fn main() -> ExitCode {
         "weeks" => weeks(&args),
         "quick" => tier(false, &args),
         "full" => tier(true, &args),
+        "input" => match args.rest.as_slice() {
+            [name] => load_input(name).map(|input| {
+                println!("{}", serde_json::to_string(&input).expect("an input file is plain data"));
+                true
+            }),
+            _ => Err("input: name one season".to_string()),
+        },
         other => Err(format!("unknown command {other}")),
     });
     match result {

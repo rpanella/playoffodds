@@ -2,10 +2,12 @@
 //! seeding code of `standings-core`, which is the reference for what a finished season means.
 //!
 //! The data they run on is in `data/`: the 39 benchmark weeks (`weeks/`, seasons as they stood before a week) and
-//! small hand-built seasons for ties that real weeks rarely produce (`seasons/`).
+//! small seasons for ties that real weeks rarely produce (`seasons/`). More small seasons are made at random
+//! (`random.rs`).
 
 pub mod check;
 pub mod lists;
+pub mod random;
 pub mod rows;
 
 use std::io::Read;
@@ -28,10 +30,13 @@ pub struct Season {
 
 impl Season {
     pub fn load(name: &str, path: &Path) -> Result<Self, String> {
-        let input = read_input(path)?;
+        Self::from_input(name, &read_input(path)?)
+    }
+
+    pub fn from_input(name: &str, input: &StandingsInput) -> Result<Self, String> {
         let rules = select_rules(&input.league, input.season)?;
         let (idx, baseline) =
-            prepare_season(&input, Some(rules.conferences)).map_err(|e| format!("{name}: {}", e.0))?;
+            prepare_season(input, Some(rules.conferences)).map_err(|e| format!("{name}: {}", e.0))?;
         let (_, week, _) = select_this_week(&idx, &baseline).map_err(|e| format!("{name}: {}", e.0))?;
         Ok(Self { name: name.to_string(), rules, idx, baseline, week })
     }
@@ -73,8 +78,24 @@ pub fn input_path(name: &str) -> Result<PathBuf, String> {
     }
 }
 
-/// A benchmark week, a small season by name, or an input file by path.
+/// The seed of a random small season named `random-<seed>`.
+pub fn random_seed(name: &str) -> Option<u64> {
+    name.strip_prefix("random-").and_then(|seed| seed.parse().ok())
+}
+
+/// The input of a benchmark week, a small season by name, a random small season, or an input file by path.
+pub fn load_input(name: &str) -> Result<StandingsInput, String> {
+    match random_seed(name) {
+        Some(seed) => Ok(random::random_input(seed)),
+        None => read_input(&input_path(name)?),
+    }
+}
+
+/// A benchmark week, a small season by name, a random small season (`random-<seed>`), or an input file by path.
 pub fn load_season(name: &str) -> Result<Season, String> {
+    if let Some(seed) = random_seed(name) {
+        return Season::from_input(name, &random::random_input(seed));
+    }
     let path = input_path(name)?;
     let stem = Path::new(name).file_name().and_then(|n| n.to_str()).unwrap_or(name);
     Season::load(stem.split('.').next().unwrap_or(stem), &path)

@@ -52,7 +52,6 @@ pub struct HighsCegarBackend<'a> {
     team: usize,
     target: ClinchTarget,
     want_make: bool,
-    all_ties: bool,
 
     open_games: Vec<usize>,
     col_of_game: Vec<Option<usize>>,
@@ -106,6 +105,9 @@ pub struct HighsCegarBackend<'a> {
 }
 
 impl<'a> HighsCegarBackend<'a> {
+    /// The model of one list's questions. It is a model of the plain reading of a tie the rules cannot break (a
+    /// completion is a counterexample when some resolution makes it one) and of no other: its correction rows are
+    /// written for that reading, which is why there is no parameter for it.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         idx: &'a SeasonIndex,
@@ -114,7 +116,6 @@ impl<'a> HighsCegarBackend<'a> {
         team: usize,
         target: ClinchTarget,
         want_make: bool,
-        all_ties: bool,
         open_games: Vec<usize>,
         col_of_game: Vec<Option<usize>>,
         week_games: Vec<usize>,
@@ -183,7 +184,6 @@ impl<'a> HighsCegarBackend<'a> {
             team,
             target,
             want_make,
-            all_ties,
             open_games,
             col_of_game,
             week_games,
@@ -470,14 +470,15 @@ impl<'a> HighsCegarBackend<'a> {
                         }
                     }
                     let (ht, hdt) = self.h2h_expr(self.team, set_cs);
-                    if hdt <= 0 {
+                    // The head-to-head step is skipped unless every club of the tie has a game against another
+                    // of them (`standings-core`, `best_ratio`). A member without one was left out of this test,
+                    // and the rows then excluded real division winners (found by the random seasons 103, 566,
+                    // 658 and 700; the first is stored as `division-tie-with-a-club-outside-the-head-to-head`).
+                    if hdt <= 0 || members.iter().any(|&m| self.h2h_expr(m, set_cs).1 <= 0) {
                         continue;
                     }
                     for &r in &members {
                         let (hr, hdr) = self.h2h_expr(r, set_cs);
-                        if hdr <= 0 {
-                            continue;
-                        }
                         let diff_r_gt_t = MipExpr::cross_diff(&hr, hdt, &ht, hdr);
                         let r_gt_t = self.ge_col(&diff_r_gt_t, 1);
                         let mut cl_some = guard_neg.clone();
@@ -2466,7 +2467,7 @@ impl<'a> HighsCegarBackend<'a> {
                         self.team,
                         self.target,
                         self.want_make,
-                        self.all_ties,
+                        false,
                         Some(&mut trace_buf),
                     );
                     if ok {
@@ -2497,6 +2498,10 @@ impl<'a> HighsCegarBackend<'a> {
                     if hit_sov_or_sos {
                         self.used_sov = true;
                     }
+                    // Progress: whatever the correction row covers, this assignment of the open games is not a
+                    // counterexample and cannot be proposed again, at once or after others.
+                    let rejected = self.assignment_lits(&vals);
+                    self.model.add_clause(&rejected);
                     if !self.enable_mccormick && self.want_make && hit_sov {
                         sov_cuts_here += 1;
                         if sov_cuts_here >= 8 && max_cuts.is_some() {
@@ -2726,7 +2731,7 @@ impl<'a> HighsCegarBackend<'a> {
                         self.team,
                         self.target,
                         self.want_make,
-                        self.all_ties,
+                        false,
                         Some(&mut check_trace),
                     ) {
                         self.scratch = trial;
@@ -2849,7 +2854,7 @@ impl<'a> HighsCegarBackend<'a> {
                             self.team,
                             self.target,
                             self.want_make,
-                            self.all_ties,
+                            false,
                             None,
                         ) {
                             self.scratch = candidate;
@@ -2917,7 +2922,7 @@ impl<'a> HighsCegarBackend<'a> {
                         self.team,
                         self.target,
                         self.want_make,
-                        self.all_ties,
+                        false,
                         None,
                     ) {
                         self.scratch = candidate;
@@ -2948,7 +2953,7 @@ impl<'a> HighsCegarBackend<'a> {
             self.team,
             self.target,
             self.want_make,
-            self.all_ties,
+            false,
             None,
         ) {
             self.scratch = candidate;
@@ -2963,6 +2968,11 @@ impl<'a> HighsCegarBackend<'a> {
         let mut neg_clause: Vec<(i32, bool)> = Vec::new();
 
         let g_t = i64::from(self.idx.scheduled_games_count[self.team]);
+        if g_t == 0 {
+            // A team without a game has a model without rows about its rivals, so there is no premise to negate;
+            // the caller's row for the rejected assignment is the whole correction.
+            return;
+        }
         let t_num = self.scratch.pct_num(self.team);
         let own_div = self.idx.div_of[self.team];
 
@@ -2973,11 +2983,25 @@ impl<'a> HighsCegarBackend<'a> {
             self.team,
             ClinchTarget::Division,
             true,
-            self.all_ties,
+            false,
             None,
         );
+        // `won_own_div` is "under some resolution of a tie the rules cannot break". A division title puts the team
+        // in the playoffs whatever the other divisions do only when it holds under every resolution: where the title
+        // hangs on such a tie, the team's place can still depend on the wild-card race it falls into otherwise.
+        let always_won_own_div = won_own_div
+            && !verify_completion(
+                self.idx,
+                &self.scratch,
+                self.rules,
+                self.team,
+                ClinchTarget::Division,
+                false,
+                false,
+                None,
+            );
         let own_div_only = (self.target == ClinchTarget::TopSeed && self.want_make && !won_own_div)
-            || (self.target == ClinchTarget::Playoffs && !self.want_make && won_own_div);
+            || (self.target == ClinchTarget::Playoffs && !self.want_make && always_won_own_div);
 
         let mut total_gt = 0usize;
         let mut div_has_above = [false; 16];
@@ -3076,8 +3100,10 @@ impl<'a> HighsCegarBackend<'a> {
         }
         let mut spoofed_div: Option<(usize, i32)> = None;
         if use_top_dw_proj {
-            let check_set = surv_conf_proj.unwrap_or(seeding_entrants);
-            for c_win in check_set.iter() {
+            // Every club that entered the seeding is looked at. A division winner that dropped out before the
+            // conference-record step can be the one the model has wrong, and a row built without it excluded a
+            // real top seed (Codex, review of phase 1 step 2; the season `top-seed-division-winner-misjudged`).
+            for c_win in seeding_entrants.iter() {
                 if c_win != self.team
                     && let Some(dw_c) = self.top_dw_cols[c_win]
                     && self.sol_buf[dw_c as usize] == 0
@@ -3106,7 +3132,7 @@ impl<'a> HighsCegarBackend<'a> {
                             u,
                             ClinchTarget::Division,
                             true,
-                            self.all_ties,
+                            false,
                             None,
                         )
                 }) && let Some(dw_c) = self.wc_miss_dw_cols[c_win]
@@ -3522,19 +3548,22 @@ impl<'a> HighsCegarBackend<'a> {
             }
         }
 
-        // Fallback full-nogood safety net if `neg_clause` were ever empty (should never happen,
-        // e.g. pure coin-toss at equal records with 0 rivals—impossible—or degenerate 0-step trace).
-        if neg_clause.is_empty() {
-            for (k, &v) in vals.iter().enumerate() {
-                match v {
-                    2 => neg_clause.push((self.wh_cols[k], false)),
-                    1 => neg_clause.push((self.wt_cols[k], false)),
-                    _ => neg_clause.push((self.wha_cols[k], true)),
-                }
-            }
+        // A candidate that left no premise to negate is covered by the row that excludes its assignment.
+        if !neg_clause.is_empty() {
+            self.model.add_clause(&neg_clause);
         }
+    }
 
-        self.model.add_clause(&neg_clause);
+    /// The clause that excludes exactly one assignment of the open games (`vals[k]`: the home side's points).
+    fn assignment_lits(&self, vals: &[i32]) -> Vec<(i32, bool)> {
+        vals.iter()
+            .enumerate()
+            .map(|(k, &v)| match v {
+                2 => (self.wh_cols[k], false),
+                1 => (self.wt_cols[k], false),
+                _ => (self.wha_cols[k], true),
+            })
+            .collect()
     }
 
     fn get_or_build_exact_sov(&mut self, club: usize) -> Option<(i32, i64, Vec<(i32, i64)>)> {
@@ -3718,7 +3747,10 @@ impl<'a> HighsCegarBackend<'a> {
                 den += wins * 2 * i64::from(self.idx.scheduled_games_count[o]);
             }
         }
-        (total, den)
+        // A club that has beaten nobody has a strength of victory of 0/1 (`standings-core`, `apply_sov`). With a
+        // zero here the comparison was left out of the premises and the row excluded real counterexamples (Codex,
+        // review of phase 1 step 2; the season `winless-club-at-strength-of-victory`).
+        (total, den.max(1))
     }
 
     fn try_post_local_sov_dominance(&mut self, w: usize, vals: &[i32]) {
