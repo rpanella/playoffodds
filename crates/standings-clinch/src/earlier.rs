@@ -1,5 +1,4 @@
-//! Carry validated ways from earlier scenario runs of the same week (`D86`),
-//! supporting both standard game conditions and structured `at_least` SOV conditions.
+//! Carry validated ways from earlier scenario runs of the same week (`D86`).
 
 use std::collections::{HashMap, HashSet};
 
@@ -10,9 +9,7 @@ use standings_core::{
 };
 
 use crate::implicants::{Cube, MASK_ANY, MASK_AWAY, MASK_HOME, MASK_TIE};
-use crate::scenarios::{
-    GameResult, ScenarioCondition, ScenarioOutcome, ScenariosOutput, SovThresholdWay,
-};
+use crate::scenarios::{GameResult, ScenarioOutcome, ScenariosOutput};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EarlierScenarios {
@@ -33,14 +30,8 @@ pub struct EarlierReport {
     pub ways: usize,
 }
 
-#[derive(Debug, Clone)]
-pub enum CarriedWay {
-    Cube(Cube),
-    Sov(SovThresholdWay),
-}
-
 pub struct EarlierWaysResult {
-    pub ways: HashMap<(String, ClinchTarget, ScenarioOutcome), Vec<CarriedWay>>,
+    pub ways: HashMap<(String, ClinchTarget, ScenarioOutcome), Vec<Cube>>,
     pub by_solver: HashSet<(String, ClinchTarget, ScenarioOutcome)>,
     pub reports: Vec<EarlierReport>,
 }
@@ -54,8 +45,7 @@ pub fn earlier_ways(
     method: &str,
     week_games: &[usize],
 ) -> EarlierWaysResult {
-    let mut ways: HashMap<(String, ClinchTarget, ScenarioOutcome), Vec<CarriedWay>> =
-        HashMap::new();
+    let mut ways: HashMap<(String, ClinchTarget, ScenarioOutcome), Vec<Cube>> = HashMap::new();
     let mut by_solver: HashSet<(String, ClinchTarget, ScenarioOutcome)> = HashSet::new();
     let mut reports: Vec<EarlierReport> = Vec::with_capacity(earlier.len());
 
@@ -90,118 +80,37 @@ pub fn earlier_ways(
             let key = (sc.team.clone(), sc.target, sc.outcome);
             for alternative in &sc.alternatives {
                 let mut cube: Cube = vec![MASK_ANY; week_games.len()];
-                let mut sov_part: Option<(Vec<(usize, bool)>, u32)> = None;
                 let mut holds = true;
 
-                for cond in alternative {
-                    match cond {
-                        ScenarioCondition::Game(gc) => {
-                            let Some(&g) = idx.game_index.get(&gc.game) else {
-                                holds = false;
-                                break;
-                            };
-                            let bits = results_to_mask(&gc.results);
-                            if baseline.result[g] != Outcome::Unplayed {
-                                let actual_bit = outcome_to_mask(baseline.result[g]);
-                                if (bits & actual_bit) == 0 {
-                                    holds = false;
-                                    break;
-                                }
-                                continue;
-                            }
-                            let Some(&v) = position.get(&g) else {
-                                holds = false;
-                                break;
-                            };
-                            cube[v] &= bits;
-                            if cube[v] == 0 {
-                                holds = false;
-                                break;
-                            }
+                for gc in alternative {
+                    let Some(&g) = idx.game_index.get(&gc.game) else {
+                        holds = false;
+                        break;
+                    };
+                    let bits = results_to_mask(&gc.results);
+                    if baseline.result[g] != Outcome::Unplayed {
+                        let actual_bit = outcome_to_mask(baseline.result[g]);
+                        if (bits & actual_bit) == 0 {
+                            holds = false;
+                            break;
                         }
-                        ScenarioCondition::AtLeast {
-                            min_half_wins,
-                            games,
-                            ..
-                        } => {
-                            if sov_part.is_some() {
-                                holds = false;
-                                break;
-                            }
-                            let mut rem_need = *min_half_wins as i32;
-                            let mut rem_vars: Vec<(usize, bool)> = Vec::new();
-                            for gc in games {
-                                let Some(&g) = idx.game_index.get(&gc.game) else {
-                                    holds = false;
-                                    break;
-                                };
-                                let favor_home = gc.results.contains(&GameResult::Home)
-                                    && !gc.results.contains(&GameResult::Away);
-                                if baseline.result[g] != Outcome::Unplayed {
-                                    let hp = i32::from(baseline.result[g].home_points());
-                                    let earned = if favor_home { hp } else { 2 - hp };
-                                    rem_need -= earned;
-                                } else {
-                                    let Some(&v) = position.get(&g) else {
-                                        holds = false;
-                                        break;
-                                    };
-                                    rem_vars.push((v, favor_home));
-                                }
-                            }
-                            if !holds {
-                                break;
-                            }
-                            if rem_need <= 0 {
-                                // Already satisfied by final games!
-                                continue;
-                            }
-                            let max_rem = 2 * (rem_vars.len() as i32);
-                            if rem_need > max_rem {
-                                holds = false;
-                                break;
-                            }
-                            if rem_need == max_rem {
-                                // Every remaining game must be a win
-                                for (v, fh) in rem_vars {
-                                    cube[v] &= if fh { MASK_HOME } else { MASK_AWAY };
-                                    if cube[v] == 0 {
-                                        holds = false;
-                                        break;
-                                    }
-                                }
-                                if !holds {
-                                    break;
-                                }
-                            } else if rem_vars.len() == 1 {
-                                // `rem_need == 1` on 1 game => win_or_tie!
-                                let (v, fh) = rem_vars[0];
-                                let win_bit = if fh { MASK_HOME } else { MASK_AWAY };
-                                cube[v] &= win_bit | MASK_TIE;
-                                if cube[v] == 0 {
-                                    holds = false;
-                                    break;
-                                }
-                            } else {
-                                sov_part = Some((rem_vars, rem_need as u32));
-                            }
-                        }
+                        continue;
+                    }
+                    let Some(&v) = position.get(&g) else {
+                        holds = false;
+                        break;
+                    };
+                    cube[v] &= bits;
+                    if cube[v] == 0 {
+                        holds = false;
+                        break;
                     }
                 }
 
                 if !holds {
                     continue;
                 }
-                let entry_ways = ways.entry(key.clone()).or_default();
-                if let Some((sov_vars, min_half_wins)) = sov_part {
-                    entry_ways.push(CarriedWay::Sov(SovThresholdWay {
-                        direct_cube: cube,
-                        sov_vars,
-                        min_half_wins,
-                    }));
-                } else {
-                    entry_ways.push(CarriedWay::Cube(cube));
-                }
+                ways.entry(key.clone()).or_default().push(cube);
                 if sc.by_solver {
                     by_solver.insert(key.clone());
                 }

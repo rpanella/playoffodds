@@ -12,8 +12,8 @@ use standings_clinch::standings_core::{
     prepare_season, select_rules,
 };
 use standings_clinch::{
-    ClinchOptions, ClinchQuestion, ClinchState, EarlierScenarios, GameResult, ReproveAnswer,
-    ReproveClaim, ReproveOptions, ScenarioCondition, ScenarioOptions, ScenarioOutcome,
+    ClinchOptions, ClinchQuestion, ClinchState, EarlierScenarios, GameCondition, GameResult, ReproveAnswer,
+    ReproveClaim, ReproveOptions, ScenarioOptions, ScenarioOutcome,
     ScenariosOutput, compute_clinch, compute_scenarios, reprove_claims,
 };
 
@@ -399,83 +399,26 @@ fn digit_at(mut combo: usize, pos: usize) -> usize {
     combo % 3
 }
 
-fn alt_holds(alt: &[ScenarioCondition], week: &[String], combo: usize) -> bool {
-    for cond in alt {
-        match cond {
-            ScenarioCondition::Game(gc) => {
-                let pos = week.iter().position(|g| g == &gc.game).unwrap();
-                let d = digit_at(combo, pos);
-                let mut m = 0u8;
-                for r in &gc.results {
-                    m |= match r {
-                        GameResult::Home => MASK_HOME,
-                        GameResult::Away => MASK_AWAY,
-                        GameResult::Tie => MASK_TIE,
-                    };
-                }
-                if ((m >> d) & 1) == 0 {
-                    return false;
-                }
-            }
-            ScenarioCondition::AtLeast {
-                min_half_wins,
-                games,
-                ..
-            } => {
-                let mut hw = 0u32;
-                for gc in games {
-                    let pos = week.iter().position(|g| g == &gc.game).unwrap();
-                    let d = digit_at(combo, pos);
-                    let fav_home = gc.results.contains(&GameResult::Home)
-                        && !gc.results.contains(&GameResult::Away);
-                    hw += match d {
-                        0 => {
-                            if fav_home {
-                                2
-                            } else {
-                                0
-                            }
-                        }
-                        1 => {
-                            if fav_home {
-                                0
-                            } else {
-                                2
-                            }
-                        }
-                        2 => 1,
-                        _ => unreachable!(),
-                    };
-                }
-                if hw < *min_half_wins {
-                    return false;
-                }
-            }
-        }
-    }
-    true
+fn alt_holds(alt: &[GameCondition], week: &[String], combo: usize) -> bool {
+    let cube = as_cube(alt, week);
+    (0..week.len()).all(|pos| ((cube[pos] >> digit_at(combo, pos)) & 1) != 0)
 }
 
-fn try_as_cube(alt: &[ScenarioCondition], week: &[String]) -> Option<Cube> {
+fn as_cube(alt: &[GameCondition], week: &[String]) -> Cube {
     let mut c = vec![MASK_ANY; week.len()];
-    for cond in alt {
-        match cond {
-            ScenarioCondition::Game(gc) => {
-                let pos = week.iter().position(|g| g == &gc.game).unwrap();
-                let mut m = 0u8;
-                for r in &gc.results {
-                    m |= match r {
-                        GameResult::Home => MASK_HOME,
-                        GameResult::Away => MASK_AWAY,
-                        GameResult::Tie => MASK_TIE,
-                    };
-                }
-                c[pos] = m;
-            }
-            ScenarioCondition::AtLeast { .. } => return None,
+    for gc in alt {
+        let pos = week.iter().position(|g| g == &gc.game).unwrap();
+        let mut m = 0u8;
+        for r in &gc.results {
+            m |= match r {
+                GameResult::Home => MASK_HOME,
+                GameResult::Away => MASK_AWAY,
+                GameResult::Tie => MASK_TIE,
+            };
         }
+        c[pos] &= m;
     }
-    Some(c)
+    c
 }
 
 fn in_cube(c: &[u8], mut combo: usize) -> bool {
@@ -604,7 +547,8 @@ fn matches_unreduced_brute_force_oracle_across_all_19_random_seasons() {
                         );
                     }
                 }
-                if let Some(c) = try_as_cube(alt, &sc_out.games) {
+                let c = as_cube(alt, &sc_out.games);
+                {
                     // Prime check: widening any game by any single outcome must include a non-deciding combo
                     for v in 0..c.len() {
                         for bit in [MASK_HOME, MASK_AWAY, MASK_TIE] {
@@ -623,22 +567,6 @@ fn matches_unreduced_brute_force_oracle_across_all_19_random_seasons() {
                             );
                         }
                     }
-                } else {
-                    // AtLeast primality check: lowering min_half_wins by 1 must include a non-deciding combo!
-                    let mut loosened = alt.clone();
-                    for cond in &mut loosened {
-                        if let ScenarioCondition::AtLeast { min_half_wins, .. } = cond {
-                            *min_half_wins -= 1;
-                        }
-                    }
-                    let has_counter = (0..o.combos).any(|combo| {
-                        alt_holds(&loosened, &sc_out.games, combo)
-                            && !o.decides(team, sc.target, sc.outcome, combo)
-                    });
-                    assert!(
-                        has_counter,
-                        "{label}: SOV alt {k} ({alt:?}) is not tight at min_half_wins - 1"
-                    );
                 }
             }
 
@@ -714,21 +642,7 @@ fn fmt_ways(
         .iter()
         .map(|alt| {
             alt.iter()
-                .map(|c| match c {
-                    ScenarioCondition::Game(gc) => format!(
-                        "{} {}",
-                        gc.team,
-                        serde_json::to_value(gc.result).unwrap().as_str().unwrap()
-                    ),
-                    ScenarioCondition::AtLeast {
-                        min_half_wins,
-                        games,
-                        ..
-                    } => {
-                        let teams: Vec<&str> = games.iter().map(|g| g.team.as_str()).collect();
-                        format!("at_least({min_half_wins}: {})", teams.join(","))
-                    }
-                })
+                .map(|gc| format!("{} {}", gc.team, serde_json::to_value(gc.result).unwrap().as_str().unwrap()))
                 .collect()
         })
         .collect()
@@ -1360,36 +1274,8 @@ fn verifies_round2_5_false_list_regressions_and_2024w17_speed() {
     };
 
     let alt_matches_assignment =
-        |alt: &[ScenarioCondition], assign: &HashMap<String, GameResult>| -> bool {
-            for cond in alt {
-                match cond {
-                    ScenarioCondition::Game(gc) => {
-                        let actual = assign.get(&gc.game).copied().unwrap_or(GameResult::Home);
-                        if !gc.results.contains(&actual) {
-                            return false;
-                        }
-                    }
-                    ScenarioCondition::AtLeast {
-                        min_half_wins,
-                        games,
-                        ..
-                    } => {
-                        let mut hw = 0u32;
-                        for gc in games {
-                            let actual = assign.get(&gc.game).copied().unwrap_or(GameResult::Home);
-                            if gc.results.contains(&actual) {
-                                hw += 2;
-                            } else if actual == GameResult::Tie {
-                                hw += 1;
-                            }
-                        }
-                        if hw < *min_half_wins {
-                            return false;
-                        }
-                    }
-                }
-            }
-            true
+        |alt: &[GameCondition], assign: &HashMap<String, GameResult>| -> bool {
+            alt.iter().all(|gc| gc.results.contains(&assign.get(&gc.game).copied().unwrap_or(GameResult::Home)))
         };
 
     // All 5 false-list soundness regressions from Round 2 (`739`), run in multi-team two-pass mode!

@@ -497,3 +497,36 @@ fn a_counterexample_inside_a_kept_way_is_a_fault() {
     assert!(!out.scenarios.iter().any(is_the_list), "the list is not written");
     assert!(out.faults.iter().any(|f| f.contains("nfl-pit") && f.contains("found possible")), "{:?}", out.faults);
 }
+
+/// The engine writes plain ways only and reads no others. A condition that counts wins over several games, as the
+/// engine before the rebuild wrote them, is refused where a list of an earlier output is read and where a claim to
+/// prove again is read. It is refused as well when it has the fields of a plain condition beside its own: read as a
+/// plain one it would say less than it means.
+#[test]
+fn a_condition_that_counts_wins_is_not_read() {
+    let counts_wins = json!({"kind": "at_least", "min_half_wins": 3, "games": [
+        {"game": "g1", "results": ["home"], "team": "a", "result": "win"},
+        {"game": "g2", "results": ["away"], "team": "b", "result": "win"},
+    ]});
+    let plain = json!({"game": "g1", "results": ["home"], "team": "a", "result": "win"});
+    let list = |condition: &Value| json!({"team": "a", "target": "playoffs", "outcome": "eliminate", "complete": true, "alternatives": [[condition]]});
+    assert!(serde_json::from_value::<Scenario>(list(&plain)).is_ok());
+    assert!(serde_json::from_value::<Scenario>(list(&counts_wins)).is_err());
+    let claim = |condition: &Value| json!({"team": "a", "target": "playoffs", "question": "eliminated", "conditions": [condition]});
+    assert!(serde_json::from_value::<ReproveClaim>(claim(&plain)).is_ok());
+    assert!(serde_json::from_value::<ReproveClaim>(claim(&counts_wins)).is_err());
+
+    // Both forms in one object, and each field of the other form on its own.
+    let mut both = counts_wins.clone();
+    for (field, value) in plain.as_object().unwrap() {
+        both[field.as_str()] = value.clone();
+    }
+    assert!(serde_json::from_value::<Scenario>(list(&both)).is_err());
+    assert!(serde_json::from_value::<ReproveClaim>(claim(&both)).is_err());
+    for field in ["kind", "min_half_wins", "games"] {
+        let mut marked = plain.clone();
+        marked[field] = counts_wins[field].clone();
+        assert!(serde_json::from_value::<Scenario>(list(&marked)).is_err(), "a list's condition with `{field}`");
+        assert!(serde_json::from_value::<ReproveClaim>(claim(&marked)).is_err(), "a claim's condition with `{field}`");
+    }
+}

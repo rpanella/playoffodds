@@ -1,5 +1,5 @@
 //! 0-day clinch/elimination statuses and MARCO-driven weekly scenario enumeration,
-//! with pure-Rust post-week witness repair, first-class *k-of-n* SOV (`at_least`) compression,
+//! with pure-Rust post-week witness repair,
 //! `earlier_scenarios` carry (`D86`), and `rayon` multi-worker team parallelism.
 
 use std::collections::HashSet;
@@ -16,6 +16,7 @@ use pumpkin_core::termination::Indefinite;
 use pumpkin_core::variables::{DomainId, Literal, TransformableVariable};
 use pumpkin_core::{Solver, predicate};
 use rayon::prelude::*;
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
 use standings_core::{
@@ -25,7 +26,7 @@ use standings_core::{
 };
 
 use crate::ask::{Answer, AskOptions, Asker, Method, Mode, Proof, Stop};
-use crate::earlier::{CarriedWay, EarlierReport, EarlierScenarios, earlier_ways};
+use crate::earlier::{EarlierReport, EarlierScenarios, earlier_ways};
 use crate::cpsat::solver_available;
 use crate::implicants::{
     Cube, MASK_ANY, MASK_AWAY, MASK_HOME, MASK_TIE, allowed_count, covers, games_set,
@@ -110,13 +111,13 @@ pub enum TeamResult {
     WinOrLoss,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AtLeastKind {
-    AtLeast,
-}
-
+/// One condition of a way: a game of the week and the results the way allows it, told from one club's side.
+///
+/// A condition is read only if it is a plain one. An object that also names a kind, or counts wins over several
+/// games as the engine before the rebuild wrote them, means something else than its plain fields say, so it is
+/// refused, and with it the list and the output it stands in.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "GameConditionAsRead")]
 pub struct GameCondition {
     pub game: String,
     pub results: Vec<GameResult>,
@@ -124,22 +125,36 @@ pub struct GameCondition {
     pub result: TeamResult,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum ScenarioCondition {
-    AtLeast {
-        kind: AtLeastKind,
-        min_half_wins: u32,
-        games: Vec<GameCondition>,
-    },
-    Game(GameCondition),
+#[derive(Deserialize)]
+struct GameConditionAsRead {
+    game: String,
+    results: Vec<GameResult>,
+    team: String,
+    result: TeamResult,
+    #[serde(default)]
+    kind: Option<IgnoredAny>,
+    #[serde(default)]
+    min_half_wins: Option<IgnoredAny>,
+    #[serde(default)]
+    games: Option<IgnoredAny>,
 }
 
-#[derive(Debug, Clone)]
-pub struct SovThresholdWay {
-    pub direct_cube: Cube,
-    pub sov_vars: Vec<(usize, bool)>,
-    pub min_half_wins: u32,
+impl TryFrom<GameConditionAsRead> for GameCondition {
+    type Error = String;
+
+    fn try_from(read: GameConditionAsRead) -> Result<Self, String> {
+        plain_only(read.kind.is_some() || read.min_half_wins.is_some() || read.games.is_some())?;
+        Ok(Self { game: read.game, results: read.results, team: read.team, result: read.result })
+    }
+}
+
+/// Refuses a condition that has a field of the conditions that are not plain ones.
+pub(crate) fn plain_only(has_another_kind: bool) -> Result<(), String> {
+    if has_another_kind {
+        Err("a condition with `kind`, `min_half_wins` or `games` is not a plain one, and only plain ones are read".to_string())
+    } else {
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -148,7 +163,7 @@ pub struct Scenario {
     pub target: ClinchTarget,
     pub outcome: ScenarioOutcome,
     pub complete: bool,
-    pub alternatives: Vec<Vec<ScenarioCondition>>,
+    pub alternatives: Vec<Vec<GameCondition>>,
     #[serde(default)]
     pub cubes: usize,
     #[serde(default)]
@@ -851,18 +866,14 @@ pub fn compute_scenarios(
         clinch_targets: Vec<ClinchTarget>,
         clinch_scenarios: Vec<Scenario>,
         top_clinch_kept: Vec<Cube>,
-        top_clinch_sov: Vec<SovThresholdWay>,
         top_clinch_by_solver: bool,
         div_clinch_kept: Vec<Cube>,
-        div_clinch_sov: Vec<SovThresholdWay>,
         div_clinch_by_solver: bool,
         elim_non_top: Vec<ClinchTarget>,
         elim_non_top_scenarios: Vec<Scenario>,
         playoffs_elim_kept: Vec<Cube>,
-        playoffs_elim_sov: Vec<SovThresholdWay>,
         playoffs_elim_by_solver: bool,
         div_elim_kept: Vec<Cube>,
-        div_elim_sov: Vec<SovThresholdWay>,
         div_elim_by_solver: bool,
         open_top_elim: bool,
         top_elim_scenario: Option<Scenario>,
@@ -892,18 +903,14 @@ pub fn compute_scenarios(
                 clinch_targets,
                 clinch_scenarios: Vec::new(),
                 top_clinch_kept: Vec::new(),
-                top_clinch_sov: Vec::new(),
                 top_clinch_by_solver: false,
                 div_clinch_kept: Vec::new(),
-                div_clinch_sov: Vec::new(),
                 div_clinch_by_solver: false,
                 elim_non_top,
                 elim_non_top_scenarios: Vec::new(),
                 playoffs_elim_kept: Vec::new(),
-                playoffs_elim_sov: Vec::new(),
                 playoffs_elim_by_solver: false,
                 div_elim_kept: Vec::new(),
-                div_elim_sov: Vec::new(),
                 div_elim_by_solver: false,
                 open_top_elim,
                 top_elim_scenario: None,
@@ -911,7 +918,7 @@ pub fn compute_scenarios(
         })
         .collect();
 
-    let empty_ways: Vec<CarriedWay> = Vec::new();
+    let empty_ways: Vec<Cube> = Vec::new();
     let pool = if opts.workers > 1 && team_works.len() > 1 {
         rayon::ThreadPoolBuilder::new()
             .num_threads(opts.workers)
@@ -951,21 +958,6 @@ pub fn compute_scenarios(
         out
     };
 
-    let merge_inherited_sov =
-        |a: &[SovThresholdWay], b: &[SovThresholdWay]| -> Vec<SovThresholdWay> {
-            let mut out: Vec<SovThresholdWay> = a.to_vec();
-            for s in b {
-                if !out.iter().any(|x| {
-                    covers(&x.direct_cube, &s.direct_cube)
-                        && x.sov_vars == s.sov_vars
-                        && x.min_half_wins <= s.min_half_wins
-                }) {
-                    out.push(s.clone());
-                }
-            }
-            out
-        };
-
     // Phase 1: Clinch lists across all teams (`TopSeed => Division => Playoffs`).
     let run_clinch_team = |tw: &mut TeamWork, q_lim: Option<Duration>, retry_only: bool| {
         let last_pass = retry_only || !use_two_pass;
@@ -975,20 +967,14 @@ pub fn compute_scenarios(
             if retry_only && (tw.clinch_scenarios[pos].complete || tw.clinch_scenarios[pos].fault.is_some()) {
                 continue;
             }
-            let (inh_kept, inh_sov, inh_by_sol): (Vec<Cube>, Vec<SovThresholdWay>, bool) =
-                match target {
-                    ClinchTarget::TopSeed => (Vec::new(), Vec::new(), false),
-                    ClinchTarget::Division => (
-                        tw.top_clinch_kept.clone(),
-                        tw.top_clinch_sov.clone(),
-                        tw.top_clinch_by_solver,
-                    ),
-                    ClinchTarget::Playoffs => (
-                        merge_inherited(&tw.top_clinch_kept, &tw.div_clinch_kept),
-                        merge_inherited_sov(&tw.top_clinch_sov, &tw.div_clinch_sov),
-                        tw.top_clinch_by_solver || tw.div_clinch_by_solver,
-                    ),
-                };
+            let (inh_kept, inh_by_sol): (Vec<Cube>, bool) = match target {
+                ClinchTarget::TopSeed => (Vec::new(), false),
+                ClinchTarget::Division => (tw.top_clinch_kept.clone(), tw.top_clinch_by_solver),
+                ClinchTarget::Playoffs => (
+                    merge_inherited(&tw.top_clinch_kept, &tw.div_clinch_kept),
+                    tw.top_clinch_by_solver || tw.div_clinch_by_solver,
+                ),
+            };
             let key = (team_id.clone(), target, ScenarioOutcome::Clinch);
             let ear_ways = earlier_res
                 .as_ref()
@@ -1006,7 +992,6 @@ pub fn compute_scenarios(
                 ScenarioOutcome::Clinch,
                 &week_games,
                 &inh_kept,
-                &inh_sov,
                 inh_by_sol,
                 ear_ways,
                 ear_by_solver,
@@ -1016,18 +1001,16 @@ pub fn compute_scenarios(
             // A list lends its ways only once it is final: complete, or not to be tried again. A list that is tried
             // again can end in a fault, and what it lent before would stay in the lists that finished with it.
             let lends = sc.scenario.fault.is_none() && (sc.scenario.complete || last_pass);
-            let (lent_kept, lent_sov) = if lends { (sc.raw_kept, sc.raw_sov) } else { (Vec::new(), Vec::new()) };
-            let lent_by_solver = sc.used_solver && (!lent_kept.is_empty() || !lent_sov.is_empty());
+            let lent_kept = if lends { sc.raw_kept } else { Vec::new() };
+            let lent_by_solver = sc.used_solver && !lent_kept.is_empty();
             match target {
                 ClinchTarget::TopSeed => {
                     tw.top_clinch_by_solver = lent_by_solver;
                     tw.top_clinch_kept = lent_kept;
-                    tw.top_clinch_sov = lent_sov;
                 }
                 ClinchTarget::Division => {
                     tw.div_clinch_by_solver = lent_by_solver;
                     tw.div_clinch_kept = lent_kept;
-                    tw.div_clinch_sov = lent_sov;
                 }
                 ClinchTarget::Playoffs => {}
             }
@@ -1048,17 +1031,9 @@ pub fn compute_scenarios(
             if retry_only && (tw.elim_non_top_scenarios[pos].complete || tw.elim_non_top_scenarios[pos].fault.is_some()) {
                 continue;
             }
-            let (inh_kept_slice, inh_sov_slice, inh_by_sol): (
-                &[Cube],
-                &[SovThresholdWay],
-                bool,
-            ) = match target {
-                ClinchTarget::Playoffs => (&[], &[], false),
-                ClinchTarget::Division => (
-                    &tw.playoffs_elim_kept,
-                    &tw.playoffs_elim_sov,
-                    tw.playoffs_elim_by_solver,
-                ),
+            let (inh_kept_slice, inh_by_sol): (&[Cube], bool) = match target {
+                ClinchTarget::Playoffs => (&[], false),
+                ClinchTarget::Division => (&tw.playoffs_elim_kept, tw.playoffs_elim_by_solver),
                 ClinchTarget::TopSeed => unreachable!(),
             };
             let key = (team_id.clone(), target, ScenarioOutcome::Eliminate);
@@ -1078,7 +1053,6 @@ pub fn compute_scenarios(
                 ScenarioOutcome::Eliminate,
                 &week_games,
                 inh_kept_slice,
-                inh_sov_slice,
                 inh_by_sol,
                 ear_ways,
                 ear_by_solver,
@@ -1088,18 +1062,16 @@ pub fn compute_scenarios(
             // A list lends its ways only once it is final: complete, or not to be tried again. A list that is tried
             // again can end in a fault, and what it lent before would stay in the lists that finished with it.
             let lends = sc.scenario.fault.is_none() && (sc.scenario.complete || last_pass);
-            let (lent_kept, lent_sov) = if lends { (sc.raw_kept, sc.raw_sov) } else { (Vec::new(), Vec::new()) };
-            let lent_by_solver = sc.used_solver && (!lent_kept.is_empty() || !lent_sov.is_empty());
+            let lent_kept = if lends { sc.raw_kept } else { Vec::new() };
+            let lent_by_solver = sc.used_solver && !lent_kept.is_empty();
             match target {
                 ClinchTarget::Playoffs => {
                     tw.playoffs_elim_by_solver = lent_by_solver;
                     tw.playoffs_elim_kept = lent_kept;
-                    tw.playoffs_elim_sov = lent_sov;
                 }
                 ClinchTarget::Division => {
                     tw.div_elim_by_solver = lent_by_solver;
                     tw.div_elim_kept = lent_kept;
-                    tw.div_elim_sov = lent_sov;
                 }
                 ClinchTarget::TopSeed => unreachable!(),
             }
@@ -1121,7 +1093,6 @@ pub fn compute_scenarios(
         let team = tw.team;
         let team_id = &idx.team_ids[team];
         let inh_top = merge_inherited(&tw.playoffs_elim_kept, &tw.div_elim_kept);
-        let inh_top_sov = merge_inherited_sov(&tw.playoffs_elim_sov, &tw.div_elim_sov);
         let inh_top_sol = tw.playoffs_elim_by_solver || tw.div_elim_by_solver;
         let key = (team_id.clone(), ClinchTarget::TopSeed, ScenarioOutcome::Eliminate);
         let ear_ways = earlier_res
@@ -1140,7 +1111,6 @@ pub fn compute_scenarios(
             ScenarioOutcome::Eliminate,
             &week_games,
             &inh_top,
-            &inh_top_sov,
             inh_top_sol,
             ear_ways,
             ear_by_solver,
@@ -1225,7 +1195,6 @@ pub fn compute_scenarios(
 struct ListSolveResult {
     scenario: Scenario,
     raw_kept: Vec<Cube>,
-    raw_sov: Vec<SovThresholdWay>,
     used_solver: bool,
 }
 
@@ -1276,9 +1245,8 @@ fn solve_scenario_list(
     outcome: ScenarioOutcome,
     week_games: &[usize],
     inherited_kept: &[Cube],
-    inherited_sov: &[SovThresholdWay],
     inherited_by_solver: bool,
-    earlier_carried: &[CarriedWay],
+    earlier_carried: &[Cube],
     earlier_by_solver: bool,
     question_limit: Option<Duration>,
     run_deadline: Option<Instant>,
@@ -1322,25 +1290,18 @@ fn solve_scenario_list(
     if let Some(dl) = list_deadline
         && Instant::now() >= dl
     {
-        let mut ear_cubes = inherited_kept.to_vec();
-        let mut ear_sovs = inherited_sov.to_vec();
-        for cw in earlier_carried {
-            match cw {
-                CarriedWay::Cube(c) => ear_cubes.push(c.clone()),
-                CarriedWay::Sov(s) => ear_sovs.push(s.clone()),
-            }
-        }
-        let given_by_solver = (inherited_by_solver && (!inherited_kept.is_empty() || !inherited_sov.is_empty()))
-            || (earlier_by_solver && !earlier_carried.is_empty());
-        let (final_cubes, final_sovs, alternatives, _) = finalize_alternatives(
+        let mut given = inherited_kept.to_vec();
+        given.extend(earlier_carried.iter().cloned());
+        let given_by_solver =
+            (inherited_by_solver && !inherited_kept.is_empty()) || (earlier_by_solver && !earlier_carried.is_empty());
+        let (final_cubes, alternatives, _) = finalize_alternatives(
             idx,
             baseline,
             week_games,
             team,
             target,
             own_game_pos,
-            ear_cubes,
-            ear_sovs,
+            given,
             false,
             run_deadline,
         );
@@ -1359,7 +1320,6 @@ fn solve_scenario_list(
                 fault: None,
             },
             raw_kept: final_cubes,
-            raw_sov: final_sovs,
             used_solver: given_by_solver,
         };
     }
@@ -1367,7 +1327,6 @@ fn solve_scenario_list(
     // 0. Instant mid-season points-only out-of-reach filter (`scenarios.ts:outOfReach`)
     if earlier_carried.is_empty()
         && inherited_kept.is_empty()
-        && inherited_sov.is_empty()
         && (is_week_out_of_reach_on_points(idx, baseline, rules, team, target, outcome, week_games)
             || cube_out_of_reach_on_points(
                 idx,
@@ -1396,7 +1355,6 @@ fn solve_scenario_list(
                 fault: None,
             },
             raw_kept: Vec::new(),
-            raw_sov: Vec::new(),
             used_solver: false,
         };
     }
@@ -1453,7 +1411,6 @@ fn solve_scenario_list(
     }
 
     let mut kept_cubes: Vec<Cube> = Vec::new();
-    let mut kept_sov_ways: Vec<SovThresholdWay> = Vec::new();
     let mut any_kept_by_solver = false;
     let mut known_unsat_cubes: Vec<Cube> = Vec::new();
     let mut seen_sat_points: Vec<Cube> = Vec::new();
@@ -1463,25 +1420,13 @@ fn solve_scenario_list(
     let mut complete = true;
 
     // Seed carried ways from `earlier_scenarios` (`D86`) without re-searching them!
-    for cw in earlier_carried {
-        match cw {
-            CarriedWay::Cube(c) => {
-                block_cube_in_map(&mut map_solver, &m_vars, &mut map_exhausted, c);
-                known_unsat_cubes.push(c.clone());
-                kept_cubes.push(c.clone());
-            }
-            CarriedWay::Sov(s) => {
-                block_sov_threshold_in_map(&mut map_solver, &m_vars, &mut map_exhausted, s);
-                kept_sov_ways.push(s.clone());
-            }
-        }
+    for c in earlier_carried {
+        block_cube_in_map(&mut map_solver, &m_vars, &mut map_exhausted, c);
+        known_unsat_cubes.push(c.clone());
+        kept_cubes.push(c.clone());
     }
 
-    // Seed with inherited stronger-target SOV threshold ways & standard cubes!
-    for inh_sw in inherited_sov {
-        block_sov_threshold_in_map(&mut map_solver, &m_vars, &mut map_exhausted, inh_sw);
-        kept_sov_ways.push(inh_sw.clone());
-    }
+    // The ways borrowed from the stronger target.
     // Once the list is stopped, the borrowed ways that are left stay as they were borrowed.
     let mut stopped_in_borrowed = false;
     for inh in inherited_kept {
@@ -1839,18 +1784,14 @@ fn solve_scenario_list(
             cubes_examined += 1;
 
             'examine: loop {
-                if kept_cubes.iter().any(|kc| covers(kc, &cube))
-                    || kept_sov_ways.iter().any(|sw| sov_way_covers_cube(sw, &cube))
-                {
+                if kept_cubes.iter().any(|kc| covers(kc, &cube)) {
                     break 'examine;
                 }
                 let narrow_st = narrow_by_regions(&mut cube, &learned_regions);
                 if matches!(narrow_st, NarrowState::Inside) {
                     break 'examine;
                 }
-                if kept_cubes.iter().any(|kc| covers(kc, &cube))
-                    || kept_sov_ways.iter().any(|sw| sov_way_covers_cube(sw, &cube))
-                {
+                if kept_cubes.iter().any(|kc| covers(kc, &cube)) {
                     break 'examine;
                 }
 
@@ -2489,11 +2430,7 @@ fn solve_scenario_list(
         }
         irredundant_bounded(primes, 200_000, merge_deadline)
     };
-    if fault.is_some() {
-        kept_sov_ways.clear();
-    }
-
-    let (final_cubes, final_sovs, alternatives, fin_ok) = finalize_alternatives(
+    let (final_cubes, alternatives, fin_ok) = finalize_alternatives(
         idx,
         baseline,
         week_games,
@@ -2501,7 +2438,6 @@ fn solve_scenario_list(
         target,
         own_game_pos,
         pre_merged_cubes,
-        kept_sov_ways,
         true,
         merge_deadline,
     );
@@ -2510,7 +2446,7 @@ fn solve_scenario_list(
     }
 
     let used_solver = any_kept_by_solver
-        || (inherited_by_solver && (!inherited_kept.is_empty() || !inherited_sov.is_empty()))
+        || (inherited_by_solver && !inherited_kept.is_empty())
         || (earlier_by_solver && !earlier_carried.is_empty());
 
     ListSolveResult {
@@ -2528,7 +2464,6 @@ fn solve_scenario_list(
             fault,
         },
         raw_kept: final_cubes,
-        raw_sov: final_sovs,
         used_solver,
     }
 }
@@ -2542,15 +2477,9 @@ fn finalize_alternatives(
     target: ClinchTarget,
     own_game_pos: Option<usize>,
     kept_cubes: Vec<Cube>,
-    kept_sov_ways: Vec<SovThresholdWay>,
     already_reduced: bool,
     deadline: Option<Instant>,
-) -> (
-    Vec<Cube>,
-    Vec<SovThresholdWay>,
-    Vec<Vec<ScenarioCondition>>,
-    bool,
-) {
+) -> (Vec<Cube>, Vec<Vec<GameCondition>>, bool) {
     let mut all_ok = true;
     let mut final_cubes = if kept_cubes.is_empty() || already_reduced {
         kept_cubes
@@ -2561,35 +2490,6 @@ fn finalize_alternatives(
         }
         irredundant_bounded(primes, 200_000, deadline)
     };
-
-    // Deduplicate SOV ways and drop any standard cube covered by an SOV way (or vice versa).
-    let mut dedup_sov: Vec<SovThresholdWay> = Vec::new();
-    for sw in kept_sov_ways {
-        // Covered by a pure direct cube?
-        if final_cubes.iter().any(|c| {
-            covers(c, &sw.direct_cube) && sw.sov_vars.iter().all(|&(wv, _)| c[wv] == MASK_ANY)
-        }) {
-            continue;
-        }
-        // Covered by an already-kept SOV way?
-        if dedup_sov.iter().any(|prev| {
-            covers(&prev.direct_cube, &sw.direct_cube)
-                && prev.sov_vars == sw.sov_vars
-                && prev.min_half_wins <= sw.min_half_wins
-        }) {
-            continue;
-        }
-        dedup_sov.retain(|prev| {
-            !(covers(&sw.direct_cube, &prev.direct_cube)
-                && sw.sov_vars == prev.sov_vars
-                && sw.min_half_wins <= prev.min_half_wins)
-        });
-        dedup_sov.push(sw);
-    }
-
-    if !dedup_sov.is_empty() {
-        final_cubes.retain(|c| ! dedup_sov.iter().any(|sw| sov_way_covers_cube(sw, c)));
-    }
 
     // Sort standard cubes: fewest conditions first, team's own game first
     final_cubes.sort_by(|a, b| {
@@ -2607,64 +2507,11 @@ fn finalize_alternatives(
             .then_with(|| a.cmp(b))
     });
 
-    // Render both standard cubes and SOV threshold ways, sorted by total condition count
-    let mut rendered_items: Vec<(usize, usize, Vec<ScenarioCondition>)> =
-        Vec::with_capacity(final_cubes.len() + dedup_sov.len());
+    // The ways as conditions, in the order of the ways: the fewest conditions first.
+    let alternatives =
+        final_cubes.iter().map(|c| render_cube_conditions(idx, baseline, week_games, c, team, target, own_game_pos)).collect();
 
-    for (ord, c) in final_cubes.iter().enumerate() {
-        let conds =
-            render_cube_conditions(idx, baseline, week_games, c, team, target, own_game_pos);
-        rendered_items.push((conds.len(), ord, conds));
-    }
-
-    let base_ord = final_cubes.len();
-    for (ord, sw) in dedup_sov.iter().enumerate() {
-        let conds = render_sov_way_conditions(
-            idx,
-            baseline,
-            week_games,
-            sw,
-            team,
-            target,
-            own_game_pos,
-        );
-        // Place SOV ways after equal-length standard ways (or by total condition items = direct + 1)
-        rendered_items.push((conds.len(), base_ord + ord, conds));
-    }
-
-    rendered_items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    let alternatives = rendered_items.into_iter().map(|(_, _, c)| c).collect();
-
-    (final_cubes, dedup_sov, alternatives, all_ok)
-}
-
-fn sov_way_covers_cube(sw: &SovThresholdWay, c: &[u8]) -> bool {
-    let mut in_sov = vec![false; c.len()];
-    for &(wv, _) in &sw.sov_vars {
-        in_sov[wv] = true;
-    }
-    for v in 0..c.len() {
-        if !in_sov[v] && (c[v] & !sw.direct_cube[v]) != 0 {
-            return false;
-        }
-    }
-    let mut min_sum = 0u32;
-    for &(wv, fav_h) in &sw.sov_vars {
-        let m = c[wv];
-        let loss_bit = if fav_h { MASK_AWAY } else { MASK_HOME };
-        let win_bit = if fav_h { MASK_HOME } else { MASK_AWAY };
-        let min_hw = if (m & loss_bit) != 0 {
-            0
-        } else if (m & MASK_TIE) != 0 {
-            1
-        } else if (m & win_bit) != 0 {
-            2
-        } else {
-            0
-        };
-        min_sum += min_hw;
-    }
-    min_sum >= sw.min_half_wins
+    (final_cubes, alternatives, all_ok)
 }
 
 #[inline]
@@ -2700,53 +2547,6 @@ fn block_cube_in_map(
     }
     let tag = map_solver.new_constraint_tag();
     map_solver.add_clause(clause_preds, tag);
-    if map_solver.is_inconsistent() {
-        *map_exhausted = true;
-    }
-}
-
-/// Blocks `!(direct_cube ∧ sum_{g in sov_vars} x_g >= min_half_wins)` in `map_solver`
-/// using a single reified linear inequality — pruning all C(n, k) combinations in 1 step!
-fn block_sov_threshold_in_map(
-    map_solver: &mut Solver,
-    m_vars: &[DomainId],
-    map_exhausted: &mut bool,
-    sw: &SovThresholdWay,
-) {
-    if *map_exhausted {
-        return;
-    }
-    // sum_{g in K} x_g <= min_half_wins - 1
-    // where x_g = m_vars[wv] if fav_h else (2 - m_vars[wv])
-    let mut views = Vec::with_capacity(sw.sov_vars.len());
-    let mut const_shift = 0i32;
-    for &(wv, fav_h) in &sw.sov_vars {
-        if fav_h {
-            views.push(m_vars[wv].scaled(1));
-        } else {
-            const_shift += 2;
-            views.push(m_vars[wv].scaled(-1));
-        }
-    }
-    let rhs = (sw.min_half_wins as i32) - 1 - const_shift;
-    let below_lit = map_solver.new_literal();
-    let tag_lin = map_solver.new_constraint_tag();
-    less_than_or_equals(views, rhs, tag_lin).implied_by(map_solver, below_lit);
-    if map_solver.is_inconsistent() {
-        *map_exhausted = true;
-        return;
-    }
-
-    let mut clause_preds: Vec<Predicate> = Vec::with_capacity(sw.direct_cube.len() + 1);
-    for (v, &mask) in sw.direct_cube.iter().enumerate() {
-        if mask == MASK_ANY {
-            continue;
-        }
-        clause_preds.push(!mask_to_predicate(m_vars[v], mask));
-    }
-    clause_preds.push(below_lit.get_true_predicate());
-    let tag_cl = map_solver.new_constraint_tag();
-    map_solver.add_clause(clause_preds, tag_cl);
     if map_solver.is_inconsistent() {
         *map_exhausted = true;
     }
@@ -3308,14 +3108,15 @@ fn polish_post_week_sov_in_place(
     verify_completion(idx, cand, rules, team, target, want_make, false, None)
 }
 
-fn compute_pure_sov_pool(
+/// The clubs whose record can meet the team's for this target, the team included.
+fn direct_contenders(
     idx: &SeasonIndex,
     baseline: &SeasonState,
     team: usize,
     target: ClinchTarget,
     want_make: bool,
     week_games: &[usize],
-) -> (Vec<bool>, Vec<bool>) {
+) -> Vec<bool> {
     let conf = idx.conf_of[team];
     let own_div = idx.div_of[team];
     let mut in_week = vec![false; idx.game_ids.len()];
@@ -3385,12 +3186,7 @@ fn compute_pure_sov_pool(
         }
     }
 
-    let pure_sov_pool: Vec<bool> = week_games
-        .iter()
-        .map(|&g| !direct_contenders[idx.home[g]] && !direct_contenders[idx.away[g]])
-        .collect();
-
-    (direct_contenders, pure_sov_pool)
+    direct_contenders
 }
 
 /// The map's condition for a game that a way leaves with one or two of its three results (the map counts the home
@@ -6833,8 +6629,7 @@ fn compute_week_weights(
 ) -> Vec<i32> {
     let conf = idx.conf_of[team];
     let own_div = idx.div_of[team];
-    let (direct_contenders, _) =
-        compute_pure_sov_pool(idx, baseline, team, target, want_make, week_games);
+    let direct_contenders = direct_contenders(idx, baseline, team, target, want_make, week_games);
     let mut in_week = vec![false; idx.game_ids.len()];
     for &wg in week_games {
         in_week[wg] = true;
@@ -6904,8 +6699,7 @@ fn compute_favorable_points(
     week_games: &[usize],
 ) -> Vec<i32> {
     let want_make = outcome == ScenarioOutcome::Eliminate;
-    let (direct_contenders, _) =
-        compute_pure_sov_pool(idx, baseline, team, target, want_make, week_games);
+    let direct_contenders = direct_contenders(idx, baseline, team, target, want_make, week_games);
     let pct = |c: usize| -> i64 {
         let d = baseline.pct_den(c).max(1);
         (baseline.pct_num(c) * 1000) / d
@@ -7078,7 +6872,7 @@ fn render_cube_conditions(
     team: usize,
     target: ClinchTarget,
     own_game_pos: Option<usize>,
-) -> Vec<ScenarioCondition> {
+) -> Vec<GameCondition> {
     let mut vars: Vec<usize> = (0..cube.len()).filter(|&v| cube[v] != MASK_ANY).collect();
     if let Some(og) = own_game_pos
         && vars.contains(&og)
@@ -7095,65 +6889,8 @@ fn render_cube_conditions(
     }
 
     vars.into_iter()
-        .map(|v| {
-            ScenarioCondition::Game(render_single_game_condition(
-                idx,
-                baseline,
-                week_games[v],
-                cube[v],
-                team,
-                target,
-            ))
-        })
+        .map(|v| render_single_game_condition(idx, baseline, week_games[v], cube[v], team, target))
         .collect()
-}
-
-fn render_sov_way_conditions(
-    idx: &SeasonIndex,
-    baseline: &SeasonState,
-    week_games: &[usize],
-    sw: &SovThresholdWay,
-    team: usize,
-    target: ClinchTarget,
-    own_game_pos: Option<usize>,
-) -> Vec<ScenarioCondition> {
-    let mut out = render_cube_conditions(
-        idx,
-        baseline,
-        week_games,
-        &sw.direct_cube,
-        team,
-        target,
-        own_game_pos,
-    );
-
-    let mut sov_games: Vec<GameCondition> = sw
-        .sov_vars
-        .iter()
-        .map(|&(wv, fav_h)| {
-            let g = week_games[wv];
-            let fav_team = if fav_h { idx.home[g] } else { idx.away[g] };
-            GameCondition {
-                game: idx.game_ids[g].clone(),
-                results: vec![if fav_h {
-                    GameResult::Home
-                } else {
-                    GameResult::Away
-                }],
-                team: idx.team_ids[fav_team].clone(),
-                result: TeamResult::Win,
-            }
-        })
-        .collect();
-
-    sov_games.sort_by(|a, b| a.team.cmp(&b.team).then_with(|| a.game.cmp(&b.game)));
-
-    out.push(ScenarioCondition::AtLeast {
-        kind: AtLeastKind::AtLeast,
-        min_half_wins: sw.min_half_wins,
-        games: sov_games,
-    });
-    out
 }
 
 #[cfg(test)]

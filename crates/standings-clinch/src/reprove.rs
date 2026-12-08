@@ -4,15 +4,16 @@
 
 use std::time::{Duration, Instant};
 
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use standings_core::{
     ClinchTarget, InputError, Outcome, StandingsInput, prepare_season, select_rules,
 };
 
 use crate::earlier::results_to_mask;
-use crate::implicants::{MASK_ANY, MASK_AWAY, MASK_HOME, MASK_TIE};
+use crate::implicants::MASK_ANY;
 use crate::points_bnb::exact_combinatorial_search;
-use crate::scenarios::{AtLeastKind, GameResult};
+use crate::scenarios::{GameResult, plain_only};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -22,21 +23,33 @@ pub enum ClinchQuestion {
     ControlsDestiny,
 }
 
+/// One condition of a claim. Like a condition of a way it is read only if it is a plain one (`GameCondition`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "ReproveGameConditionAsRead")]
 pub struct ReproveGameCondition {
     pub game: String,
     pub results: Vec<GameResult>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum ReproveCondition {
-    AtLeast {
-        kind: AtLeastKind,
-        min_half_wins: u32,
-        games: Vec<ReproveGameCondition>,
-    },
-    Game(ReproveGameCondition),
+#[derive(Deserialize)]
+struct ReproveGameConditionAsRead {
+    game: String,
+    results: Vec<GameResult>,
+    #[serde(default)]
+    kind: Option<IgnoredAny>,
+    #[serde(default)]
+    min_half_wins: Option<IgnoredAny>,
+    #[serde(default)]
+    games: Option<IgnoredAny>,
+}
+
+impl TryFrom<ReproveGameConditionAsRead> for ReproveGameCondition {
+    type Error = String;
+
+    fn try_from(read: ReproveGameConditionAsRead) -> Result<Self, String> {
+        plain_only(read.kind.is_some() || read.min_half_wins.is_some() || read.games.is_some())?;
+        Ok(Self { game: read.game, results: read.results })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -46,7 +59,7 @@ pub struct ReproveClaim {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub question: Option<ClinchQuestion>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub conditions: Option<Vec<ReproveCondition>>,
+    pub conditions: Option<Vec<ReproveGameCondition>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,7 +83,7 @@ pub struct ReproveResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub question: Option<ClinchQuestion>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub conditions: Option<Vec<ReproveCondition>>,
+    pub conditions: Option<Vec<ReproveGameCondition>>,
     pub answer: ReproveAnswer,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub results: Option<Vec<ReproveGameOutcome>>,
@@ -127,30 +140,11 @@ pub fn reprove_claims(
         };
 
         let mut direct_masks: Vec<(usize, u8)> = Vec::new();
-        let mut sov_groups: Vec<(Vec<(usize, bool)>, u32)> = Vec::new();
 
         if let Some(ref conds) = claim.conditions {
-            for cond in conds {
-                match cond {
-                    ReproveCondition::Game(gc) => {
-                        let p = ref_pos(&gc.game)?;
-                        direct_masks.push((p, results_to_mask(&gc.results)));
-                    }
-                    ReproveCondition::AtLeast {
-                        min_half_wins,
-                        games,
-                        ..
-                    } => {
-                        let mut vars = Vec::with_capacity(games.len());
-                        for gc in games {
-                            let p = ref_pos(&gc.game)?;
-                            let fav_home = gc.results.contains(&GameResult::Home)
-                                && !gc.results.contains(&GameResult::Away);
-                            vars.push((p, fav_home));
-                        }
-                        sov_groups.push((vars, *min_half_wins));
-                    }
-                }
+            for gc in conds {
+                let p = ref_pos(&gc.game)?;
+                direct_masks.push((p, results_to_mask(&gc.results)));
             }
         }
 
@@ -187,44 +181,6 @@ pub fn reprove_claims(
             continue;
         }
 
-        // Expand cells: for standard conditions `base_cube` is checked directly (or per combination
-        // if an `at_least` SOV group is present, enumerating minimal threshold masks bounded by `deadline`).
-        let mut cells: Vec<Vec<u8>> = vec![base_cube];
-        let mut expand_timed_out = false;
-        for (vars, min_hw) in &sov_groups {
-            let mut next_cells = Vec::new();
-            let mut ticks = 0usize;
-            for cur in &cells {
-                if !expand_sov_cells(
-                    cur,
-                    vars,
-                    0,
-                    *min_hw as i32,
-                    &mut next_cells,
-                    deadline,
-                    &mut ticks,
-                ) {
-                    expand_timed_out = true;
-                    break;
-                }
-            }
-            if expand_timed_out {
-                break;
-            }
-            cells = next_cells;
-        }
-        if expand_timed_out {
-            results.push(ReproveResult {
-                team: claim.team.clone(),
-                target: claim.target,
-                question: claim.question,
-                conditions: claim.conditions.clone(),
-                answer: ReproveAnswer::Undecided,
-                results: None,
-            });
-            continue;
-        }
-
         let q = claim.question.unwrap_or(ClinchQuestion::Eliminated);
         let (want_make, wins_out) = match q {
             ClinchQuestion::Eliminated => (true, false),
@@ -235,46 +191,37 @@ pub fn reprove_claims(
         let mut undecided = false;
         let mut contradiction: Option<Vec<ReproveGameOutcome>> = None;
 
-        for cell in &cells {
-            let cell_now = Instant::now();
-            if cell_now >= deadline {
-                undecided = true;
-                break;
+        match exact_combinatorial_search(
+            &idx,
+            &baseline,
+            rules,
+            team,
+            claim.target,
+            want_make,
+            wins_out,
+            &ref_games,
+            &base_cube,
+            usize::MAX,
+            Some(deadline.min(now + search_limit)),
+        ) {
+            Some((false, _)) => {}
+            Some((true, Some(witness_results))) => {
+                let witness_week: Vec<ReproveGameOutcome> = ref_games
+                    .iter()
+                    .map(|&g| ReproveGameOutcome {
+                        game: idx.game_ids[g].clone(),
+                        result: match witness_results[g] {
+                            Outcome::HomeWin => GameResult::Home,
+                            Outcome::AwayWin => GameResult::Away,
+                            Outcome::Tie => GameResult::Tie,
+                            Outcome::Unplayed => GameResult::Home,
+                        },
+                    })
+                    .collect();
+                contradiction = Some(witness_week);
             }
-            let cell_dl = deadline.min(cell_now + search_limit);
-            match exact_combinatorial_search(
-                &idx,
-                &baseline,
-                rules,
-                team,
-                claim.target,
-                want_make,
-                wins_out,
-                &ref_games,
-                cell,
-                usize::MAX,
-                Some(cell_dl),
-            ) {
-                Some((false, _)) => {}
-                Some((true, Some(witness_results))) => {
-                    let witness_week: Vec<ReproveGameOutcome> = ref_games
-                        .iter()
-                        .map(|&g| ReproveGameOutcome {
-                            game: idx.game_ids[g].clone(),
-                            result: match witness_results[g] {
-                                Outcome::HomeWin => GameResult::Home,
-                                Outcome::AwayWin => GameResult::Away,
-                                Outcome::Tie => GameResult::Tie,
-                                Outcome::Unplayed => GameResult::Home,
-                            },
-                        })
-                        .collect();
-                    contradiction = Some(witness_week);
-                    break;
-                }
-                _ => {
-                    undecided = true;
-                }
+            _ => {
+                undecided = true;
             }
         }
 
@@ -308,47 +255,4 @@ pub fn reprove_claims(
         results,
         runtime_ms: started.elapsed().as_millis() as u64,
     })
-}
-
-const MAX_REPROVE_CELLS: usize = 65_536;
-
-fn expand_sov_cells(
-    cur: &[u8],
-    vars: &[(usize, bool)],
-    pos: usize,
-    rem_hw: i32,
-    out: &mut Vec<Vec<u8>>,
-    deadline: Instant,
-    ticks: &mut usize,
-) -> bool {
-    *ticks += 1;
-    if (*ticks & 255) == 0 && Instant::now() >= deadline {
-        return false;
-    }
-    if out.len() >= MAX_REPROVE_CELLS {
-        return false;
-    }
-    if rem_hw <= 0 {
-        out.push(cur.to_vec());
-        return true;
-    }
-    let max_left = ((vars.len() - pos) as i32) * 2;
-    if max_left < rem_hw || pos >= vars.len() {
-        return true;
-    }
-    let (p, fav_home) = vars[pos];
-    let win_m = if fav_home { MASK_HOME } else { MASK_AWAY };
-    let lose_m = if fav_home { MASK_AWAY } else { MASK_HOME };
-
-    for (m, gain) in [(win_m, 2), (MASK_TIE, 1), (lose_m, 0)] {
-        if (cur[p] & m) == 0 {
-            continue;
-        }
-        let mut next = cur.to_vec();
-        next[p] &= m;
-        if !expand_sov_cells(&next, vars, pos + 1, rem_hw - gain, out, deadline, ticks) {
-            return false;
-        }
-    }
-    true
 }

@@ -48,8 +48,12 @@ struct EarlierSource {
     id: Option<String>,
     #[serde(default)]
     input: Option<StandingsInput>,
+    /// Kept as the text it came in and parsed for its own source (`load_earlier`), as an output in a file is: an
+    /// output that cannot be read is one source that is not used, not an input that is refused. The text is kept
+    /// and not a parsed value, because a parsed value has already lost what makes an output unreadable: of a field
+    /// that is given twice it keeps the last.
     #[serde(default)]
-    output: Option<ScenariosOutput>,
+    output: Option<Box<serde_json::value::RawValue>>,
     #[serde(default)]
     input_file: Option<String>,
     #[serde(default)]
@@ -285,7 +289,10 @@ fn load_earlier(src: EarlierSource) -> Result<EarlierScenarios, CliError> {
         (None, None) => None,
     };
     let output = match (src.output, src.output_file) {
-        (Some(out), _) => Some(out),
+        (Some(out), _) => Some(
+            serde_json::from_str::<ScenariosOutput>(out.get())
+                .map_err(|e| CliError::Input(format!("its output can't be read: {e}")))?,
+        ),
         (None, Some(ref p)) => Some(read_json_file::<ScenariosOutput>(p)?),
         (None, None) => None,
     };
@@ -505,6 +512,52 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An earlier output that cannot be read is an error of its own source, which the run reports as not used. It
+    /// does not keep the input as a whole from being read, and it is read as strictly where it stands in the input
+    /// as where it stands in a file: a condition of another kind, a field given twice (of which a parsed value would
+    /// keep the last) and a number no field can hold all make their own source unreadable, and no other.
+    #[test]
+    fn an_earlier_output_that_cannot_be_read_is_an_error_of_its_source() {
+        let season = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../standings-gate/data/seasons/wildcard-three-clubs-sweep.input.json");
+        let season = fs::read_to_string(season).unwrap();
+        let season = season.trim_end();
+        let fields = season.strip_suffix('}').expect("the season is one object");
+        // The text of an output with one list of one way of one condition.
+        let output = |condition: &str| {
+            format!(
+                r#"{{"schema": "scenarios-output/1", "engine_version": "1", "rules_id": "nfl@2020", "method": "exact-scenarios@3",
+                    "league": "nfl", "season": 2021, "as_of": null, "week": 1, "games": [],
+                    "scenarios": [{{"team": "a", "target": "playoffs", "outcome": "eliminate", "complete": true, "alternatives": [[{condition}]]}}]}}"#
+            )
+        };
+        let conditions = [
+            r#"{"game": "g1", "results": ["home"], "team": "a", "result": "win"}"#,
+            r#"{"kind": "at_least", "min_half_wins": 3, "games": []}"#,
+            r#"{"game": "g1", "results": ["home"], "results": ["away"], "team": "a", "result": "win"}"#,
+            r#"{"game": "g1", "results": ["home"], "team": "a", "result": "win", "min_half_wins": 1e400}"#,
+        ];
+        let sources: Vec<String> =
+            conditions.iter().map(|c| format!(r#"{{"id": "earlier", "input": {season}, "output": {}}}"#, output(c))).collect();
+        let text = format!(r#"{fields}, "earlier_scenarios": [{}]}}"#, sources.join(","));
+
+        let input: ScenariosCliInput = serde_json::from_str(&text).expect("the input is read, whatever its earlier outputs hold");
+        let loaded: Vec<bool> = input
+            .earlier_scenarios
+            .unwrap()
+            .into_iter()
+            .map(|source| match load_earlier(source) {
+                Ok(_) => true,
+                Err(CliError::Input(why)) => {
+                    assert!(why.contains("output"), "{why}");
+                    false
+                }
+                Err(_) => panic!("an output that cannot be read is an error of the input"),
+            })
+            .collect();
+        assert_eq!(loaded, [true, false, false, false]);
+    }
 
     #[test]
     fn silence_stdout_guard_restores_live_stdout_across_handle_churn() {
