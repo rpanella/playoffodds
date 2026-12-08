@@ -5,8 +5,16 @@
 //! engine's list; where the prototype of the rebuild finished such a list, that list is kept too (`other`), marked as
 //! having no independent source.
 
+use std::collections::HashMap;
+use std::fmt;
+
+use serde::de::{Deserialize, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
+use serde_json::value::RawValue;
+use standings_clinch::GameCondition;
+use standings_clinch::earlier::results_to_mask;
 use standings_clinch::implicants::{MASK_ANY, MASK_AWAY, MASK_HOME, MASK_TIE};
+use standings_clinch::scenarios::wording_fits;
 
 use crate::{Season, data_dir, read_text};
 
@@ -285,6 +293,260 @@ pub fn compare_statuses(season: &Season, expected: &Expected, output: &Value, re
             (Some(_), None) => report.destiny_unanswered += 1,
             _ => {}
         }
+    }
+    Ok(())
+}
+
+/// An output of the engine, read strictly: a JSON document in which no object has a field twice. The engine writes
+/// none, and a reader that keeps the last of two would act on the one and never see the other: a fault that is
+/// reported, and after it a second, empty list of faults.
+pub fn strict_output(text: &str) -> Result<Value, String> {
+    serde_json::from_str::<NoFieldTwice>(text).map(|doc| doc.0).map_err(|e| e.to_string())
+}
+
+struct NoFieldTwice(Value);
+
+impl<'de> Deserialize<'de> for NoFieldTwice {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct AnyValue;
+
+        impl<'de> Visitor<'de> for AnyValue {
+            type Value = Value;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a JSON value")
+            }
+
+            fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+                Ok(Value::Bool(v))
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+                Ok(Value::from(v))
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+                Ok(Value::from(v))
+            }
+
+            fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
+                Ok(Value::from(v))
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+                Ok(Value::String(v.to_string()))
+            }
+
+            fn visit_unit<E>(self) -> Result<Value, E> {
+                Ok(Value::Null)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+                let mut items = Vec::new();
+                while let Some(NoFieldTwice(item)) = seq.next_element()? {
+                    items.push(item);
+                }
+                Ok(Value::Array(items))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+                let mut fields = serde_json::Map::new();
+                while let Some(name) = map.next_key::<String>()? {
+                    let NoFieldTwice(value) = map.next_value()?;
+                    if fields.contains_key(&name) {
+                        return Err(A::Error::custom(format!("the field `{name}` is written twice")));
+                    }
+                    fields.insert(name, value);
+                }
+                Ok(Value::Object(fields))
+            }
+        }
+
+        deserializer.deserialize_any(AnyValue).map(NoFieldTwice)
+    }
+}
+
+/// A way as this engine writes one: a list of plain conditions, each an object with none of the fields of the
+/// other kinds (not even an empty one), for a game of the week that the way names once, with at least one result
+/// and wording that says what the results say. Anything else is refused: a way that is read loosely can stand
+/// for other results than it says, or for none.
+pub fn plain_way(season: &Season, way: &Value) -> Result<Cube, String> {
+    let mut cube = vec![MASK_ANY; season.week.len()];
+    for c in way.as_array().ok_or("a way that is not a list of conditions")? {
+        let fields = c.as_object().ok_or_else(|| format!("a condition that is not an object: {c}"))?;
+        if ["kind", "min_half_wins", "games"].iter().any(|other_kind| fields.contains_key(*other_kind)) {
+            return Err(format!("a condition that is not a plain one: {c}"));
+        }
+        let condition: GameCondition = serde_json::from_value(c.clone()).map_err(|e| format!("a condition that cannot be read ({e}): {c}"))?;
+        if !wording_fits(&season.idx, &condition) {
+            return Err(format!("a condition whose wording does not say what its results say: {c}"));
+        }
+        let v = position(season, &condition.game)?;
+        if cube[v] != MASK_ANY {
+            return Err(format!("a way that names game {} twice", condition.game));
+        }
+        cube[v] = results_to_mask(&condition.results);
+        if cube[v] == 0 {
+            return Err(format!("a condition without a result: {c}"));
+        }
+    }
+    Ok(cube)
+}
+
+/// The faults an output reports on itself. A `faults` that is not a list of texts is an error: read loosely, it
+/// would count as none.
+pub fn faults_of(output: &Value) -> Result<Vec<String>, String> {
+    match output.get("faults") {
+        None => Ok(Vec::new()),
+        Some(Value::Array(faults)) => {
+            faults.iter().map(|fault| fault.as_str().map(str::to_string).ok_or_else(|| format!("a fault that is not a text: {fault}"))).collect()
+        }
+        Some(other) => Err(format!("`faults` is not a list: {other}")),
+    }
+}
+
+/// What two runs of the engine on one input say of the lists, compared as written.
+#[derive(Default)]
+pub struct RepeatReport {
+    pub lists: usize,
+    /// Complete in both runs, and so compared byte for byte.
+    pub compared: usize,
+    /// Of those, the lists that are the same bytes.
+    pub same: usize,
+    /// Not finished by the first run only, by the second only, and by neither. What such a list holds depends on
+    /// how far its run got; where the other run finished the list, its ways have to lie inside that list.
+    pub first_stopped: usize,
+    pub second_stopped: usize,
+    pub both_stopped: usize,
+    pub differences: Vec<String>,
+}
+
+impl RepeatReport {
+    pub fn failed(&self) -> bool {
+        !self.differences.is_empty()
+    }
+}
+
+/// A list as an output has it: its ways as the text the engine wrote, and as the results they stand for, or why
+/// they cannot be read as ways of this engine.
+struct ListAsWritten {
+    key: String,
+    complete: bool,
+    ways_text: Box<RawValue>,
+    ways: Result<Vec<Cube>, String>,
+}
+
+/// The lists of an output, in its order, and the faults it reports. The output is the text the engine printed.
+fn lists_as_written(season: &Season, output: &str) -> Result<(Vec<ListAsWritten>, Vec<String>), String> {
+    type Fields = HashMap<String, Box<RawValue>>;
+    let name = &season.name;
+    let of_run = |why: String| format!("{name}: {why}");
+    // No field twice anywhere, so the fields taken below are the only ones of their names.
+    let faults = faults_of(&strict_output(output).map_err(&of_run)?).map_err(&of_run)?;
+    let output: Fields = serde_json::from_str(output).map_err(|e| of_run(e.to_string()))?;
+    let scenarios = output.get("scenarios").ok_or_else(|| of_run("the output has no scenarios".to_string()))?;
+    let scenarios: Vec<Fields> = serde_json::from_str(scenarios.get()).map_err(|e| of_run(e.to_string()))?;
+    let mut lists = Vec::with_capacity(scenarios.len());
+    for mut list in scenarios {
+        let text = |field: &str| -> Result<String, String> {
+            let raw = list.get(field).ok_or_else(|| of_run(format!("a list without `{field}`")))?;
+            serde_json::from_str(raw.get()).map_err(|_| of_run(format!("a list whose `{field}` is not a text")))
+        };
+        let key = format!("{} {} {}", text("team")?, text("target")?, text("outcome")?);
+        let complete = list.get("complete").ok_or_else(|| of_run(format!("{key}: a list without a complete flag")))?;
+        let complete: bool = serde_json::from_str(complete.get()).map_err(|_| of_run(format!("{key}: a complete flag that is not true or false")))?;
+        let ways_text = list.remove("alternatives").ok_or_else(|| of_run(format!("{key}: a list without ways")))?;
+        let ways = serde_json::from_str::<Vec<Value>>(ways_text.get())
+            .map_err(|_| "ways that are not a list".to_string())
+            .and_then(|ways| ways.iter().map(|way| plain_way(season, way)).collect());
+        lists.push(ListAsWritten { key, complete, ways_text, ways });
+    }
+    Ok((lists, faults))
+}
+
+/// Compares the list part of two outputs for one input, each as the text the engine printed: the lists in their
+/// order, and for each list its complete flag and its ways.
+///
+/// Both outputs are read strictly first: no field twice, and every way of every list a way as this engine writes
+/// one (`plain_way`). A complete list is the same bytes whatever the order of work and the number of workers, so two
+/// complete lists that are not written the same are a finding. A list that one run did not finish depends on how
+/// far that run got, and is not compared in that way; but what it holds is proven, so each of its ways has to lie
+/// inside the list the other run finished. A list that the week is not expected to have is a finding and is not
+/// compared. Where the week is expected to have lists and none of them is complete in both runs, nothing was
+/// compared, and that is a finding too, as are a fault that either run reports and runs that do not have the
+/// same lists in the same order. How a way was proven and the counts of a run are not part of it.
+pub fn compare_runs(season: &Season, expected: &Expected, first: &str, second: &str, report: &mut RepeatReport) -> Result<(), String> {
+    let name = &season.name;
+    let ((a, faults_a), (b, faults_b)) = (lists_as_written(season, first)?, lists_as_written(season, second)?);
+    for (which, faults) in [("first", &faults_a), ("second", &faults_b)] {
+        for fault in faults {
+            report.differences.push(format!("{name}: the {which} run reports a fault: {fault}"));
+        }
+    }
+    let compared_before = report.compared;
+    if a.iter().map(|l| &l.key).ne(b.iter().map(|l| &l.key)) {
+        report.differences.push(format!("{name}: the two runs do not have the same lists in the same order ({} and {})", a.len(), b.len()));
+    }
+    // A list the week is not expected to have counts for nothing.
+    let is_expected = |key: &str| expected.lists.iter().any(|list| list.key == key);
+    let mut unexpected: Vec<&str> = a.iter().chain(&b).map(|list| list.key.as_str()).filter(|key| !is_expected(key)).collect();
+    unexpected.sort_unstable();
+    unexpected.dedup();
+    for key in unexpected {
+        report.differences.push(format!("{name} {key}: a list the week is not expected to have"));
+    }
+    // The lists that both runs have are compared whatever else the runs differ in.
+    let mut of_second: HashMap<&str, &ListAsWritten> = HashMap::new();
+    for list in &b {
+        if of_second.insert(list.key.as_str(), list).is_some() {
+            return Err(format!("{name}: the second run has the list {} twice", list.key));
+        }
+    }
+    for x in &a {
+        let Some(&y) = of_second.get(x.key.as_str()).filter(|_| is_expected(&x.key)) else {
+            continue;
+        };
+        report.lists += 1;
+        let (ways_x, ways_y) = match (&x.ways, &y.ways) {
+            (Ok(ways_x), Ok(ways_y)) => (ways_x, ways_y),
+            (Err(why), _) | (_, Err(why)) => {
+                report.differences.push(format!("{name} {}: {why}", x.key));
+                continue;
+            }
+        };
+        match (x.complete, y.complete) {
+            (true, true) => {
+                report.compared += 1;
+                if x.ways_text.get() == y.ways_text.get() {
+                    report.same += 1;
+                } else {
+                    report.differences.push(format!(
+                        "{name} {}: complete in both runs, but not written the same ({} and {} ways)",
+                        x.key,
+                        ways_x.len(),
+                        ways_y.len()
+                    ));
+                }
+            }
+            (false, false) => report.both_stopped += 1,
+            (first_complete, _) => {
+                let (stopped, finished, which) = if first_complete { (ways_y, ways_x, "second") } else { (ways_x, ways_y, "first") };
+                if first_complete {
+                    report.second_stopped += 1;
+                } else {
+                    report.first_stopped += 1;
+                }
+                if !all_inside(stopped, finished) {
+                    report.differences.push(format!(
+                        "{name} {}: the {which} run did not finish the list, and it has a way outside the list the other run finished",
+                        x.key
+                    ));
+                }
+            }
+        }
+    }
+    if !expected.lists.is_empty() && report.compared == compared_before {
+        report.differences.push(format!("{name}: the week is expected to have lists, and none is complete in both runs: nothing was compared"));
     }
     Ok(())
 }

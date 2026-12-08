@@ -2,6 +2,7 @@
 //! gate ask [--samples N] [--seed N] [--team ID] [--rounds N] [--less-used-first] [--jobs N] [--fails FILE] <what>...
 //! gate check [--ways N] [--probes N] [--full] [--every-pair] [--seed N] [--team ID] [--findings FILE] <season> <scenarios-output.json>
 //! gate weeks [--total-ms N] [--workers N] [--jobs N] [--from DIR] [--keep DIR] [--check] [--every-pair] [--ways N] [--probes N] <week>...
+//! gate repeat [--total-ms N] [--workers N] [--jobs N] <week>...
 //!
 //! gate quick | full [--jobs N] [--workers N] [--total-ms N] [--keep DIR]
 //!
@@ -21,6 +22,13 @@
 //! compares its statuses and lists with the expected data; `--check` also puts each output through the checker.
 //! `--from DIR` reads `<week>.clinch.json` and `<week>.scenarios.json` from an earlier run kept with `--keep DIR`.
 //!
+//! `repeat` runs the engine twice on each week, with one worker and with several (`--workers`, four unless told
+//! otherwise, never fewer than two), and compares the lists as the engine printed them: a list that is complete in
+//! both runs has to be the same bytes. A list that one run did not finish is counted; its ways have to lie inside
+//! the list the other run finished. A week that is expected to have lists and has none complete in both runs has
+//! compared nothing and fails. Wherever the gate reads an output of the engine it reads it strictly: no field
+//! twice.
+//!
 //! The engine's solver runs in a helper under Python with the OR-tools version of `standings-clinch/requirements.txt`.
 //! Name that Python in `STANDINGS_PYTHON` unless `python3` or `python` on the path has it. Without it the row test
 //! reports every question as unanswered.
@@ -30,8 +38,8 @@
 //!
 //! The two tiers of the gate: `quick` is the row test on the quick weeks, the row test with learned rows and the
 //! question check on the small seasons and seventy random ones (of the three kinds), the question check on the
-//! quick weeks, then `weeks --check` on the quick weeks; `full` is the same with learned rows on all 39 weeks, two
-//! thousand random seasons, and `weeks --check` on all 39 weeks.
+//! quick weeks, then `weeks --check` and `repeat` on the quick weeks; `full` is the same with learned rows on all 39
+//! weeks, two thousand random seasons, and `weeks --check` and `repeat` on all 39 weeks.
 
 use std::process::ExitCode;
 use std::sync::Mutex;
@@ -46,7 +54,9 @@ use serde_json::Value;
 use standings_clinch::ask::Balance;
 use standings_gate::asks::{AskCheckOptions, AskReport, ask_check};
 use standings_gate::check::{CheckOptions, check_output};
-use standings_gate::lists::{ListReport, compare_lists, compare_statuses, load_expected};
+use std::collections::HashMap;
+
+use standings_gate::lists::{ListReport, RepeatReport, compare_lists, compare_runs, compare_statuses, faults_of, load_expected, strict_output};
 use standings_gate::rows::{RowOptions, RowReport, replay, row_test};
 use standings_gate::{data_dir, data_names, input_path, load_input, load_season, read_text};
 
@@ -311,7 +321,7 @@ fn check(args: &Args) -> Result<bool, String> {
     let season = load_season(season)?;
     let text = read_text(Path::new(output))?;
     // The engine's output is the first line; a solver library may print after it.
-    let doc: Value = serde_json::from_str(text.lines().next().unwrap_or("")).map_err(|e| format!("{output}: {e}"))?;
+    let doc: Value = strict_output(text.lines().next().unwrap_or("")).map_err(|e| format!("{output}: {e}"))?;
     let full = args.has("--full");
     let opts = CheckOptions {
         max_ways: if full { 0 } else { args.number("--ways", 200) as usize },
@@ -348,8 +358,8 @@ fn check(args: &Args) -> Result<bool, String> {
     Ok(!r.failed())
 }
 
-/// Runs the engine's command line on an input and returns its output. The output is the first line it prints.
-fn engine(command: &str, input: &str, flags: &[String]) -> Result<Value, String> {
+/// Runs the engine's command line on an input and returns its output as it was printed: the first line.
+fn engine_text(command: &str, input: &str, flags: &[String]) -> Result<String, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name(if cfg!(windows) { "standings.exe" } else { "standings" });
     let mut child = Command::new(&exe)
         .arg(command)
@@ -365,12 +375,43 @@ fn engine(command: &str, input: &str, flags: &[String]) -> Result<Value, String>
         let err = String::from_utf8_lossy(&out.stderr);
         return Err(format!("standings {command} ended with {}: {}", out.status, err.chars().take(400).collect::<String>()));
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    serde_json::from_str(text.lines().next().unwrap_or("")).map_err(|e| format!("standings {command}: {e}"))
+    let text = String::from_utf8(out.stdout).map_err(|e| format!("standings {command}: {e}"))?;
+    Ok(text.lines().next().unwrap_or("").to_string())
+}
+
+/// An output of an earlier run that `weeks --keep DIR` kept, as the engine printed it.
+fn kept_text(dir: &str, name: &str, kind: &str) -> Result<String, String> {
+    let path = Path::new(dir).join(format!("{name}.{kind}.json"));
+    Ok(read_text(&path)?.lines().next().unwrap_or("").to_string())
+}
+
+/// Does `work` for every name, `jobs` at a time, and returns what it gave in the order of the names.
+fn for_each_name<T: Send>(names: &[String], jobs: usize, work: impl Fn(&str) -> Result<T, String> + Sync) -> Vec<Result<T, String>> {
+    let next = AtomicUsize::new(0);
+    let done: Mutex<Vec<(usize, Result<T, String>)>> = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..jobs.clamp(1, names.len().max(1)) {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= names.len() {
+                        break;
+                    }
+                    let result = work(&names[i]);
+                    done.lock().unwrap().push((i, result));
+                }
+            });
+        }
+    });
+    let mut done = done.into_inner().unwrap();
+    done.sort_by_key(|(i, _)| *i);
+    done.into_iter().map(|(_, result)| result).collect()
 }
 
 struct WeekResult {
     report: ListReport,
+    /// The scenarios output as the engine printed it, where this run made it.
+    scenarios_text: Option<String>,
     false_ways: usize,
     suspects: usize,
     badly_written: usize,
@@ -382,30 +423,28 @@ struct WeekResult {
 fn one_week(name: &str, args: &Args) -> Result<WeekResult, String> {
     let season = load_season(name)?;
     let expected = load_expected(&season)?;
-    let read = |kind: &str| -> Result<Option<Value>, String> {
-        let Some(dir) = args.value("--from") else { return Ok(None) };
-        let path = Path::new(dir).join(format!("{name}.{kind}.json"));
-        let text = read_text(&path)?;
-        serde_json::from_str(text.lines().next().unwrap_or("")).map(Some).map_err(|e| format!("{}: {e}", path.display()))
-    };
+    // Each output is held as the engine printed it, and kept that way.
+    let from = |kind: &str| -> Result<Option<String>, String> { args.value("--from").map(|dir| kept_text(dir, name, kind)).transpose() };
     let input = read_text(&input_path(name)?)?;
-    let clinch = match read("clinch")? {
-        Some(v) => v,
-        None => engine("clinch", &input, &[])?,
+    let clinch_text = match from("clinch")? {
+        Some(text) => text,
+        None => engine_text("clinch", &input, &[])?,
     };
-    let scenarios = match read("scenarios")? {
-        Some(v) => v,
-        None => engine(
-            "scenarios",
-            &input,
-            &["--workers".to_string(), args.number("--workers", 4).to_string(), "--total-ms".to_string(), args.number("--total-ms", 240_000).to_string()],
-        )?,
+    let (scenarios_text, made_here) = match from("scenarios")? {
+        Some(text) => (text, false),
+        None => {
+            let flags =
+                ["--workers".to_string(), args.number("--workers", 4).to_string(), "--total-ms".to_string(), args.number("--total-ms", 240_000).to_string()];
+            (engine_text("scenarios", &input, &flags)?, true)
+        }
     };
+    let parsed = |kind: &str, text: &str| -> Result<Value, String> { strict_output(text).map_err(|e| format!("{name}: the {kind} output: {e}")) };
+    let (clinch, scenarios) = (parsed("clinch", &clinch_text)?, parsed("scenarios", &scenarios_text)?);
     if let Some(dir) = args.value("--keep") {
         std::fs::create_dir_all(dir).map_err(|e| format!("{dir}: {e}"))?;
-        for (kind, doc) in [("clinch", &clinch), ("scenarios", &scenarios)] {
+        for (kind, text) in [("clinch", &clinch_text), ("scenarios", &scenarios_text)] {
             let path = Path::new(dir).join(format!("{name}.{kind}.json"));
-            std::fs::write(&path, doc.to_string()).map_err(|e| format!("{}: {e}", path.display()))?;
+            std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
         }
     }
     let mut report = ListReport::default();
@@ -413,8 +452,8 @@ fn one_week(name: &str, args: &Args) -> Result<WeekResult, String> {
     compare_lists(&season, &expected, &scenarios, &mut report)?;
     // A fault the engine reports on itself fails the week, like a mismatch.
     for (kind, doc) in [("clinch", &clinch), ("scenarios", &scenarios)] {
-        for fault in doc["faults"].as_array().into_iter().flatten() {
-            report.mismatches.push(format!("{name}: the engine reports a fault in {kind}: {}", fault.as_str().unwrap_or("?")));
+        for fault in faults_of(doc).map_err(|why| format!("{name}: the {kind} output: {why}"))? {
+            report.mismatches.push(format!("{name}: the engine reports a fault in {kind}: {fault}"));
         }
     }
     let (mut false_ways, mut suspects, mut badly_written, mut findings) = (0, 0, 0, Vec::new());
@@ -430,36 +469,27 @@ fn one_week(name: &str, args: &Args) -> Result<WeekResult, String> {
         (false_ways, suspects, badly_written, findings) = (r.false_ways, r.suspects, r.badly_written, r.findings);
     }
     let incomplete = scenarios["scenarios"].as_array().map_or(0, |l| l.iter().filter(|s| s["complete"] == false).count());
-    Ok(WeekResult { report, false_ways, suspects, badly_written, findings, scenarios_ms: scenarios["runtime_ms"].as_u64().unwrap_or(0), incomplete })
+    let scenarios_ms = scenarios["runtime_ms"].as_u64().unwrap_or(0);
+    Ok(WeekResult { report, scenarios_text: made_here.then_some(scenarios_text), false_ways, suspects, badly_written, findings, scenarios_ms, incomplete })
 }
 
 fn weeks(args: &Args) -> Result<bool, String> {
+    weeks_keeping(args, None)
+}
+
+/// `weeks`, which hands back the scenarios outputs it made, by week and as the engine printed them, where asked.
+fn weeks_keeping(args: &Args, mut made: Option<&mut HashMap<String, String>>) -> Result<bool, String> {
     let names = expand(&args.rest);
     if names.is_empty() {
         return Err("weeks: name weeks or single weeks".to_string());
     }
-    let jobs = (args.number("--jobs", 2) as usize).clamp(1, names.len());
-    let next = AtomicUsize::new(0);
-    let done: Mutex<Vec<(usize, Result<WeekResult, String>)>> = Mutex::new(Vec::new());
-    std::thread::scope(|scope| {
-        for _ in 0..jobs {
-            scope.spawn(|| {
-                loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    if i >= names.len() {
-                        break;
-                    }
-                    let result = one_week(&names[i], args);
-                    done.lock().unwrap().push((i, result));
-                }
-            });
-        }
-    });
-    let mut done = done.into_inner().unwrap();
-    done.sort_by_key(|(i, _)| *i);
+    let done = for_each_name(&names, args.number("--jobs", 2) as usize, |name| one_week(name, args));
     let (mut total, mut false_ways, mut suspects, mut badly_written, mut incomplete) = (ListReport::default(), 0, 0, 0, 0);
-    for (i, result) in done {
-        let w = result?;
+    for (i, result) in done.into_iter().enumerate() {
+        let mut w = result?;
+        if let (Some(made), Some(text)) = (made.as_deref_mut(), w.scenarios_text.take()) {
+            made.insert(names[i].clone(), text);
+        }
         let r = &w.report;
         println!(
             "weeks {}: lists {} equal {} engine-unfinished {} reference-unfinished {} both-unfinished {} | statuses {} destiny-unanswered {} | mismatches {} | false ways {} suspects {} badly written {} | {:.0} s",
@@ -511,8 +541,78 @@ fn weeks(args: &Args) -> Result<bool, String> {
     Ok(!total.failed() && false_ways + suspects + badly_written == 0)
 }
 
-/// A tier of the gate: the row test, the question check, then the weeks with the checker. Each runs even when one
-/// before it finds something.
+/// The engine twice on one week, with one worker and with several, and what the two runs say of the lists. The run
+/// with several workers is `several` where the caller has just made it, as the engine printed it.
+fn one_repeat(name: &str, args: &Args, several: Option<&str>) -> Result<RepeatReport, String> {
+    let season = load_season(name)?;
+    let expected = load_expected(&season)?;
+    let input = read_text(&input_path(name)?)?;
+    let run = |workers: u64| {
+        let flags = ["--workers".to_string(), workers.to_string(), "--total-ms".to_string(), args.number("--total-ms", 240_000).to_string()];
+        engine_text("scenarios", &input, &flags)
+    };
+    let several = match several {
+        Some(text) => text.to_string(),
+        None => run(args.number("--workers", 4).max(2))?,
+    };
+    let one = run(1)?;
+    let mut report = RepeatReport::default();
+    compare_runs(&season, &expected, &one, &several, &mut report)?;
+    Ok(report)
+}
+
+fn repeat(args: &Args) -> Result<bool, String> {
+    repeat_with(args, None)
+}
+
+/// `repeat`, with the runs with several workers that the caller has just made, by week.
+fn repeat_with(args: &Args, several: Option<&HashMap<String, String>>) -> Result<bool, String> {
+    let names = expand(&args.rest);
+    if names.is_empty() {
+        return Err("repeat: name weeks or single weeks".to_string());
+    }
+    let made = |name: &str| several.and_then(|made| made.get(name)).map(String::as_str);
+    let done = for_each_name(&names, args.number("--jobs", 2) as usize, |name| one_repeat(name, args, made(name)));
+    let mut total = RepeatReport::default();
+    for (i, result) in done.into_iter().enumerate() {
+        let r = result?;
+        println!(
+            "repeat {}: lists {} complete in both {} the same {} | not finished with one worker {} with several {} by neither {} | differences {}",
+            names[i],
+            r.lists,
+            r.compared,
+            r.same,
+            r.first_stopped,
+            r.second_stopped,
+            r.both_stopped,
+            r.differences.len()
+        );
+        for line in r.differences.iter().take(12) {
+            println!("  {}", line.chars().take(220).collect::<String>());
+        }
+        total.lists += r.lists;
+        total.compared += r.compared;
+        total.same += r.same;
+        total.first_stopped += r.first_stopped;
+        total.second_stopped += r.second_stopped;
+        total.both_stopped += r.both_stopped;
+        total.differences.extend(r.differences);
+    }
+    println!(
+        "repeat TOTAL: lists {} complete in both {} the same {} | not finished with one worker {} with several {} by neither {} | differences {}",
+        total.lists,
+        total.compared,
+        total.same,
+        total.first_stopped,
+        total.second_stopped,
+        total.both_stopped,
+        total.differences.len()
+    );
+    Ok(!total.failed())
+}
+
+/// A tier of the gate: the row test, the question check, then the weeks with the checker and the weeks run again
+/// with one worker. Each runs even when one before it finds something.
 fn tier(full: bool, args: &Args) -> Result<bool, String> {
     let pass = |names: &[&str]| -> Vec<String> {
         names.iter().filter_map(|n| args.value(n).map(|v| [n.to_string(), v.to_string()])).flatten().collect()
@@ -548,14 +648,19 @@ fn tier(full: bool, args: &Args) -> Result<bool, String> {
     if full {
         week_flags.push("--every-pair".to_string());
     }
-    let weeks_ok = weeks(&Args { flags: week_flags, rest: what(if full { &["weeks"] } else { &["quick"] }) })?;
-    Ok(rows_ok && weeks_ok)
+    let mut made: HashMap<String, String> = HashMap::new();
+    let weeks_ok = weeks_keeping(&Args { flags: week_flags, rest: what(if full { &["weeks"] } else { &["quick"] }) }, Some(&mut made))?;
+    // The runs the weeks step has just made are the runs with several workers, where it used more than one.
+    let several = (args.number("--workers", 4) >= 2).then_some(&made);
+    let repeat_flags = pass(&["--jobs", "--workers", "--total-ms"]);
+    let repeat_ok = repeat_with(&Args { flags: repeat_flags, rest: what(if full { &["weeks"] } else { &["quick"] }) }, several)?;
+    Ok(rows_ok && weeks_ok && repeat_ok)
 }
 
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let Some(command) = argv.first() else {
-        eprintln!("usage: gate rows|ask|check|weeks|quick|full|input ... (see the head of crates/standings-gate/src/main.rs)");
+        eprintln!("usage: gate rows|ask|check|weeks|repeat|quick|full|input ... (see the head of crates/standings-gate/src/main.rs)");
         return ExitCode::from(2);
     };
     let result = parse(&argv[1..]).and_then(|args| match command.as_str() {
@@ -563,6 +668,7 @@ fn main() -> ExitCode {
         "ask" => asks(&args),
         "check" => check(&args),
         "weeks" => weeks(&args),
+        "repeat" => repeat(&args),
         "quick" => tier(false, &args),
         "full" => tier(true, &args),
         "input" => match args.rest.as_slice() {

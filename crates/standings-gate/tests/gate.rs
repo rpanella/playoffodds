@@ -12,7 +12,7 @@ use standings_clinch::{
 use standings_gate::asks::{AskCheckOptions, ask_check};
 use standings_core::{ClinchTarget, GameStatus, Outcome, StandingsInput, verify_completion};
 use standings_gate::check::{CheckOptions, check_output};
-use standings_gate::lists::{ListReport, all_inside, compare_lists, compare_statuses, load_expected};
+use standings_gate::lists::{ListReport, RepeatReport, all_inside, compare_lists, compare_runs, compare_statuses, load_expected, strict_output};
 use standings_gate::rows::{RowOptions, replay, row_test};
 use standings_gate::{Season, data_dir, data_names, input_path, load_season, mask_of, parse_results, read_input, read_text};
 
@@ -303,6 +303,151 @@ fn the_engine_matches_the_reference_on_two_late_weeks() {
         assert!(report.mismatches.is_empty(), "{name}: {:?}", report.mismatches);
         assert!(report.lists > 0 && report.equal == report.lists, "{name}: every list complete and equal");
         assert_eq!(report.statuses, 96);
+    }
+}
+
+/// A complete list is the same bytes whatever the order of work: with one worker and with three, and by a run that
+/// starts from the first run's output. The comparison finds a list whose ways come in another order or whose
+/// conditions are written in another order, and runs with different lists. A list that one run did not finish is
+/// not compared in that way, but a way of it outside the list the other run finished is found, and so is a way that
+/// is not written as the engine writes one. A week where nothing was compared does not pass, and an output with a
+/// field twice or a fault that is not written as one is not read.
+#[test]
+fn a_second_run_writes_the_same_lists() {
+    for name in ["2021w18", "2022w17"] {
+        let season = load_season(name).unwrap();
+        let expected = load_expected(&season).unwrap();
+        let input = read_input(&input_path(name).unwrap()).unwrap();
+        let run = |workers: usize, earlier: Option<Vec<EarlierScenarios>>| {
+            let out = compute_scenarios(
+                &input,
+                &ScenarioOptions {
+                    earlier,
+                    question_time_limit: Some(Duration::from_secs(120)),
+                    total_time_limit: Some(Duration::from_secs(120)),
+                    started_at: Some(Instant::now()),
+                    workers,
+                    ..ScenarioOptions::default()
+                },
+            )
+            .unwrap();
+            assert!(out.faults.is_empty(), "{name}: {:?}", out.faults);
+            out
+        };
+        let first = run(1, None);
+        let second = run(3, None);
+        let earlier = EarlierScenarios { id: Some("first".to_string()), input: input.clone(), output: first.clone() };
+        let continued = run(2, Some(vec![earlier]));
+        assert!(continued.earlier.as_ref().unwrap()[0].used, "{name}: the third run starts from the first");
+        let compare = |a: &str, b: &str| {
+            let mut report = RepeatReport::default();
+            compare_runs(&season, &expected, a, b, &mut report).map(|()| report)
+        };
+        // As the engine prints an output.
+        let printed = |out: &ScenariosOutput| serde_json::to_string(out).unwrap();
+        let first_text = printed(&first);
+        for other in [&second, &continued] {
+            let report = compare(&first_text, &printed(other)).unwrap();
+            assert!(report.differences.is_empty(), "{:?}", report.differences);
+            assert!(report.lists > 0 && report.compared == report.lists && report.same == report.lists, "{name}: every list complete in both runs");
+        }
+
+        let at = first.scenarios.iter().position(|list| list.alternatives.len() > 1).unwrap();
+        let lists = first.scenarios.len();
+        let changed = |change: &dyn Fn(&mut ScenariosOutput)| {
+            let mut other = first.clone();
+            change(&mut other);
+            compare(&first_text, &printed(&other)).unwrap()
+        };
+        // The ways of one list in another order.
+        let report = changed(&|other| other.scenarios[at].alternatives.reverse());
+        assert_eq!((report.differences.len(), report.compared, report.same), (1, lists, lists - 1), "{:?}", report.differences);
+        // The same output with the fields of every condition in another order: other bytes.
+        let reordered = serde_json::from_str::<Value>(&first_text).unwrap().to_string();
+        assert_ne!(reordered, first_text);
+        assert!(!compare(&first_text, &reordered).unwrap().differences.is_empty());
+
+        // A list that one run did not finish: counted, and held against the list the other run finished.
+        let report = changed(&|other| other.scenarios[at].complete = false);
+        assert_eq!((report.differences.len(), report.second_stopped, report.same), (0, 1, lists - 1), "{:?}", report.differences);
+        let report = changed(&|other| {
+            other.scenarios[at].complete = false;
+            other.scenarios[at].alternatives = vec![Vec::new()];
+        });
+        assert_eq!((report.differences.len(), report.second_stopped), (1, 1), "a way of every result lies outside the list: {:?}", report.differences);
+        // Its ways are read as the engine writes them: not with wording that says another result, not with a
+        // game named twice, and not where they are no list at all.
+        let report = changed(&|other| {
+            other.scenarios[at].complete = false;
+            let condition = &mut other.scenarios[at].alternatives[0][0];
+            condition.result = if condition.result == TeamResult::Win { TeamResult::Loss } else { TeamResult::Win };
+        });
+        assert!(report.differences.len() == 1 && report.differences[0].contains("wording"), "{:?}", report.differences);
+        let report = changed(&|other| {
+            other.scenarios[at].complete = false;
+            let again = other.scenarios[at].alternatives[0][0].clone();
+            other.scenarios[at].alternatives[0].push(again);
+        });
+        assert!(report.differences.len() == 1 && report.differences[0].contains("twice"), "{:?}", report.differences);
+        // Nor with a condition that is not an object, or that has a field of another kind of condition. (These
+        // are made from the parsed output, so both sides are printed the same way.)
+        let parsed: Value = serde_json::from_str(&first_text).unwrap();
+        let with_condition = |condition: Value| {
+            let mut other = parsed.clone();
+            other["scenarios"][at]["complete"] = json!(false);
+            other["scenarios"][at]["alternatives"][0][0] = condition;
+            compare(&parsed.to_string(), &other.to_string()).unwrap()
+        };
+        let condition = parsed["scenarios"][at]["alternatives"][0][0].clone();
+        let report = with_condition(condition.clone());
+        assert_eq!((report.differences.len(), report.second_stopped), (0, 1), "{:?}", report.differences);
+        let report = with_condition(json!([condition["game"], condition["results"], condition["team"], condition["result"]]));
+        assert!(report.differences.len() == 1 && report.differences[0].contains("not an object"), "{:?}", report.differences);
+        let mut with_kind = condition.clone();
+        with_kind["kind"] = Value::Null;
+        let report = with_condition(with_kind);
+        assert!(report.differences.len() == 1 && report.differences[0].contains("not a plain one"), "{:?}", report.differences);
+
+        let mut no_ways: Value = serde_json::from_str(&first_text).unwrap();
+        no_ways["scenarios"][at]["alternatives"] = Value::Null;
+        let no_ways = no_ways.to_string();
+        let report = compare(&no_ways, &no_ways).unwrap();
+        assert!(report.differences.len() == 1 && report.differences[0].contains("not a list"), "{:?}", report.differences);
+
+        // Runs with different lists.
+        let report = changed(&|other| {
+            other.scenarios.remove(at);
+        });
+        assert_eq!(report.differences.len(), 1);
+        // Nothing compared: every list unfinished, or no list at all where the week is expected to have some.
+        let report = changed(&|other| other.scenarios.iter_mut().for_each(|list| list.complete = false));
+        assert!(report.compared == 0 && report.differences.iter().any(|d| d.contains("nothing was compared")), "{:?}", report.differences);
+        let mut none = first.clone();
+        none.scenarios.clear();
+        let report = compare(&printed(&none), &printed(&none)).unwrap();
+        assert!(report.lists == 0 && report.differences.iter().any(|d| d.contains("nothing was compared")), "{:?}", report.differences);
+        // A list the week is not expected to have is a finding, and a complete one does not stand in for the
+        // lists that were to be compared.
+        let known: Vec<&str> = expected.lists.iter().map(|list| list.key.as_str()).collect();
+        let mut stray = first.scenarios[at].clone();
+        stray.team = input.teams.iter().map(|team| team.id.clone()).find(|id| !known.contains(&format!("{id} playoffs clinch").as_str())).unwrap();
+        (stray.target, stray.outcome) = (ClinchTarget::Playoffs, standings_clinch::ScenarioOutcome::Clinch);
+        let mut with_stray = first.clone();
+        with_stray.scenarios.iter_mut().for_each(|list| list.complete = false);
+        with_stray.scenarios.push(stray);
+        let report = compare(&printed(&with_stray), &printed(&with_stray)).unwrap();
+        assert_eq!(report.compared, 0, "the stray list is not compared");
+        assert!(report.differences.iter().any(|d| d.contains("not expected to have")), "{:?}", report.differences);
+        assert!(report.differences.iter().any(|d| d.contains("nothing was compared")), "{:?}", report.differences);
+        // A fault that either run reports; one that is not written as a list; and one hidden behind a second field.
+        let report = changed(&|other| other.faults.push("a fault".to_string()));
+        assert_eq!(report.differences.len(), 1);
+        let mut misfiled: Value = serde_json::from_str(&first_text).unwrap();
+        misfiled["faults"] = json!("solver failed");
+        assert!(compare(&first_text, &misfiled.to_string()).is_err());
+        let twice = format!("{{\"faults\":[\"a fault\"],\"faults\":[],{}", &first_text[1..]);
+        assert!(serde_json::from_str::<Value>(&twice).is_ok(), "it is JSON");
+        assert!(strict_output(&twice).unwrap_err().contains("twice") && compare(&first_text, &twice).is_err());
     }
 }
 

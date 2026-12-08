@@ -686,6 +686,7 @@ name = "standings-gate"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "serde",
  "serde_json",
  "standings-clinch",
  "standings-core",
