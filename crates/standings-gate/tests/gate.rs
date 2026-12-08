@@ -7,7 +7,7 @@ use standings_clinch::ask::{Answer, AskOptions, Asker, Balance, Mode};
 use standings_clinch::implicants::{MASK_ANY, MASK_AWAY, MASK_HOME, MASK_TIE};
 use standings_clinch::{
     ClinchOptions, ClinchQuestion, EarlierScenarios, ReproveAnswer, ReproveClaim, ReproveOptions, Scenario, ScenarioOptions,
-    compute_clinch, compute_scenarios, reprove_claims,
+    ScenariosOutput, compute_clinch, compute_scenarios, reprove_claims,
 };
 use standings_gate::asks::{AskCheckOptions, ask_check};
 use standings_core::{ClinchTarget, GameStatus, Outcome, StandingsInput, verify_completion};
@@ -402,4 +402,98 @@ fn ways_carried_past_a_played_game_give_the_same_lists() {
     let checked = check_output(&season, &serde_json::to_value(&carried).unwrap(), &CheckOptions { max_ways: 0, max_probes: 0, seed: 1, team: None })
         .unwrap();
     assert!(checked.lists > 0 && !checked.failed(), "{:?}", checked.findings);
+}
+
+/// A list that is stopped before it starts keeps what it was given: the ways of an earlier run, and the ways it
+/// borrows from the stronger target. In 2022 week 17 what puts Carolina out of the playoffs puts it out of its
+/// division's title too, so a division list with no time for a question still holds those ways.
+#[test]
+fn a_list_stopped_before_it_starts_keeps_what_it_borrows() {
+    let input = read_input(&input_path("2022w17").unwrap()).unwrap();
+    let run = |earlier: Option<Vec<EarlierScenarios>>, question_limit: Duration| {
+        let out = compute_scenarios(
+            &input,
+            &ScenarioOptions {
+                teams: Some(vec!["nfl-car".to_string()]),
+                earlier,
+                question_time_limit: Some(question_limit),
+                total_time_limit: Some(Duration::from_secs(120)),
+                started_at: Some(Instant::now()),
+                workers: 1,
+                ..ScenarioOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(out.faults.is_empty(), "{:?}", out.faults);
+        out
+    };
+    // The ways of a list as sets of a game and its results, from whichever side a condition is told.
+    let ways = |out: &ScenariosOutput, target: ClinchTarget| -> Option<Vec<Vec<(String, u8)>>> {
+        let list = out.scenarios.iter().find(|l| l.target == target && l.outcome == standings_clinch::ScenarioOutcome::Eliminate)?;
+        let ways = serde_json::to_value(&list.alternatives).unwrap();
+        let mut ways: Vec<Vec<(String, u8)>> = ways
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|way| {
+                let mut conditions: Vec<(String, u8)> =
+                    way.as_array().unwrap().iter().map(|c| (c["game"].as_str().unwrap().to_string(), mask(&c["results"]))).collect();
+                conditions.sort();
+                conditions
+            })
+            .collect();
+        ways.sort();
+        Some(ways)
+    };
+
+    // An earlier run that holds the playoff list only.
+    let mut first = run(None, Duration::from_secs(120));
+    first.scenarios.retain(|l| l.target == ClinchTarget::Playoffs && l.outcome == standings_clinch::ScenarioOutcome::Eliminate);
+    let playoffs = ways(&first, ClinchTarget::Playoffs).unwrap();
+    assert!(!playoffs.is_empty(), "Carolina can be put out of the playoffs this week");
+
+    let earlier = EarlierScenarios { id: Some("playoffs only".to_string()), input: input.clone(), output: first };
+    let stopped = run(Some(vec![earlier]), Duration::ZERO);
+    assert!(stopped.scenarios.iter().all(|l| !l.complete), "no list had time for a question");
+    assert_eq!(ways(&stopped, ClinchTarget::Playoffs).unwrap(), playoffs, "the playoff list keeps the earlier run's ways");
+    let division = ways(&stopped, ClinchTarget::Division).expect("Carolina's division title is open");
+    for way in &playoffs {
+        assert!(division.contains(way), "the division list holds the borrowed way {way:?}: {division:?}");
+    }
+}
+
+/// A way that a list holds as impossible and a combination of results that it finds possible inside that way
+/// contradict each other, whichever of the two comes first. Here the way comes first: an earlier output claims that
+/// Pittsburgh is out of the playoffs of 2021 if it wins in week 18, which is false. The list finds a completion in
+/// which Pittsburgh wins and gets in. It is not written, and the run reports the fault.
+#[test]
+fn a_counterexample_inside_a_kept_way_is_a_fault() {
+    let input = read_input(&input_path("2021w18").unwrap()).unwrap();
+    let options = |earlier: Option<Vec<EarlierScenarios>>| ScenarioOptions {
+        statuses: Some(Vec::new()),
+        teams: Some(vec!["nfl-pit".to_string()]),
+        earlier,
+        question_time_limit: Some(Duration::from_secs(60)),
+        total_time_limit: Some(Duration::from_secs(120)),
+        started_at: Some(Instant::now()),
+        workers: 1,
+        ..ScenarioOptions::default()
+    };
+    let is_the_list = |l: &Scenario| l.target == ClinchTarget::Playoffs && l.outcome == standings_clinch::ScenarioOutcome::Eliminate;
+    let mut first = compute_scenarios(&input, &options(None)).unwrap();
+    assert!(first.faults.is_empty(), "{:?}", first.faults);
+    first.scenarios.retain(is_the_list);
+
+    // The false claim, as a way of that list in an earlier output of this engine.
+    let own = input.games.iter().find(|g| g.week == Some(18) && (g.home == "nfl-pit" || g.away == "nfl-pit")).unwrap();
+    let win = if own.home == "nfl-pit" { "home" } else { "away" };
+    let mut list = serde_json::to_value(&first.scenarios[0]).unwrap();
+    list["alternatives"] = json!([[{"game": own.id, "team": "nfl-pit", "result": "win", "results": [win]}]]);
+    list["complete"] = json!(false);
+    first.scenarios = vec![serde_json::from_value(list).unwrap()];
+    let earlier = EarlierScenarios { id: Some("false claim".to_string()), input: input.clone(), output: first };
+
+    let out = compute_scenarios(&input, &options(Some(vec![earlier]))).unwrap();
+    assert!(!out.scenarios.iter().any(is_the_list), "the list is not written");
+    assert!(out.faults.iter().any(|f| f.contains("nfl-pit") && f.contains("found possible")), "{:?}", out.faults);
 }

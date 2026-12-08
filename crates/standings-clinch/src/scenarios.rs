@@ -1302,11 +1302,13 @@ fn solve_scenario_list(
             rd
         }
     });
-    let list_deadline = match (question_limit.map(|d| started + d), explore_run_cap) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
+    let own_limit = question_limit.map(|d| started + d);
+    let mut list_deadline = earliest(own_limit, explore_run_cap);
+    let mut clock = ListClock {
+        own_limit,
+        questions_cap: explore_run_cap,
+        proofs_stop: earliest(list_deadline.map(|dl| dl + SECOND_PROOF_TIME), run_deadline),
+        in_proofs: Duration::ZERO,
     };
 
     let earlier_ways_opt = if earlier_carried.is_empty() {
@@ -1315,18 +1317,21 @@ fn solve_scenario_list(
         Some(earlier_carried.len())
     };
 
-    // If deadline already expired before starting this list, preserve carried ways and mark incomplete.
+    // A list that is stopped before it starts keeps what it was given, and is incomplete: the ways carried from an
+    // earlier run and the ways borrowed from the stronger target. Both were proven where they were kept.
     if let Some(dl) = list_deadline
         && Instant::now() >= dl
     {
-        let mut ear_cubes = Vec::new();
-        let mut ear_sovs = Vec::new();
+        let mut ear_cubes = inherited_kept.to_vec();
+        let mut ear_sovs = inherited_sov.to_vec();
         for cw in earlier_carried {
             match cw {
                 CarriedWay::Cube(c) => ear_cubes.push(c.clone()),
                 CarriedWay::Sov(s) => ear_sovs.push(s.clone()),
             }
         }
+        let given_by_solver = (inherited_by_solver && (!inherited_kept.is_empty() || !inherited_sov.is_empty()))
+            || (earlier_by_solver && !earlier_carried.is_empty());
         let (final_cubes, final_sovs, alternatives, _) = finalize_alternatives(
             idx,
             baseline,
@@ -1345,17 +1350,17 @@ fn solve_scenario_list(
                 target,
                 outcome,
                 complete: false,
-                alternatives,
                 cubes: 0,
                 cegar_cuts: 0,
                 runtime_ms: started.elapsed().as_millis() as u64,
                 earlier_ways: earlier_ways_opt,
-                by_solver: earlier_by_solver,
+                by_solver: given_by_solver && !alternatives.is_empty(),
+                alternatives,
                 fault: None,
             },
             raw_kept: final_cubes,
             raw_sov: final_sovs,
-            used_solver: earlier_by_solver,
+            used_solver: given_by_solver,
         };
     }
 
@@ -1423,7 +1428,8 @@ fn solve_scenario_list(
         week_games,
         AskOptions { stop_at: list_deadline, cut_at: list_deadline, ..AskOptions::default() },
     );
-    // The ways a search answered impossible as they stand. A kept way inside none of them gets a second proof.
+    // The ways a search answered impossible as they stand. A way inside one of them is proven; any other gets its
+    // second proof before the list keeps it (`prove_to_keep`).
     let mut search_proven: Vec<Cube> = Vec::new();
     // What stopped this list, if the engine contradicted itself on it. Such a list is not written.
     let mut fault: Option<String> = None;
@@ -1476,40 +1482,75 @@ fn solve_scenario_list(
         block_sov_threshold_in_map(&mut map_solver, &m_vars, &mut map_exhausted, inh_sw);
         kept_sov_ways.push(inh_sw.clone());
     }
+    // Once the list is stopped, the borrowed ways that are left stay as they were borrowed.
+    let mut stopped_in_borrowed = false;
     for inh in inherited_kept {
         if map_exhausted {
             break;
         }
+        // A borrowed way is looked at before anything is done with it, whether it is then widened or kept as it is:
+        // the widening of the ways before it may have found results possible that it holds.
+        if seen_sat_points.iter().any(|point| covers(inh, point)) {
+            fault = Some(contradiction(&asker, inh));
+            complete = false;
+            break;
+        }
         known_unsat_cubes.push(inh.clone());
-        // A way borrowed from the stronger target, widened for this one. The wider way is a new claim: unless a
-        // search proves it as it stands, it gets its second proof with the others below.
-        let widened = match widen(
-            inh,
-            &weights,
-            &kept_cubes,
-            &mut known_unsat_cubes,
-            &mut search_proven,
-            &mut asker,
-            &mut seen_sat_points,
-            &mut saved_witnesses,
-            idx,
-            baseline,
-            rules,
-            team,
-            target,
-            want_make,
-            week_games,
-        ) {
-            Ok(way) => way,
-            // Stopped while widening: the way stays as it was proven.
-            Err(Stop::Stopped) => {
-                complete = false;
-                inh.clone()
-            }
-            Err(Stop::Fault(why)) => {
-                fault = Some(why);
-                complete = false;
-                inh.clone()
+        // The widening can go through many ways without a question, so the stop is looked at here as well.
+        if !stopped_in_borrowed && list_deadline.is_some_and(|dl| Instant::now() >= dl) {
+            stopped_in_borrowed = true;
+            complete = false;
+        }
+        // A way borrowed from the stronger target, widened for this one. The wider way is a new claim and is proven
+        // as it stands before it is kept. Where the list is stopped first, the way stays as it was borrowed.
+        let widened = if stopped_in_borrowed {
+            inh.clone()
+        } else {
+            let widened = widen(
+                inh,
+                &weights,
+                &kept_cubes,
+                &mut known_unsat_cubes,
+                &mut search_proven,
+                &mut asker,
+                &mut seen_sat_points,
+                &mut saved_witnesses,
+                idx,
+                baseline,
+                rules,
+                team,
+                target,
+                want_make,
+                week_games,
+            )
+            .and_then(|way| {
+                let by_solver = prove_to_keep(
+                    &mut asker,
+                    &mut clock,
+                    &way,
+                    &mut search_proven,
+                    &kept_cubes,
+                    inherited_kept,
+                    &seen_sat_points,
+                )?;
+                Ok((way, by_solver))
+            });
+            list_deadline = clock.questions_stop();
+            match widened {
+                Ok((way, by_solver)) => {
+                    any_kept_by_solver |= by_solver;
+                    way
+                }
+                Err(Stop::Stopped) => {
+                    complete = false;
+                    stopped_in_borrowed = true;
+                    inh.clone()
+                }
+                Err(Stop::Fault(why)) => {
+                    fault = Some(why);
+                    complete = false;
+                    break;
+                }
             }
         };
         block_cube_in_map(&mut map_solver, &m_vars, &mut map_exhausted, &widened);
@@ -2047,6 +2088,29 @@ fn solve_scenario_list(
                                     learn_region(&mut learned_regions, reg);
                                 }
                             }
+                            let proven = prove_to_keep(
+                                &mut asker,
+                                &mut clock,
+                                &prime,
+                                &mut search_proven,
+                                &kept_cubes,
+                                inherited_kept,
+                                &seen_sat_points,
+                            );
+                            list_deadline = clock.questions_stop();
+                            match proven {
+                                Ok(by_solver) => any_kept_by_solver |= by_solver,
+                                // Stopped before the proof: the way is not kept.
+                                Err(Stop::Stopped) => {
+                                    complete = false;
+                                    break 'topdown;
+                                }
+                                Err(Stop::Fault(why)) => {
+                                    fault = Some(why);
+                                    complete = false;
+                                    break 'topdown;
+                                }
+                            }
                             record_known_unsat(&mut known_unsat_cubes, &prime);
                             block_cube_in_map(&mut map_solver, &m_vars, &mut map_exhausted, &prime);
                             kept_cubes.push(prime);
@@ -2077,7 +2141,11 @@ fn solve_scenario_list(
                             Outcome::Unplayed => MASK_HOME,
                         })
                         .collect();
-                    record_sat_point(&mut seen_sat_points, &w_pt);
+                    if let Err(why) = note_possible(&mut seen_sat_points, &w_pt, &known_unsat_cubes, &kept_cubes, &asker) {
+                        fault = Some(why);
+                        complete = false;
+                        break 'topdown;
+                    }
                     record_saved_witness(&mut saved_witnesses, idx, baseline, &witness_results);
                     let mut relaxed_w = witness_results.clone();
                     relax_post_week_witness(
@@ -2247,7 +2315,11 @@ fn solve_scenario_list(
             &point_cube,
             list_deadline,
         ) {
-            record_sat_point(&mut seen_sat_points, &point_cube);
+            if let Err(why) = note_possible(&mut seen_sat_points, &point_cube, &known_unsat_cubes, &kept_cubes, &asker) {
+                fault = Some(why);
+                complete = false;
+                break 'marco;
+            }
             block_cube_in_map(&mut map_solver, &m_vars, &mut map_exhausted, &oor_region);
             record_sat_region(&mut learned_regions, oor_region);
             continue 'marco;
@@ -2269,7 +2341,11 @@ fn solve_scenario_list(
             12,
             &mut scratch_adapt,
         ) {
-            record_sat_point(&mut seen_sat_points, &point_cube);
+            if let Err(why) = note_possible(&mut seen_sat_points, &point_cube, &known_unsat_cubes, &kept_cubes, &asker) {
+                fault = Some(why);
+                complete = false;
+                break 'marco;
+            }
             let alive_region = generalize_witness_region(
                 idx,
                 baseline,
@@ -2331,6 +2407,29 @@ fn solve_scenario_list(
                         break 'marco;
                     }
                 };
+                let proven = prove_to_keep(
+                    &mut asker,
+                    &mut clock,
+                    &prime,
+                    &mut search_proven,
+                    &kept_cubes,
+                    inherited_kept,
+                    &seen_sat_points,
+                );
+                list_deadline = clock.questions_stop();
+                match proven {
+                    Ok(by_solver) => any_kept_by_solver |= by_solver,
+                    // Stopped before the proof: the way is not kept.
+                    Err(Stop::Stopped) => {
+                        complete = false;
+                        break 'marco;
+                    }
+                    Err(Stop::Fault(why)) => {
+                        fault = Some(why);
+                        complete = false;
+                        break 'marco;
+                    }
+                }
                 block_cube_in_map(&mut map_solver, &m_vars, &mut map_exhausted, &prime);
                 record_known_unsat(&mut known_unsat_cubes, &prime);
                 kept_cubes.push(prime);
@@ -2338,7 +2437,11 @@ fn solve_scenario_list(
             Ok(Answer::Possible { results: witness_results, .. }) => {
                 // Keep raw witness for `generalize_witness_region` (retains interior two-sided NFC slack!),
                 // and save both raw and relaxed witnesses into `saved_witnesses`!
-                record_sat_point(&mut seen_sat_points, &point_cube);
+                if let Err(why) = note_possible(&mut seen_sat_points, &point_cube, &known_unsat_cubes, &kept_cubes, &asker) {
+                    fault = Some(why);
+                    complete = false;
+                    break 'marco;
+                }
                 record_saved_witness(&mut saved_witnesses, idx, baseline, &witness_results);
                 let mut relaxed_w = witness_results.clone();
                 relax_post_week_witness(
@@ -2375,60 +2478,16 @@ fn solve_scenario_list(
     }
     }
 
-    // A kept way that no search proved as it stands gets its second proof now, before the ways are merged or lent to
-    // another list (`Asker::second_proof`). A way that came from an earlier run or from a stronger target was
-    // proven where it was kept.
-    let verify_deadline = match (
-        list_deadline.map(|dl| dl + Duration::from_secs(60)),
-        run_deadline,
-    ) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    };
-    asker.set_stop_at(verify_deadline);
-    let mut dropped_unconfirmed = false;
-    if fault.is_none() {
-        let mut proven: Vec<Cube> = Vec::with_capacity(kept_cubes.len());
-        for c in std::mem::take(&mut kept_cubes) {
-            let already_given = inherited_kept.iter().any(|inh| covers(inh, &c))
-                || earlier_carried
-                    .iter()
-                    .any(|cw| matches!(cw, CarriedWay::Cube(ec) if covers(ec, &c)));
-            if already_given || search_proven.iter().any(|p| covers(p, &c)) {
-                proven.push(c);
-                continue;
-            }
-            match asker.second_proof(&c) {
-                Ok(Proof::Search) => proven.push(c),
-                Ok(Proof::LeanSolver | Proof::ReducedSolver | Proof::Solver) => {
-                    any_kept_by_solver = true;
-                    proven.push(c);
-                }
-                // Stopped before the proof: the way is not written.
-                Err(Stop::Stopped) => {
-                    complete = false;
-                    dropped_unconfirmed = true;
-                }
-                Err(Stop::Fault(why)) => {
-                    fault = Some(why);
-                    complete = false;
-                    break;
-                }
-            }
-        }
-        kept_cubes = proven;
-    }
-
+    // Every kept way was proven as it stands when it was kept, so the merge has only proven ways before it.
+    let merge_deadline = clock.proofs_stop;
     let pre_merged_cubes = if kept_cubes.is_empty() || fault.is_some() {
         Vec::new()
     } else {
-        let (primes, pi_ok) = prime_implicants_bounded(&kept_cubes, verify_deadline);
+        let (primes, pi_ok) = prime_implicants_bounded(&kept_cubes, merge_deadline);
         if !pi_ok {
             complete = false;
         }
-        irredundant_bounded(primes, 200_000, verify_deadline)
+        irredundant_bounded(primes, 200_000, merge_deadline)
     };
     if fault.is_some() {
         kept_sov_ways.clear();
@@ -2443,8 +2502,8 @@ fn solve_scenario_list(
         own_game_pos,
         pre_merged_cubes,
         kept_sov_ways,
-        !dropped_unconfirmed,
-        verify_deadline,
+        true,
+        merge_deadline,
     );
     if !fin_ok {
         complete = false;
@@ -2693,11 +2752,18 @@ fn block_sov_threshold_in_map(
     }
 }
 
-fn record_sat_point(seen: &mut Vec<Cube>, pt: &Cube) {
+/// Notes a combination of results that the list found possible. Where a way that counts as impossible holds it, the
+/// engine has contradicted itself, and the error is that fault (`contradiction`): a combination that turns up after
+/// its way is caught here, a way that comes after its combination in `prove_to_keep`.
+fn note_possible(seen: &mut Vec<Cube>, point: &Cube, known: &[Cube], kept: &[Cube], asker: &Asker<'_>) -> Result<(), String> {
+    if let Some(way) = known.iter().chain(kept).find(|way| covers(way, point)) {
+        return Err(contradiction(asker, way));
+    }
     if seen.len() >= 256 {
         seen.remove(0);
     }
-    seen.push(pt.clone());
+    seen.push(point.clone());
+    Ok(())
 }
 
 fn record_sat_region(regions: &mut Vec<Cube>, reg: Cube) {
@@ -3350,6 +3416,85 @@ fn note_impossible(known: &mut Vec<Cube>, search_proven: &mut Vec<Cube>, way: &C
     }
 }
 
+/// The time the second proofs of one list may take in all beyond the list's own limit.
+const SECOND_PROOF_TIME: Duration = Duration::from_secs(60);
+
+/// The stop times of one list, for as long as a list has clock limits. A second proof may run until a minute past the
+/// list's own limit, as it could when the second proofs came after the questions. The questions stop at the list's
+/// limit plus the time the second proofs have taken, of which at most a minute counts: what the proofs take beyond
+/// a minute comes out of the time for questions. So the list ends where it ended before, and the questions and the
+/// proofs share the time before that.
+struct ListClock {
+    /// Where the questions stop while no second proof has taken any time.
+    own_limit: Option<Instant>,
+    /// Where the questions stop at the latest: the run's stop, less the time kept for the merge.
+    questions_cap: Option<Instant>,
+    /// Where a second proof stops.
+    proofs_stop: Option<Instant>,
+    /// The time the second proofs have taken so far.
+    in_proofs: Duration,
+}
+
+impl ListClock {
+    fn questions_stop(&self) -> Option<Instant> {
+        earliest(self.own_limit.map(|at| at + self.in_proofs.min(SECOND_PROOF_TIME)), self.questions_cap)
+    }
+}
+
+fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, None) => a,
+        (None, b) => b,
+    }
+}
+
+/// Proves a way as it stands, which a list does before it keeps the way. The way can be wider than any question that
+/// was answered: the solver may prove more than it was asked, and the widening takes a step without a question where
+/// ways already known cover the wider way. A way inside one that a search answered impossible is proven, and so is
+/// a way inside one that is kept or was handed to the list as proven. Any other gets its second proof here
+/// (`Asker::second_proof`). The answer says whether the way rests on the solver.
+///
+/// A way that holds a combination of results which the list has itself found possible is a fault, whatever would
+/// prove it: the engine has contradicted itself (`contradiction`).
+///
+/// A list's kept ways are therefore proven at every moment, and a stop, a list that borrows and the next run see no
+/// others.
+fn prove_to_keep(
+    asker: &mut Asker<'_>,
+    clock: &mut ListClock,
+    way: &Cube,
+    search_proven: &mut Vec<Cube>,
+    kept: &[Cube],
+    handed_in: &[Cube],
+    found_possible: &[Cube],
+) -> Result<bool, Stop> {
+    if found_possible.iter().any(|point| covers(way, point)) {
+        return Err(Stop::Fault(contradiction(asker, way)));
+    }
+    if search_proven.iter().chain(kept).chain(handed_in).any(|proven| covers(proven, way)) {
+        return Ok(false);
+    }
+    asker.set_stop_at(clock.proofs_stop);
+    let began = Instant::now();
+    let proof = asker.second_proof(way);
+    clock.in_proofs += began.elapsed();
+    asker.set_stop_at(clock.questions_stop());
+    match proof? {
+        Proof::Search => {
+            record_known_unsat(search_proven, way);
+            Ok(false)
+        }
+        Proof::LeanSolver | Proof::ReducedSolver | Proof::Solver => Ok(true),
+    }
+}
+
+/// The fault of a list on which a way counts as impossible and holds a combination of results that the list found
+/// possible. One of the two answers is wrong, and the list cannot tell which.
+fn contradiction(asker: &Asker<'_>, way: &[u8]) -> String {
+    format!("a way that counts as impossible holds results the list found possible ({})", asker.describe(way))
+}
+
 /// Widens a way that was answered impossible, one condition at a time, the least relevant game first. A condition
 /// is dropped or, while the solver answers this list (a question with two results then costs no more than one with
 /// one), widened to two of the three results. The wider way is kept only when that exact way is impossible too:
@@ -3404,12 +3549,18 @@ fn widen(
         'masks: for mask in masks {
             let mut cand = wide.clone();
             cand[v] = mask;
-            if known_unsat_cubes.iter().any(|k| covers(k, &cand)) || kept_cubes.iter().any(|k| covers(k, &cand)) {
+            let known = known_unsat_cubes.iter().any(|k| covers(k, &cand)) || kept_cubes.iter().any(|k| covers(k, &cand));
+            if seen_sat_points.iter().any(|pt| covers(&cand, pt)) {
+                // The wider way holds results the list found possible, so it is not taken. Where a way that counts
+                // as impossible covers it as well, the engine has contradicted itself.
+                if known {
+                    return Err(Stop::Fault(contradiction(asker, &cand)));
+                }
+                continue;
+            }
+            if known {
                 wide = cand;
                 break;
-            }
-            if seen_sat_points.iter().any(|pt| covers(&cand, pt)) {
-                continue;
             }
             // A counterexample that keeps the later games of one found before settles the wider way cheaply.
             for sw_idx in (0..saved_witnesses.len()).rev().take(6) {
@@ -3423,7 +3574,7 @@ fn widen(
                     idx, &later, rules, team, target, want_make, false, false, week_games, &cand, 4_096, None,
                 ) && asker.holds(&cand, &results)
                 {
-                    record_sat_point(seen_sat_points, &to_point(&results));
+                    note_possible(seen_sat_points, &to_point(&results), known_unsat_cubes, kept_cubes, asker).map_err(Stop::Fault)?;
                     continue 'masks;
                 }
             }
@@ -3434,7 +3585,7 @@ fn widen(
                     break;
                 }
                 Answer::Possible { results, .. } => {
-                    record_sat_point(seen_sat_points, &to_point(&results));
+                    note_possible(seen_sat_points, &to_point(&results), known_unsat_cubes, kept_cubes, asker).map_err(Stop::Fault)?;
                     record_saved_witness(saved_witnesses, idx, baseline, &results);
                 }
             }
@@ -7003,4 +7154,77 @@ fn render_sov_way_conditions(
         games: sov_games,
     });
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A way that counts as impossible and holds results the list found possible is a fault of the engine: where a
+    /// list is about to keep the way, and where the widening is about to take a step on a way already known.
+    #[test]
+    fn a_way_that_holds_results_found_possible_is_a_fault() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../standings-gate/data/seasons/wildcard-three-clubs-sweep.input.json");
+        let input: StandingsInput = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let rules = select_rules(&input.league, input.season).unwrap();
+        let (idx, baseline) = prepare_season(&input, Some(rules.conferences)).unwrap();
+        let (_, week_games, _) = select_this_week(&idx, &baseline).unwrap();
+        let w = week_games.len();
+        assert!(w > 0);
+        let (team, target) = (0, ClinchTarget::Playoffs);
+        let mut asker = Asker::new(&idx, &baseline, rules, team, target, true, Mode::Plain, &week_games, AskOptions::default());
+        let mut clock = ListClock { own_limit: None, questions_cap: None, proofs_stop: None, in_proofs: Duration::ZERO };
+
+        // One condition, a way that covers it, and one combination of results inside both.
+        let every_result: Cube = vec![MASK_ANY; w];
+        let mut way = every_result.clone();
+        way[0] = MASK_HOME;
+        let found_possible: Vec<Cube> = vec![vec![MASK_HOME; w]];
+        let mut search_proven: Vec<Cube> = Vec::new();
+
+        // A way inside a kept way is proven; not when the list found a combination inside it possible.
+        let kept = vec![every_result.clone()];
+        let proven = prove_to_keep(&mut asker, &mut clock, &way, &mut search_proven, &kept, &[], &[]);
+        assert!(matches!(proven, Ok(false)), "{proven:?}");
+        let proven = prove_to_keep(&mut asker, &mut clock, &way, &mut search_proven, &kept, &[], &found_possible);
+        assert!(matches!(proven, Err(Stop::Fault(_))), "{proven:?}");
+
+        // The widening takes a step on a way already known; not when that way holds such a combination.
+        let weights = vec![1; w];
+        let mut widen_with = |found_possible: &[Cube]| {
+            widen(
+                &way,
+                &weights,
+                &[],
+                &mut vec![every_result.clone()],
+                &mut search_proven,
+                &mut asker,
+                &mut found_possible.to_vec(),
+                &mut Vec::new(),
+                &idx,
+                &baseline,
+                rules,
+                team,
+                target,
+                true,
+                &week_games,
+            )
+        };
+        let widened = widen_with(&[]);
+        assert!(matches!(&widened, Ok(wide) if *wide == every_result), "{widened:?}");
+        let widened = widen_with(&found_possible);
+        assert!(matches!(widened, Err(Stop::Fault(_))), "{widened:?}");
+
+        // A combination that turns up inside a way already kept is the same fault; outside it, it is noted.
+        let mut seen: Vec<Cube> = Vec::new();
+        let inside: Cube = vec![MASK_HOME; w];
+        let mut outside = inside.clone();
+        outside[0] = MASK_AWAY;
+        assert!(note_possible(&mut seen, &inside, &[], std::slice::from_ref(&way), &asker).is_err());
+        assert!(note_possible(&mut seen, &inside, std::slice::from_ref(&way), &[], &asker).is_err());
+        assert!(note_possible(&mut seen, &outside, &[], std::slice::from_ref(&way), &asker).is_ok());
+        assert_eq!(seen, vec![outside]);
+        assert_eq!(asker.stats.questions, 0, "no question was needed for any of this");
+    }
 }

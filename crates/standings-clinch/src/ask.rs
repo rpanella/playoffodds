@@ -692,7 +692,8 @@ impl<'a> Asker<'a> {
         }
     }
 
-    fn describe(&self, way: &[u8]) -> String {
+    /// The list and the way, for the report of a fault.
+    pub fn describe(&self, way: &[u8]) -> String {
         let conditions: Vec<String> = way
             .iter()
             .enumerate()
