@@ -32,10 +32,7 @@ use crate::cpsat::solver_available;
 use crate::implicants::{
     Cube, MASK_ANY, MASK_AWAY, MASK_HOME, MASK_TIE, absorb, allowed_count, covers, games_set, meets, prime_implicants,
 };
-use crate::points_bnb::{
-    cube_out_of_reach_on_points, exact_combinatorial_search_with_ties,
-    try_widen_out_of_reach_point,
-};
+use crate::points_bnb::exact_combinatorial_search_with_ties;
 
 pub const CLINCH_METHOD: &str = "exact-tiebreaks@1";
 /// The method of the lists. An output of another method is not carried into a run: its ways were not proven under
@@ -166,20 +163,8 @@ pub struct PossibleRegion {
     /// list's question open: one letter for each game the season counts, which are the regular-season games of the
     /// input that were not cancelled, in the input's order (`H` home win, `A` away win, `T` tie, `-` for a game of
     /// the week and for one that was played before it). The list accepted the region by a search over the week's
-    /// games with exactly these later results.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub later: Option<String>,
-    /// Set for a region that was found by counting points alone, which may need other later results for each
-    /// combination and so has none to name. A region has later results or this, never neither: a reader that
-    /// finds neither has lost what the region holds with.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub by_points: bool,
-}
-
-/// The sample of regions is for the gate, which reads the output as text. Nothing the engine does with an output
-/// depends on it, so it is not read: an earlier output is carried whatever its sample looks like.
-fn regions_are_not_read<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Vec<PossibleRegion>>, D::Error> {
-    IgnoredAny::deserialize(deserializer).map(|_| None)
+    /// games with exactly these later results. Every region has them: a list accepts a region in no other way.
+    pub later: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -217,8 +202,10 @@ pub struct Scenario {
     /// Regions of results that the list found possible: for every combination of results inside one, some
     /// completion of the season leaves the question open. A sample, written only by a run that is asked for it
     /// (`ScenarioOptions::regions`), and then for every list, also one that found none: the gate's region test
-    /// looks at them, and has to tell a list without regions from a run that was not asked.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "regions_are_not_read")]
+    /// looks at them, and has to tell a list without regions from a run that was not asked. The sample is for the
+    /// gate, which reads the output as text. Nothing the engine does with an output depends on it, so it is not
+    /// read back: an earlier output is carried whatever its sample looks like.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub regions: Option<Vec<PossibleRegion>>,
     /// Why the list was stopped, if the engine contradicted itself on it. Such a list is not written: it is named
     /// under `faults` of the output.
@@ -240,6 +227,12 @@ pub struct ScenariosOutput {
     #[serde(default)]
     pub carried: Vec<String>,
     pub scenarios: Vec<Scenario>,
+    /// How many regions each list was asked to write (`ScenarioOptions::regions`), in a run that was asked for
+    /// them. A list that wrote fewer wrote every region it found. The gate's region test reads it, from the output
+    /// as text: what a saved output was made with is not what the gate would ask for today. Like the sample
+    /// itself it is not read when an output is read back, whatever it looks like.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub regions_asked: Option<usize>,
     #[serde(default)]
     pub solver: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1191,6 +1184,7 @@ pub fn compute_scenarios(
         games: week_games.iter().map(|&g| idx.game_ids[g].clone()).collect(),
         carried: carried.iter().map(|&g| idx.game_ids[g].clone()).collect(),
         scenarios: scenarios_out,
+        regions_asked: (opts.regions > 0).then_some(opts.regions),
         solver: solver_available(),
         earlier: earlier_res.map(|er| er.reports),
         faults,
@@ -1333,45 +1327,6 @@ fn solve_scenario_list(
                 fault,
             },
             kept: written.kept,
-        };
-    }
-
-    // 0. Instant mid-season points-only out-of-reach filter (`scenarios.ts:outOfReach`)
-    if earlier_carried.is_empty()
-        && inherited_kept.is_empty()
-        && (is_week_out_of_reach_on_points(idx, baseline, rules, team, target, outcome, week_games)
-            || cube_out_of_reach_on_points(
-                idx,
-                baseline,
-                rules,
-                team,
-                target,
-                want_make,
-                week_games,
-                &vec![MASK_ANY; w],
-                list_deadline,
-            ))
-    {
-        return ListSolveResult {
-            scenario: Scenario {
-                team: idx.team_ids[team].clone(),
-                target,
-                outcome,
-                complete: true,
-                alternatives: Vec::new(),
-                cubes: 1,
-                cegar_cuts: 0,
-                runtime_ms: started.elapsed().as_millis() as u64,
-                earlier_ways: None,
-                by_solver: false,
-                ways_by_solver: Vec::new(),
-                solver_kept: Vec::new(),
-                search_kept: Vec::new(),
-                // Every result of the week is one region: a way without conditions.
-                regions: (regions_wanted > 0).then(|| vec![PossibleRegion { conditions: Vec::new(), later: None, by_points: true }]),
-                fault: None,
-            },
-            kept: Proven::default(),
         };
     }
 
@@ -1858,28 +1813,6 @@ fn solve_scenario_list(
                     }
                 }
 
-                if let Some(oor_reg) = try_widen_out_of_reach_point(
-                    idx,
-                    baseline,
-                    rules,
-                    team,
-                    target,
-                    want_make,
-                    week_games,
-                    &weights,
-                    &cube,
-                    list_deadline,
-                ) {
-                    if let Err(why) = note_region(&mut possible_regions, &oor_reg, HeldWith::Points, &known_unsat_cubes, &kept_cubes, &asker) {
-                        fault = Some(why);
-                        complete = false;
-                        break 'topdown;
-                    }
-                    block_cube_in_map(&mut map_solver, &m_vars, &mut map_exhausted, &oor_reg);
-                    learn_region(&mut learned_regions, oor_reg);
-                    break 'examine;
-                }
-
                 if let NarrowState::Meet(r_idx) = narrow_st {
                     let reg_ref = &learned_regions[r_idx];
                     if let Some(sv) = pick_split_var(&cube, Some(reg_ref), &mut dyn_state) {
@@ -1915,7 +1848,7 @@ fn solve_scenario_list(
                         }
                         let wide_reg = widen_ruled_out(&cube, &later_scratch, list_deadline);
                         // The witness whose later games hold is the newest one now.
-                        let held_with = HeldWith::Later(&saved_witnesses.last().expect("the witness that was just tried").results);
+                        let held_with = &saved_witnesses.last().expect("the witness that was just tried").results;
                         if let Err(why) = note_region(&mut possible_regions, &wide_reg, held_with, &known_unsat_cubes, &kept_cubes, &asker) {
                             fault = Some(why);
                             complete = false;
@@ -2078,7 +2011,7 @@ fn solve_scenario_list(
                                         None,
                                         &mut scratch_generalize,
                                     );
-                                    if let Err(why) = note_region(&mut possible_regions, &reg, HeldWith::Later(&held_with), &known_unsat_cubes, &kept_cubes, &asker) {
+                                    if let Err(why) = note_region(&mut possible_regions, &reg, &held_with, &known_unsat_cubes, &kept_cubes, &asker) {
                                         fault = Some(why);
                                         complete = false;
                                         break 'topdown;
@@ -2177,7 +2110,7 @@ fn solve_scenario_list(
                     );
                     let is_new_region =
                         !learned_regions.iter().any(|m| covers(m, &alive_region));
-                    if let Err(why) = note_region(&mut possible_regions, &alive_region, HeldWith::Later(&held_with), &known_unsat_cubes, &kept_cubes, &asker) {
+                    if let Err(why) = note_region(&mut possible_regions, &alive_region, &held_with, &known_unsat_cubes, &kept_cubes, &asker) {
                         fault = Some(why);
                         complete = false;
                         break 'topdown;
@@ -2204,7 +2137,7 @@ fn solve_scenario_list(
                             ro_dl,
                         ) {
                             let wide_reg = widen_ruled_out(&cube, &later_scratch, list_deadline);
-                            if let Err(why) = note_region(&mut possible_regions, &wide_reg, HeldWith::Later(&relaxed_w), &known_unsat_cubes, &kept_cubes, &asker) {
+                            if let Err(why) = note_region(&mut possible_regions, &wide_reg, &relaxed_w, &known_unsat_cubes, &kept_cubes, &asker) {
                                 fault = Some(why);
                                 complete = false;
                                 break 'topdown;
@@ -2311,35 +2244,6 @@ fn solve_scenario_list(
         cubes_examined += 1;
         let point_cube: Cube = pts.iter().map(|&p| pts_to_mask(p)).collect();
 
-        // Fast multi-witness points-only out-of-reach region (`scenarios.ts:widenOutOfReach`):
-        // proves in microseconds that EVERY Week-W outcome in `oor_region` admits SOME post-week witness!
-        if let Some(oor_region) = try_widen_out_of_reach_point(
-            idx,
-            baseline,
-            rules,
-            team,
-            target,
-            want_make,
-            week_games,
-            &weights,
-            &point_cube,
-            list_deadline,
-        ) {
-            if let Err(why) = note_possible(&mut seen_sat_points, &point_cube, &known_unsat_cubes, &kept_cubes, &asker) {
-                fault = Some(why);
-                complete = false;
-                break 'marco;
-            }
-            if let Err(why) = note_region(&mut possible_regions, &oor_region, HeldWith::Points, &known_unsat_cubes, &kept_cubes, &asker) {
-                fault = Some(why);
-                complete = false;
-                break 'marco;
-            }
-            block_cube_in_map(&mut map_solver, &m_vars, &mut map_exhausted, &oor_region);
-            record_sat_region(&mut learned_regions, oor_region);
-            continue 'marco;
-        }
-
         // Fast microsecond pure-Rust post-week witness repair before invoking solver!
         if let Some(adapted_witness) = try_adapt_saved_witnesses(
             idx,
@@ -2381,7 +2285,7 @@ fn solve_scenario_list(
                 None,
                 &mut scratch_generalize,
             );
-            if let Err(why) = note_region(&mut possible_regions, &alive_region, HeldWith::Later(&held_with), &known_unsat_cubes, &kept_cubes, &asker) {
+            if let Err(why) = note_region(&mut possible_regions, &alive_region, &held_with, &known_unsat_cubes, &kept_cubes, &asker) {
                 fault = Some(why);
                 complete = false;
                 break 'marco;
@@ -2502,7 +2406,7 @@ fn solve_scenario_list(
                     Some(&relaxed_w),
                     &mut scratch_generalize,
                 );
-                if let Err(why) = note_region(&mut possible_regions, &alive_region, HeldWith::Later(&held_with), &known_unsat_cubes, &kept_cubes, &asker) {
+                if let Err(why) = note_region(&mut possible_regions, &alive_region, &held_with, &known_unsat_cubes, &kept_cubes, &asker) {
                     fault = Some(why);
                     complete = false;
                     break 'marco;
@@ -2533,10 +2437,11 @@ fn solve_scenario_list(
     let found = possible_regions.ways.len();
     let regions: Vec<PossibleRegion> = (0..regions_wanted.min(found))
         .map(|i| i * found / regions_wanted.min(found))
-        .map(|at| {
-            let later: Option<String> = possible_regions.later.as_ref().and_then(|later| later[at].as_ref()).map(|results| {
+        .map(|at| PossibleRegion {
+            conditions: render_cube_conditions(idx, baseline, week_games, &possible_regions.ways[at], team, target, own_game_pos),
+            later: possible_regions.later.as_ref().map_or_else(String::new, |later| {
                 (0..idx.game_ids.len())
-                    .map(|g| match results[g] {
+                    .map(|g| match later[at][g] {
                         _ if baseline.result[g] != Outcome::Unplayed || in_week[g] => '-',
                         Outcome::HomeWin => 'H',
                         Outcome::AwayWin => 'A',
@@ -2544,12 +2449,7 @@ fn solve_scenario_list(
                         Outcome::Unplayed => '?',
                     })
                     .collect()
-            });
-            PossibleRegion {
-                conditions: render_cube_conditions(idx, baseline, week_games, &possible_regions.ways[at], team, target, own_game_pos),
-                by_points: later.is_none(),
-                later,
-            }
+            }),
         })
         .collect();
 
@@ -3543,11 +3443,14 @@ fn region_contradiction(asker: &Asker<'_>, region: &[u8], way: &[u8]) -> String 
 /// impossible and shares a combination with the region: that is a fault (`region_contradiction`), here where the way
 /// came first and in `prove_to_keep` where the region did.
 ///
-/// What the region holds with is kept beside it for the sample of regions that a run writes when it is asked to.
+/// `held_with` is what the region holds with: one set of results of the games after the week (given as the results
+/// of every game of the season), with which a search over the week's games found that no combination inside the
+/// region decides the question. A list accepts a region in no other way. The results are kept beside the region
+/// for the sample of regions that a run writes when it is asked to.
 fn note_region(
     regions: &mut Regions,
     region: &[u8],
-    held_with: HeldWith<'_>,
+    held_with: &[Outcome],
     known: &[Cube],
     kept: &[Cube],
     asker: &Asker<'_>,
@@ -3557,29 +3460,16 @@ fn note_region(
     }
     regions.ways.push(region.to_vec());
     if let Some(all_later) = regions.later.as_mut() {
-        all_later.push(match held_with {
-            HeldWith::Later(results) => Some(results.to_vec()),
-            HeldWith::Points => None,
-        });
+        all_later.push(held_with.to_vec());
     }
     Ok(())
-}
-
-/// What a region of results that a list found possible holds with.
-enum HeldWith<'a> {
-    /// One set of results of the games after the week (given as the results of every game of the season): a search
-    /// over the week's games found that with them no combination inside the region decides the question.
-    Later(&'a [Outcome]),
-    /// Counting points alone, where each combination may need other later results.
-    Points,
 }
 
 /// The regions of results a list found possible, in the order in which it found them.
 struct Regions {
     ways: Vec<Cube>,
-    /// Beside each region, in a run that writes a sample of them: the later results it holds with, or none for a
-    /// region that holds by counting points (`note_region`).
-    later: Option<Vec<Option<Vec<Outcome>>>>,
+    /// Beside each region, in a run that writes a sample of them: the later results it holds with (`note_region`).
+    later: Option<Vec<Vec<Outcome>>>,
 }
 
 /// Widens a way that was answered impossible, one condition at a time, the least relevant game first. A condition
@@ -4921,18 +4811,6 @@ fn later_state_holds_for_region(
     node_limit: usize,
     deadline: Option<Instant>,
 ) -> bool {
-    if region_holds_by_strict_points(
-        idx,
-        later_state,
-        rules,
-        team,
-        target,
-        want_make,
-        week_games,
-        region,
-    ) {
-        return true;
-    }
     matches!(
         exact_combinatorial_search_with_ties(
             idx,
@@ -4968,208 +4846,6 @@ fn representative_outcome(mask: u8, preferred: Outcome) -> Outcome {
         Outcome::AwayWin
     } else {
         Outcome::Tie
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn region_holds_by_strict_points(
-    idx: &SeasonIndex,
-    later_state: &SeasonState,
-    rules: &RulesModule,
-    team: usize,
-    target: ClinchTarget,
-    want_make: bool,
-    week_games: &[usize],
-    region: &[u8],
-) -> bool {
-    let g_t = i64::from(idx.scheduled_games_count[team]);
-    if g_t == 0 {
-        return false;
-    }
-    let mut min_add = [0i64; MAX_TEAMS];
-    let mut max_add = [0i64; MAX_TEAMS];
-    for (v, &wg) in week_games.iter().enumerate() {
-        let m = region[v];
-        let h = idx.home[wg];
-        let a = idx.away[wg];
-        let mut h_lo = 2i64;
-        let mut h_hi = 0i64;
-        let mut a_lo = 2i64;
-        let mut a_hi = 0i64;
-        if (m & MASK_HOME) != 0 {
-            h_lo = h_lo.min(2);
-            h_hi = h_hi.max(2);
-            a_lo = a_lo.min(0);
-            a_hi = a_hi.max(0);
-        }
-        if (m & MASK_AWAY) != 0 {
-            h_lo = h_lo.min(0);
-            h_hi = h_hi.max(0);
-            a_lo = a_lo.min(2);
-            a_hi = a_hi.max(2);
-        }
-        if (m & MASK_TIE) != 0 {
-            h_lo = h_lo.min(1);
-            h_hi = h_hi.max(1);
-            a_lo = a_lo.min(1);
-            a_hi = a_hi.max(1);
-        }
-        min_add[h] += h_lo;
-        max_add[h] += h_hi;
-        min_add[a] += a_lo;
-        max_add[a] += a_hi;
-    }
-
-    let conf = idx.conf_of[team];
-    let own_div = idx.div_of[team];
-
-    if want_make {
-        let t_lo = later_state.pct_num(team) + min_add[team];
-        let mut can_tie_or_pass = 0usize;
-        let mut own_can = 0usize;
-        let mut div_has = [false; 16];
-        for i in idx.conf_teams[conf].iter() {
-            if i == team {
-                continue;
-            }
-            let g_i = i64::from(idx.scheduled_games_count[i]);
-            let i_hi = later_state.pct_num(i) + max_add[i];
-            if i_hi * g_t >= t_lo * g_i {
-                can_tie_or_pass += 1;
-                div_has[idx.div_of[i]] = true;
-                if idx.div_of[i] == own_div {
-                    own_can += 1;
-                }
-            }
-        }
-        let wc = can_tie_or_pass - div_has.iter().filter(|&&b| b).count();
-        match target {
-            ClinchTarget::Division => own_can == 0,
-            ClinchTarget::TopSeed => can_tie_or_pass == 0,
-            ClinchTarget::Playoffs => own_can == 0 || wc + 1 <= rules.wild_cards,
-        }
-    } else {
-        let t_hi = later_state.pct_num(team) + max_add[team];
-        let mut strictly_above = 0usize;
-        let mut own_above = 0usize;
-        let mut div_has = [false; 16];
-        for i in idx.conf_teams[conf].iter() {
-            if i == team {
-                continue;
-            }
-            let g_i = i64::from(idx.scheduled_games_count[i]);
-            let i_lo = later_state.pct_num(i) + min_add[i];
-            if i_lo * g_t > t_hi * g_i {
-                strictly_above += 1;
-                div_has[idx.div_of[i]] = true;
-                if idx.div_of[i] == own_div {
-                    own_above += 1;
-                }
-            }
-        }
-        let wc = strictly_above - div_has.iter().filter(|&&b| b).count();
-        match target {
-            ClinchTarget::Division => own_above > 0,
-            ClinchTarget::TopSeed => strictly_above > 0,
-            ClinchTarget::Playoffs => own_above > 0 && wc >= rules.wild_cards,
-        }
-    }
-}
-
-fn is_week_out_of_reach_on_points(
-    idx: &SeasonIndex,
-    baseline: &SeasonState,
-    rules: &RulesModule,
-    team: usize,
-    target: ClinchTarget,
-    outcome: ScenarioOutcome,
-    week_games: &[usize],
-) -> bool {
-    let g_t = i64::from(idx.scheduled_games_count[team]);
-    if g_t == 0 {
-        return false;
-    }
-    let mut in_week = vec![false; idx.game_ids.len()];
-    for &wg in week_games {
-        in_week[wg] = true;
-    }
-
-    let conf = idx.conf_of[team];
-    let own_div = idx.div_of[team];
-
-    if outcome == ScenarioOutcome::Clinch {
-        let week_wins_t = week_games
-            .iter()
-            .filter(|&&g| idx.home[g] == team || idx.away[g] == team)
-            .count() as i64;
-        let t_final_if_loses_later = baseline.pct_num(team) + 2 * week_wins_t;
-        let mut strictly_above = 0usize;
-        let mut own_above = 0usize;
-        let mut div_has_above = [false; 16];
-        for i in idx.conf_teams[conf].iter() {
-            if i == team {
-                continue;
-            }
-            let g_i = i64::from(idx.scheduled_games_count[i]);
-            let post_from_team = idx.team_games[team]
-                .iter()
-                .filter(|&&g| {
-                    baseline.result[g] == Outcome::Unplayed
-                        && !in_week[g]
-                        && idx.opponent(g, team) == i
-                })
-                .count() as i64;
-            if (baseline.pct_num(i) + 2 * post_from_team) * g_t > t_final_if_loses_later * g_i {
-                strictly_above += 1;
-                div_has_above[idx.div_of[i]] = true;
-                if idx.div_of[i] == own_div {
-                    own_above += 1;
-                }
-            }
-        }
-        let wc_above = strictly_above - div_has_above.iter().filter(|&&b| b).count();
-        match target {
-            ClinchTarget::Division => own_above > 0,
-            ClinchTarget::TopSeed => strictly_above > 0,
-            ClinchTarget::Playoffs => own_above > 0 && wc_above >= rules.wild_cards,
-        }
-    } else {
-        let post_wins_t = idx.team_games[team]
-            .iter()
-            .filter(|&&g| baseline.result[g] == Outcome::Unplayed && !in_week[g])
-            .count() as i64;
-        let t_final_if_wins_later = baseline.pct_num(team) + 2 * post_wins_t;
-        let mut can_tie_or_pass = 0usize;
-        let mut own_can = 0usize;
-        let mut div_has_can = [false; 16];
-        for i in idx.conf_teams[conf].iter() {
-            if i == team {
-                continue;
-            }
-            let g_i = i64::from(idx.scheduled_games_count[i]);
-            let open_i_non_win_t = idx.team_games[i]
-                .iter()
-                .filter(|&&g| {
-                    baseline.result[g] == Outcome::Unplayed
-                        && !(!in_week[g] && idx.opponent(g, i) == team)
-                })
-                .count() as i64;
-            let max_i = baseline.pct_num(i) + 2 * open_i_non_win_t;
-            if max_i * g_t >= t_final_if_wins_later * g_i {
-                can_tie_or_pass += 1;
-                div_has_can[idx.div_of[i]] = true;
-                if idx.div_of[i] == own_div {
-                    own_can += 1;
-                }
-            }
-        }
-        let wc_can = can_tie_or_pass - div_has_can.iter().filter(|&&b| b).count();
-        let can_miss = match target {
-            ClinchTarget::Division => own_can > 0,
-            ClinchTarget::TopSeed => can_tie_or_pass > 0,
-            ClinchTarget::Playoffs => own_can > 0 && wc_can >= rules.wild_cards,
-        };
-        !can_miss
     }
 }
 
@@ -5652,16 +5328,16 @@ mod tests {
         // The later results a region holds with are kept beside it, for a run that writes a sample of its regions.
         let held_with = vec![Outcome::HomeWin; idx.game_ids.len()];
         let mut regions = Regions { ways: Vec::new(), later: Some(Vec::new()) };
-        assert!(note_region(&mut regions, &region, HeldWith::Later(&held_with), &[], &[], &asker).is_ok());
+        assert!(note_region(&mut regions, &region, &held_with, &[], &[], &asker).is_ok());
         let proven = prove_to_keep(&mut asker, &mut clock, &way, &mut search_proven, &kept, [&kept, &[]], &[], &regions.ways);
         assert!(matches!(proven, Err(Stop::Fault(_))), "{proven:?}");
         let proven = prove_to_keep(&mut asker, &mut clock, &apart, &mut search_proven, &kept, [&kept, &[]], &[], &regions.ways);
         assert!(matches!(proven, Ok(false)), "{proven:?}");
-        assert!(note_region(&mut regions, &region, HeldWith::Points, std::slice::from_ref(&way), &[], &asker).is_err());
-        assert!(note_region(&mut regions, &region, HeldWith::Points, &[], std::slice::from_ref(&way), &asker).is_err());
-        assert!(note_region(&mut regions, &region, HeldWith::Points, &[], std::slice::from_ref(&apart), &asker).is_ok());
+        assert!(note_region(&mut regions, &region, &held_with, std::slice::from_ref(&way), &[], &asker).is_err());
+        assert!(note_region(&mut regions, &region, &held_with, &[], std::slice::from_ref(&way), &asker).is_err());
+        assert!(note_region(&mut regions, &region, &held_with, &[], std::slice::from_ref(&apart), &asker).is_ok());
         assert_eq!(regions.ways.len(), 2, "a region is noted only where nothing stands against it");
-        assert_eq!(regions.later, Some(vec![Some(held_with), None]), "each with what it holds with, or with nothing");
+        assert_eq!(regions.later, Some(vec![held_with.clone(), held_with]), "each with what it holds with");
         let regions = regions.ways;
         // An impossible answer is held against the regions before it is noted, whatever is done with it later.
         let (mut known, mut by_search): (Vec<Cube>, Vec<Cube>) = (Vec::new(), Vec::new());

@@ -246,7 +246,11 @@ pub fn points_branch_and_bound_with_status(
     deadline: Option<Instant>,
 ) -> ExactSearchOutcome {
     let n_games = idx.game_ids.len();
-    assert!(n_games <= MAX_STACK_GAMES, "n_games ({n_games}) exceeds MAX_STACK_GAMES");
+    // The bound keeps its games in arrays of a fixed size. A season with more games gets no answer from it, and
+    // the other methods answer.
+    if n_games > MAX_STACK_GAMES {
+        return None;
+    }
     let need_witness = fixed_worst.is_none() && status_of.is_none() && !ties_for_search;
 
     let mut allowed_mask = [MASK_ANY; MAX_STACK_GAMES];
@@ -2350,122 +2354,4 @@ fn pick_flipping_sov_sos_game(
         }
     }
     None
-}
-
-/// Checks whether EVERY Week-W outcome combination inside `region` is provably SAT (cannot clinch /
-/// cannot eliminate) on strict points alone (`ties_for_search = false`), even when `team`'s own
-/// Week-W game (if multi-valued in `region`) takes its WORST outcome for the `want_make` search
-/// and every other multi-valued Week-W game takes its simultaneous worst-case points (`fixed_worst`).
-///
-/// Exact port of `scenarios.ts:Explorer.outOfReach`, generalized to arbitrary `region` bitmasks!
-#[allow(clippy::too_many_arguments)]
-pub fn cube_out_of_reach_on_points(
-    idx: &SeasonIndex,
-    baseline: &SeasonState,
-    rules: &RulesModule,
-    team: usize,
-    target: ClinchTarget,
-    want_make: bool,
-    week_games: &[usize],
-    region: &[u8],
-    deadline: Option<Instant>,
-) -> bool {
-    let mut k_state = baseline.clone();
-    let mut fixed_worst = vec![false; idx.game_ids.len()];
-    let mut sub_games = Vec::new();
-    let mut sub_masks = Vec::new();
-
-    for (v, &wg) in week_games.iter().enumerate() {
-        let m = region[v] & MASK_ANY;
-        if m == 0 {
-            return false;
-        }
-        if allowed_count(m) == 1 {
-            k_state.apply(idx, wg, single_mask_outcome(m), None);
-        } else if idx.home[wg] == team || idx.away[wg] == team {
-            // Worst for the `want_make` search = best for clinching (`!want_make` => maximize `team`)
-            // or best for eliminating (`want_make` => minimize `team`).
-            let worst_for_search = best_outcome_for_club(idx, wg, team, m, !want_make);
-            k_state.apply(idx, wg, worst_for_search, None);
-        } else {
-            fixed_worst[wg] = true;
-            sub_games.push(wg);
-            sub_masks.push(m);
-        }
-    }
-
-    matches!(
-        points_branch_and_bound(
-            idx,
-            &k_state,
-            rules,
-            team,
-            target,
-            want_make,
-            false,
-            false,
-            &sub_games,
-            &sub_masks,
-            Some(&fixed_worst),
-            32_768,
-            deadline,
-        ),
-        Some((true, _))
-    )
-}
-
-/// If `point_cube` is out-of-reach on strict points alone (`cube_out_of_reach_on_points`), widens
-/// it in microseconds into a full `Cube` region (`scenarios.ts:widenOutOfReach`) — covering
-/// exponentially many Week-W combinations even when each combination needs a DIFFERENT post-week schedule!
-#[allow(clippy::too_many_arguments)]
-pub fn try_widen_out_of_reach_point(
-    idx: &SeasonIndex,
-    baseline: &SeasonState,
-    rules: &RulesModule,
-    team: usize,
-    target: ClinchTarget,
-    want_make: bool,
-    week_games: &[usize],
-    weights: &[i32],
-    point_cube: &[u8],
-    deadline: Option<Instant>,
-) -> Option<Vec<u8>> {
-    if !cube_out_of_reach_on_points(
-        idx, baseline, rules, team, target, want_make, week_games, point_cube, deadline,
-    ) {
-        return None;
-    }
-
-    let w = week_games.len();
-    let mut region = point_cube.to_vec();
-    let mut order: Vec<usize> = (0..w).filter(|&v| region[v] != MASK_ANY).collect();
-    order.sort_by(|&a, &b| weights[a].cmp(&weights[b]).then_with(|| b.cmp(&a)));
-
-    for v in order {
-        if deadline.is_some_and(|dl| Instant::now() >= dl) {
-            break;
-        }
-        let prev = region[v];
-        region[v] = MASK_ANY;
-        if !cube_out_of_reach_on_points(
-            idx, baseline, rules, team, target, want_make, week_games, &region, deadline,
-        ) {
-            region[v] = prev;
-            for bit in [MASK_TIE, MASK_HOME, MASK_AWAY] {
-                if (prev & bit) != 0 {
-                    continue;
-                }
-                let mut slice = region.clone();
-                slice[v] = bit;
-                if cube_out_of_reach_on_points(
-                    idx, baseline, rules, team, target, want_make, week_games, &slice, deadline,
-                ) {
-                    region[v] = prev | bit;
-                    break;
-                }
-            }
-        }
-    }
-
-    Some(region)
 }

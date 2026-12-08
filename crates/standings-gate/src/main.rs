@@ -25,9 +25,10 @@
 //! `--from DIR` reads `<week>.clinch.json` and `<week>.scenarios.json` from an earlier run kept with `--keep DIR`.
 //!
 //! `regions` is the region test: it runs the engine on a season or a week, asks it for a sample of the regions that
-//! each list found possible (twelve a list unless told otherwise), and looks at combinations of results inside
-//! each (ten unless told otherwise) for a completion that leaves the list's question open. A combination that the
-//! searches find decided is a region that is wrong. `weeks --regions N` does the same on the run it compares.
+//! each list found possible (twelve a list unless told otherwise), and puts combinations of results inside each
+//! (two hundred unless told otherwise) through the seeding code, with the later results the list accepted the
+//! region with. A combination that is decided is a region that is wrong. `weeks --regions N` does the same on the
+//! run it compares.
 //!
 //! `repeat` runs the engine twice on each week, with one worker and with several (`--workers`, four unless told
 //! otherwise, never fewer than two), and compares the lists as the engine printed them: a list that is complete in
@@ -418,22 +419,18 @@ fn for_each_name<T: Send>(names: &[String], jobs: usize, work: impl Fn(&str) -> 
 }
 
 fn region_options(args: &Args) -> RegionOptions {
-    RegionOptions { points: args.number("--points", 10) as usize, seed: args.number("--seed", 1), team: args.value("--team").map(str::to_string) }
+    RegionOptions { points: args.number("--points", 200) as usize, seed: args.number("--seed", 1), team: args.value("--team").map(str::to_string) }
 }
 
 /// What the region test found, as the end of a line.
 fn region_words(r: &RegionReport) -> String {
     format!(
-        "regions {} with later results {} results looked at {} replayed with them {} possible {} undecided {} wrong {} suspects {} lists without a region {}{}",
+        "regions {} results looked at {} possible {} wrong {} lists that do not cover the week {}{}",
         r.regions,
-        r.with_later,
         r.points,
-        r.replayed,
         r.possible,
-        r.undecided,
         r.wrong,
-        r.suspects,
-        r.without,
+        r.uncovered,
         if r.nothing_looked_at > 0 { " NOTHING LOOKED AT" } else { "" }
     )
 }
@@ -441,14 +438,10 @@ fn region_words(r: &RegionReport) -> String {
 fn add_regions(total: &mut RegionReport, r: &RegionReport) {
     total.lists += r.lists;
     total.regions += r.regions;
-    total.with_later += r.with_later;
     total.points += r.points;
-    total.replayed += r.replayed;
     total.possible += r.possible;
-    total.undecided += r.undecided;
     total.wrong += r.wrong;
-    total.suspects += r.suspects;
-    total.without += r.without;
+    total.uncovered += r.uncovered;
     total.nothing_looked_at += r.nothing_looked_at;
 }
 

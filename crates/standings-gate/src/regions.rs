@@ -6,54 +6,43 @@
 //! complete. The output does not show its regions, so a run writes a sample of them when asked
 //! (`standings scenarios --regions N`), and this test takes combinations of results inside each one.
 //!
-//! A list accepts a region in one of two ways, and each is tested for what it claims.
+//! A list accepts a region by a search over the week's games with the games after the week fixed as one completion
+//! has them, and in no other way. The region is written with those later results, and the claim is that they leave
+//! the question open for every combination inside the region. Here nothing is searched: each combination, with
+//! those later results, is one completion of the season, and it goes through the seeding code. One that is decided
+//! makes the region wrong. The engine's search prunes; this test does not, which is what it is for.
 //!
-//! - By a search over the week's games with the games after the week fixed as one completion has them. The region
-//!   is then written with those later results, and the claim is that they leave the question open for every
-//!   combination inside the region. Here nothing is searched: each combination, with those later results, is one
-//!   completion of the season, and it goes through the seeding code. One that is decided makes the region wrong.
-//!   The engine's search prunes; this test does not, which is what it is for.
-//! - By counting points alone, where each combination may need other later results. The region is written as
-//!   one found by points, and the test looks for a completion from each combination. Found and replayed through the
-//!   seeding code, the combination is possible, as the region says. Where there is none, the region is wrong: that
-//!   is proven only when every completion was put through the seeding code, which is done where the games after
-//!   the week are few. Where they are many, two searches that both say so make the combination a suspect, as with
-//!   the checker's probes: the searches prune by one routine, so they can be wrong together (`Ctx::settled`).
-//!   Otherwise the combination is counted as undecided.
+//! A region is read as strictly as the engine writes one: its conditions as those of a way, its later results with
+//! a letter for each game the season counts, a result for every game after the week and for no other, and no other
+//! field. A region without later results is refused: there is nothing to hold it to.
 //!
-//! A region has to say which of the two it is. One that names no later results and is not marked as found by points
-//! is refused, and so is one that is both: read loosely, a region that lost its later results would get the weaker
-//! of the two tests and pass it. The conditions of a region are read as strictly as those of a way.
-//!
-//! A run that was asked for regions writes them for every list, also an empty sample, so an output without them is
-//! an error here and not a pass. A complete list whose ways leave results open has found at least one region; one
-//! that wrote none is a finding. And an output that has lists and no combination to look at, as a run without time
-//! gives, has shown nothing: that is a finding as well.
+//! A run that was asked for regions writes them for every list, also an empty sample, and says how many each list
+//! was asked for; an output without that is an error here and not a pass. A list writes a sample of its regions,
+//! as many as it was asked for and never more; one that wrote fewer wrote every region it found. Such a list, if
+//! it is complete, has every combination of the week's results inside one of its ways or one of its regions: it
+//! stopped asking only when nothing was left. One that has not is a finding: a complete list without a region
+//! whose ways leave results open, or one that lost ways. And an output that has lists and no combination to look
+//! at, as a run without time gives, has shown nothing: that is a finding as well.
 //!
 //! The combinations looked at in a region: all of them where the region holds few; otherwise a number drawn at
 //! random, each once (and made up in order where the draws keep repeating), and beside them one for every game in
 //! which the region allows a tie beside another result, with that game tied. Ties are where the rules are hardest
-//! and a random draw reaches them least. A combination that only goes through the seeding code costs little, so a
-//! region with later results has twenty times as many looked at.
+//! and a random draw reaches them least.
 //!
-//! Like the checker, it calls the searches and the seeding code only, never the solver, and every budget is a node
-//! count. It says nothing of a region it found no fault in beyond the combinations it looked at.
+//! It calls the seeding code only: no search and no solver. It says nothing of a region it found no fault in beyond
+//! the combinations it looked at.
 
 use serde_json::Value;
-use standings_clinch::implicants::MASK_TIE;
+use standings_clinch::implicants::{Cube, MASK_ANY, MASK_TIE};
 use standings_core::ClinchTarget;
 
-use crate::check::{Ctx, Settled, random_in};
-use crate::lists::plain_way;
+use crate::check::{Ctx, random_in};
+use crate::lists::{all_inside, plain_way};
 use crate::{Rng, Season};
 
-/// For each combination that would be searched from, so many are put through the seeding code in a region that
-/// came with its later results.
-const REPLAYS_FOR_A_SEARCH: usize = 20;
-
 pub struct RegionOptions {
-    /// Combinations of results drawn inside each region, at least one; twenty times as many in a region that came
-    /// with its later results. Where the region holds no more than three times as many, all of them are looked at.
+    /// Combinations of results drawn inside each region, at least one. Where the region holds no more than three
+    /// times as many, all of them are looked at.
     pub points: usize,
     pub seed: u64,
     /// Only this team's lists.
@@ -65,31 +54,24 @@ pub struct RegionReport {
     /// Lists that wrote regions.
     pub lists: usize,
     pub regions: usize,
-    /// Regions that came with the later results they hold with. The others were found by counting points.
-    pub with_later: usize,
+    /// Combinations of results that went through the seeding code with the later results of their region.
     pub points: usize,
-    /// Combinations that went through the seeding code with the later results of their region, out of `points`.
-    pub replayed: usize,
-    /// Combinations with a completion that leaves the question open, as the region says.
+    /// Those that leave the question open, as the region says.
     pub possible: usize,
-    /// Combinations the searches could not settle within their budget.
-    pub undecided: usize,
-    /// Combinations inside a region that the seeding code finds decided: with the later results of the region,
-    /// or, for a region without them, with every completion there is.
+    /// Those that the seeding code finds decided.
     pub wrong: usize,
-    /// Combinations inside a region for which two searches say that every completion is decided.
-    pub suspects: usize,
-    /// Complete lists whose ways leave results open and that wrote no region.
-    pub without: usize,
+    /// Complete lists that wrote every region they found, and whose ways and regions leave results of the week
+    /// outside both.
+    pub uncovered: usize,
     /// Outputs that have lists and no combination to look at.
     pub nothing_looked_at: usize,
-    /// One line per wrong combination, per suspect, per such list and per such output.
+    /// One line per wrong combination, per such list and per such output.
     pub findings: Vec<String>,
 }
 
 impl RegionReport {
     pub fn failed(&self) -> bool {
-        self.wrong + self.suspects + self.without + self.nothing_looked_at > 0
+        self.wrong + self.uncovered + self.nothing_looked_at > 0
     }
 }
 
@@ -165,6 +147,13 @@ pub fn check_regions(season: &Season, output: &Value, opts: &RegionOptions) -> R
         return Err(format!("{}: no team {only}", season.name));
     }
     let cx = Ctx::of(season, output)?;
+    // How many regions each list was asked for. The run says so itself: a saved output was made with its own
+    // number, whatever the gate would ask for now.
+    let asked = match output.get("regions_asked") {
+        Some(Value::Number(count)) if count.as_u64().is_some_and(|count| count > 0) => count.as_u64().unwrap_or(0) as usize,
+        Some(other) => return Err(format!("{}: `regions_asked` is not a number of regions: {other}", season.name)),
+        None => return Err(format!("{}: the output does not say how many regions each list was asked for: the run was not asked for them", season.name)),
+    };
     let mut rng = Rng::new(opts.seed);
     let mut report = RegionReport::default();
     for sc in output["scenarios"].as_array().ok_or("the output has no scenarios")? {
@@ -197,76 +186,52 @@ pub fn check_regions(season: &Season, output: &Value, opts: &RegionOptions) -> R
         };
         let name = format!("{} {team_id} {target_name} {outcome}", season.name);
         report.lists += 1;
-        // A complete list has every combination of results inside a way or inside a region. So one whose ways
-        // leave results open (it is not the one way without conditions) has found a region.
-        let every_result_decided = sc["alternatives"].as_array().is_some_and(|ways| ways.iter().any(|way| way.as_array().is_some_and(Vec::is_empty)));
-        if sc["complete"] == true && !every_result_decided && regions.is_empty() {
-            report.without += 1;
-            report.findings.push(format!("NO REGION {name}: the list is complete, its ways leave results open, and it wrote no region"));
+        let complete = sc.get("complete").and_then(Value::as_bool).ok_or_else(|| format!("{name}: a list without a complete flag"))?;
+        if regions.len() > asked {
+            return Err(format!("{name}: {} regions written, and each list was asked for {asked}", regions.len()));
         }
+        let mut region_cubes: Vec<Cube> = Vec::with_capacity(regions.len());
         for region in regions {
             let fields = region.as_object().ok_or_else(|| format!("{name}: a region that is not written as one"))?;
-            if let Some(other) = fields.keys().find(|field| !["conditions", "later", "by_points"].contains(&field.as_str())) {
+            if let Some(other) = fields.keys().find(|field| !["conditions", "later"].contains(&field.as_str())) {
                 return Err(format!("{name}: a region with a field `{other}`"));
             }
             let conditions = fields.get("conditions").ok_or_else(|| format!("{name}: a region without conditions"))?;
             let cube = plain_way(season, conditions).map_err(|why| format!("{name}: a region with {why}"))?;
-            // What the region holds with: later results, or counting points. One of the two, as the engine writes it.
-            let by_points = match fields.get("by_points") {
-                None => false,
-                Some(Value::Bool(true)) => true,
-                Some(other) => return Err(format!("{name}: a region with `by_points` written as {other}")),
-            };
-            if by_points == fields.contains_key("later") {
-                return Err(format!(
-                    "{name}: a region has to name the later results it holds with or be marked as found by points, and this one {}",
-                    if by_points { "does both" } else { "does neither" }
-                ));
-            }
+            let later = fields.get("later").ok_or_else(|| format!("{name}: a region without the later results it holds with"))?;
+            let later = later.as_str().ok_or_else(|| format!("{name}: a region with later results that are not text"))?;
+            let later_state = cx.with_later(later).map_err(|why| format!("{name}: a region with {why}"))?;
             report.regions += 1;
-            // A region that came with its later results: each combination, with them, goes through the seeding code.
-            if let Some(later) = fields.get("later") {
-                let later = later.as_str().ok_or_else(|| format!("{name}: a region with later results that are not text"))?;
-                let later_state = cx.with_later(later).map_err(|why| format!("{name}: a region with {why}"))?;
-                report.with_later += 1;
-                for point in points_inside(&cube, opts.points.saturating_mul(REPLAYS_FOR_A_SEARCH), &mut rng) {
-                    report.points += 1;
-                    report.replayed += 1;
-                    if cx.open_with(&later_state, team, target, want_make, &point) {
-                        report.possible += 1;
-                    } else {
-                        report.wrong += 1;
-                        report.findings.push(format!(
-                            "WRONG REGION {name}: the list found the region {} possible with later results that decide the question at {} (later results {later})",
-                            cx.show_week(&cube),
-                            cx.show_week(&point)
-                        ));
-                    }
-                }
-                continue;
-            }
+            region_cubes.push(cube.clone());
+            // Each combination, with the later results of the region, is one completion: it goes through the
+            // seeding code.
             for point in points_inside(&cube, opts.points, &mut rng) {
                 report.points += 1;
-                match cx.settled(team, target, want_make, &point) {
-                    Settled::Possible => report.possible += 1,
-                    Settled::Decided => {
-                        report.wrong += 1;
-                        report.findings.push(format!(
-                            "WRONG REGION {name}: the list found the region {} possible, and every completion is decided at {}",
-                            cx.show_week(&cube),
-                            cx.show_week(&point)
-                        ));
-                    }
-                    Settled::SearchesSayDecided => {
-                        report.suspects += 1;
-                        report.findings.push(format!(
-                            "SUSPECT REGION {name}: the list found the region {} possible, and two searches find every completion decided at {}",
-                            cx.show_week(&cube),
-                            cx.show_week(&point)
-                        ));
-                    }
-                    Settled::Undecided => report.undecided += 1,
+                if cx.open_with(&later_state, team, target, want_make, &point) {
+                    report.possible += 1;
+                } else {
+                    report.wrong += 1;
+                    report.findings.push(format!(
+                        "WRONG REGION {name}: the list found the region {} possible with later results that decide the question at {} (later results {later})",
+                        cx.show_week(&cube),
+                        cx.show_week(&point)
+                    ));
                 }
+            }
+        }
+        // A complete list has every combination of the week's results inside a way or inside a region. Where the
+        // list wrote every region it found, that can be seen.
+        if complete && regions.len() < asked {
+            let mut cover = region_cubes;
+            for way in sc["alternatives"].as_array().ok_or_else(|| format!("{name}: a list without ways"))? {
+                cover.push(plain_way(season, way).map_err(|why| format!("{name}: {why}"))?);
+            }
+            if !all_inside(&[vec![MASK_ANY; cx.week.len()]], &cover) {
+                report.uncovered += 1;
+                report.findings.push(format!(
+                    "NOT COVERED {name}: the list is complete and wrote every region it found ({}), and its ways and regions leave results of the week outside both",
+                    regions.len()
+                ));
             }
         }
     }

@@ -11,7 +11,7 @@
 
 use serde_json::Value;
 use standings_clinch::implicants::{MASK_ANY, MASK_AWAY, MASK_HOME, MASK_TIE};
-use standings_clinch::points_bnb::{exact_combinatorial_search, exact_combinatorial_search_game_only};
+use standings_clinch::points_bnb::exact_combinatorial_search;
 use standings_clinch::SCENARIO_METHOD;
 use standings_clinch::fullset::{PAIRS_IN_A_RUN, check_full, check_proof_records};
 use standings_clinch::scenarios::wording_fits;
@@ -65,9 +65,6 @@ impl CheckReport {
 const WAY_NODES: usize = 60_000;
 pub(crate) const POINT_NODES: usize = 6_000;
 const DECIDED_NODES: usize = 150_000;
-/// With at most this many games after the week, a combination of the week's results is settled by putting every
-/// completion through the seeding code.
-const MOST_LATER_FOR_ALL: usize = 7;
 
 struct AtLeast {
     min_half_wins: i64,
@@ -113,17 +110,6 @@ pub(crate) fn mask_of_results(v: &Value) -> Result<u8, String> {
         return Err("a condition with no result".to_string());
     }
     Ok(m)
-}
-
-/// What one combination of the week's results comes to (`Ctx::settled`).
-pub(crate) enum Settled {
-    /// A completion from it leaves the question open: found and replayed through the seeding code.
-    Possible,
-    /// Every completion from it is decided: each was put through the seeding code.
-    Decided,
-    /// Two searches say that every completion is decided. They share their pruning, so this is no proof.
-    SearchesSayDecided,
-    Undecided,
 }
 
 pub(crate) struct Ctx<'a> {
@@ -198,47 +184,6 @@ impl<'a> Ctx<'a> {
         let a = status_first_search(idx, baseline, rules, team, target, want_make, false, false, true, &self.week, pt, DECIDED_NODES, None);
         let b = exact_combinatorial_search(idx, baseline, rules, team, target, want_make, false, &self.week, pt, DECIDED_NODES, None);
         matches!(a, Some((false, _))) && !matches!(b, Some((true, _))) || matches!(b, Some((false, _))) && !matches!(a, Some((true, _)))
-    }
-
-    /// What one combination of the week's results comes to: whether some completion from it leaves the question
-    /// open. A completion that does is found and replayed, by a short search or by a longer one. Where the games
-    /// after the week are few, every completion is put through the seeding code, and "none" is then proven. Where
-    /// they are many, two searches can both say "none"; they are written apart but prune by one routine, so their
-    /// agreement is not a proof and is reported as what it is.
-    pub(crate) fn settled(&self, team: usize, target: ClinchTarget, want_make: bool, pt: &[u8]) -> Settled {
-        if self.counterexample(team, target, want_make, pt, POINT_NODES).is_some() {
-            return Settled::Possible;
-        }
-        let (idx, baseline, rules) = (&self.season.idx, &self.season.baseline, self.season.rules);
-        let later: Vec<usize> = self.season.open_games().into_iter().filter(|g| !self.week.contains(g)).collect();
-        if later.len() <= MOST_LATER_FOR_ALL {
-            let results = [Outcome::HomeWin, Outcome::AwayWin, Outcome::Tie];
-            let mut at_the_point = baseline.clone();
-            for (&g, &m) in self.week.iter().zip(pt) {
-                let result = results.into_iter().find(|&r| mask_of(r) == m).expect("one result for each game of the week");
-                at_the_point.apply(idx, g, result, None);
-            }
-            let open = (0..3usize.pow(later.len() as u32)).any(|mut code| {
-                let mut state = at_the_point.clone();
-                for &g in &later {
-                    state.apply(idx, g, results[code % 3], None);
-                    code /= 3;
-                }
-                verify_completion(idx, &state, rules, team, target, want_make, false, None)
-            });
-            return if open { Settled::Possible } else { Settled::Decided };
-        }
-        let a = status_first_search(idx, baseline, rules, team, target, want_make, false, false, true, &self.week, pt, DECIDED_NODES, None);
-        let b = exact_combinatorial_search_game_only(idx, baseline, rules, team, target, want_make, false, &self.week, pt, DECIDED_NODES, None);
-        // A completion that the longer searches found counts like any other, once it is replayed.
-        for found in [&a, &b] {
-            if let Some((true, Some(w))) = found
-                && self.replays(w, team, target, want_make, pt)
-            {
-                return Settled::Possible;
-            }
-        }
-        if matches!(a, Some((false, _))) && matches!(b, Some((false, _))) { Settled::SearchesSayDecided } else { Settled::Undecided }
     }
 
     /// The season with the games after the week settled as a region's `later` has them: a letter for each game the
