@@ -256,7 +256,7 @@ pub fn replay(season: &Season, lines: &str) -> Result<RowReport, String> {
         report.counterexamples += 1;
         let cube: Vec<u8> = results.iter().map(|&r| mask_of(r)).collect();
         for (model, &(_, name)) in q.models(false).iter_mut().zip(&MODELS) {
-            match model.turn(&cube, NO_LIMIT, true) {
+            match model.turn(&cube, NO_LIMIT, true, None) {
                 Turn::Possible(_) => {}
                 Turn::Impossible(_) => {
                     report.excluded += 1;
@@ -317,7 +317,7 @@ fn one_list(season: &Season, list: &List, opts: &RowOptions, rng: &mut Rng, repo
             let cube: Vec<u8> = results.iter().map(|&r| mask_of(r)).collect();
             let models = plain.get_or_insert_with(|| q.models(opts.wrong_row));
             for (model, &(_, name)) in models.iter_mut().zip(&MODELS) {
-                match model.turn(&cube, NO_LIMIT, true) {
+                match model.turn(&cube, NO_LIMIT, true, None) {
                     Turn::Possible(_) => {}
                     Turn::Impossible(_) => {
                         report.excluded += 1;
@@ -363,7 +363,7 @@ fn one_list(season: &Season, list: &List, opts: &RowOptions, rng: &mut Rng, repo
             }
             let models = taught.get_or_insert_with(|| q.models(opts.wrong_row));
             for (model, &(_, name)) in models.iter_mut().zip(&MODELS) {
-                match model.turn(&cube, NO_LIMIT, true) {
+                match model.turn(&cube, NO_LIMIT, true, None) {
                     Turn::Possible(witness_results) => {
                         let found: Vec<Outcome> = open.iter().map(|&g| witness_results[g]).collect();
                         let in_way = found.iter().zip(&cube).all(|(&r, &m)| (mask_of(r) & m) != 0);
@@ -393,7 +393,7 @@ fn one_list(season: &Season, list: &List, opts: &RowOptions, rng: &mut Rng, repo
         for results in &seen {
             let cube: Vec<u8> = results.iter().map(|&r| mask_of(r)).collect();
             for (model, &(_, name)) in models.iter_mut().zip(&MODELS) {
-                match model.turn(&cube, NO_LIMIT, false) {
+                match model.turn(&cube, NO_LIMIT, false, None) {
                     Turn::Possible(_) => {}
                     Turn::Impossible(_) => {
                         report.excluded += 1;

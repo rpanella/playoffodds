@@ -406,6 +406,12 @@ fn one_week(name: &str, args: &Args) -> Result<WeekResult, String> {
     let mut report = ListReport::default();
     compare_statuses(&season, &expected, &clinch, &mut report)?;
     compare_lists(&season, &expected, &scenarios, &mut report)?;
+    // A fault the engine reports on itself fails the week, like a mismatch.
+    for (kind, doc) in [("clinch", &clinch), ("scenarios", &scenarios)] {
+        for fault in doc["faults"].as_array().into_iter().flatten() {
+            report.mismatches.push(format!("{name}: the engine reports a fault in {kind}: {}", fault.as_str().unwrap_or("?")));
+        }
+    }
     let (mut false_ways, mut suspects, mut findings) = (0, 0, Vec::new());
     if args.has("--check") {
         let opts = CheckOptions {

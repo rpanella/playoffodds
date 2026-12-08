@@ -138,7 +138,8 @@ pub enum SolveResult {
 }
 
 /// What one solve may use. `effort` is CP-SAT's deterministic time, a count of work that does not depend on the
-/// machine or its load; `seconds` is a clock, and only the paths that still run on clocks pass it.
+/// machine or its load; `seconds` is a clock, and is passed only to cut a solve short when the run is to stop. A
+/// solve that is cut short answers nothing.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SolveLimits {
     pub effort: Option<f64>,

@@ -24,10 +24,10 @@ use standings_core::{
     prepare_season, select_rules, verify_completion,
 };
 
-use crate::cegar::{CegarAnswer, SeasonCegarSolver, mask_to_predicate};
+use crate::ask::{Answer, AskOptions, Asker, Method, Mode, Proof, Stop};
+use crate::cegar::mask_to_predicate;
 use crate::earlier::{CarriedWay, EarlierReport, EarlierScenarios, earlier_ways};
 use crate::cpsat::solver_available;
-use crate::model::HardDeadlineGuard;
 use crate::implicants::{
     Cube, MASK_ANY, MASK_AWAY, MASK_HOME, MASK_TIE, allowed_count, covers, games_set,
     irredundant_bounded, prime_implicants_bounded,
@@ -38,7 +38,9 @@ use crate::points_bnb::{
 };
 
 pub const CLINCH_METHOD: &str = "exact-tiebreaks@1";
-pub const SCENARIO_METHOD: &str = "exact-scenarios@2";
+/// The method of the lists. An output of another method is not carried into a run: its ways were not proven under
+/// this engine's rules (`@2` is the engine before every kept way had its second proof, and the TypeScript engine).
+pub const SCENARIO_METHOD: &str = "exact-scenarios@3";
 const CARRY_GAMES: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,8 +59,12 @@ pub struct ClinchStatus {
     pub controls_destiny: Option<bool>,
     #[serde(default)]
     pub timed_out: bool,
+    /// The status rests on the solver: no search has proven it.
     #[serde(default)]
     pub by_solver: bool,
+    /// The same for `controls_destiny`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub destiny_by_solver: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,6 +79,9 @@ pub struct ClinchOutput {
     pub targets: Vec<ClinchTarget>,
     pub statuses: Vec<ClinchStatus>,
     pub solver: bool,
+    /// Questions on which the engine contradicted itself. Their statuses are left open.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub faults: Vec<String>,
     pub runtime_ms: u64,
 }
 
@@ -151,6 +160,10 @@ pub struct Scenario {
     pub earlier_ways: Option<usize>,
     #[serde(default)]
     pub by_solver: bool,
+    /// Why the list was stopped, if the engine contradicted itself on it. Such a list is not written: it is named
+    /// under `faults` of the output.
+    #[serde(skip)]
+    pub fault: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -171,6 +184,9 @@ pub struct ScenariosOutput {
     pub solver: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub earlier: Option<Vec<EarlierReport>>,
+    /// Lists on which the engine contradicted itself. They are not among `scenarios`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub faults: Vec<String>,
     #[serde(default)]
     pub runtime_ms: u64,
 }
@@ -232,6 +248,9 @@ pub fn compute_clinch(
         cache: [CachedAns; 9],
         statuses: Vec<ClinchStatus>,
         open: bool,
+        faults: Vec<String>,
+        /// The targets (division, playoffs, top seed) with a fault in one of their questions.
+        faulted: [bool; 3],
     }
 
     let slot_of = |t: ClinchTarget, want_make: bool, wins_out: bool| -> usize {
@@ -252,7 +271,6 @@ pub fn compute_clinch(
     let eval_team = |team: usize,
                      st: &mut TeamClinchState,
                      pass_kind: u8| {
-        let _hard_guard = HardDeadlineGuard::set(run_end);
         let mut ask = |target: ClinchTarget,
                        want_make: bool,
                        wins_out: bool,
@@ -280,42 +298,35 @@ pub fn compute_clinch(
                 };
                 return (Some(ans), false);
             }
-            let eff_cap = match (cap, run_end) {
-                (Some(c), Some(end)) => Some(c.min(end.saturating_duration_since(Instant::now()))),
-                (Some(c), None) => Some(c),
-                (None, Some(end)) => Some(end.saturating_duration_since(Instant::now())),
-                (None, None) => None,
+            // The question has no clock of its own: it is stopped when its pass, or the run, is over.
+            let stop_at = match (cap.map(|c| Instant::now() + c), run_end) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
             };
-            if eff_cap.is_some_and(|d| d.is_zero()) {
-                return (None, false);
-            }
-            let search_started = Instant::now();
-            let mut solver = SeasonCegarSolver::new(
-                &idx, &baseline, rules, team, target, want_make, wins_out, false, &[],
-            );
-            let (res, by_sol) = match solver.solve_cube(&[], eff_cap) {
-                CegarAnswer::Sat { .. } => (Some(true), false),
-                CegarAnswer::Unknown => (None, false),
-                CegarAnswer::Unsat { .. } => {
-                    if solver.last_unsat_confirmed {
-                        (Some(false), solver.last_unsat_by_solver)
-                    } else if solver.used_highs {
-                        let rem_conf =
-                            eff_cap.map(|c| c.saturating_sub(search_started.elapsed()));
-                        match solver.confirm_unsat_cube(&[], None, rem_conf) {
-                            (CegarAnswer::Unsat { .. }, confirmed_by_sol) => {
-                                (Some(false), confirmed_by_sol)
-                            }
-                            (CegarAnswer::Sat { .. }, _) => (Some(true), false),
-                            (CegarAnswer::Unknown, _) => (None, false),
-                        }
-                    } else {
-                        (Some(false), false)
-                    }
+            let mode = if wins_out { Mode::WinsOut } else { Mode::Plain };
+            let options = AskOptions { stop_at, cut_at: run_end, ..AskOptions::default() };
+            let mut asker = Asker::new(&idx, &baseline, rules, team, target, want_make, mode, &[], options);
+            let answer = match asker.ask(&[]) {
+                Ok(Answer::Possible { .. }) => Ok((true, false)),
+                Ok(Answer::Impossible { by: Method::Search, .. }) => Ok((false, false)),
+                // An "impossible" of the solver settles a status only with its second proof, as for a kept way.
+                Ok(Answer::Impossible { by: Method::Solver, .. }) => {
+                    asker.second_proof(&[]).map(|proof| (false, proof != Proof::Search))
+                }
+                Err(stop) => Err(stop),
+            };
+            let (res, by_sol, tried_ms) = match answer {
+                Ok((found, by_solver)) => (Some(found), by_solver, req_ms),
+                Err(Stop::Stopped) => (None, false, req_ms),
+                // The engine contradicted itself: the status stays open and the question is not asked again.
+                Err(Stop::Fault(why)) => {
+                    st.faults.push(format!("{} {target:?}: {why}", idx.team_ids[team]));
+                    st.faulted[slot_of(target, false, false)] = true;
+                    (None, false, u128::MAX)
                 }
             };
             st.cache[sl] = CachedAns {
-                tried_ms: Some(req_ms),
+                tried_ms: Some(tried_ms),
                 done: true,
                 found: res,
                 by_solver: by_sol,
@@ -418,47 +429,48 @@ pub fn compute_clinch(
             }
         };
 
-        let mut dest_div: Option<bool> = None;
-        let mut dest_po: Option<bool> = None;
-        let mut dest_top: Option<bool> = None;
+        // "Controls its own destiny": no completion in which the team wins out misses the target. Each answer comes
+        // with the mark of resting on the solver; a "yes" taken from another target's answer takes that mark along.
+        let mut dest_div: (Option<bool>, bool) = (None, false);
+        let mut dest_po: (Option<bool>, bool) = (None, false);
+        let mut dest_top: (Option<bool>, bool) = (None, false);
 
         if opts.destiny {
+            let mut controls = |target: ClinchTarget| -> (Option<bool>, bool) {
+                let (can_miss, by_solver) = ask(target, false, true, dest_limit);
+                (can_miss.map(|miss| !miss), by_solver)
+            };
             let st_div = status_of(ClinchTarget::Division);
             if st_div == ClinchState::Alive {
-                dest_div = ask(ClinchTarget::Division, false, true, dest_limit)
-                    .0
-                    .map(|w| !w);
+                dest_div = controls(ClinchTarget::Division);
             }
-            let wins_out_div = st_div == ClinchState::Clinched || dest_div == Some(true);
-            let cant_win_out_div = st_div == ClinchState::Eliminated || dest_div == Some(false);
+            let wins_out_div = st_div == ClinchState::Clinched || dest_div.0 == Some(true);
+            let wins_out_div_by_solver = if st_div == ClinchState::Clinched { miss_div_sol } else { dest_div.1 };
+            let cant_win_out_div = st_div == ClinchState::Eliminated || dest_div.0 == Some(false);
 
             let st_po = status_of(ClinchTarget::Playoffs);
             if st_po == ClinchState::Alive {
                 dest_po = if wins_out_div {
-                    Some(true)
+                    (Some(true), wins_out_div_by_solver)
                 } else {
-                    ask(ClinchTarget::Playoffs, false, true, dest_limit)
-                        .0
-                        .map(|w| !w)
+                    controls(ClinchTarget::Playoffs)
                 };
             }
 
             if rules.byes > 0 {
                 let st_top = status_of(ClinchTarget::TopSeed);
                 if st_top == ClinchState::Alive {
-                    dest_top = if cant_win_out_div || dest_po == Some(false) {
-                        Some(false)
+                    dest_top = if cant_win_out_div || dest_po.0 == Some(false) {
+                        (Some(false), false)
                     } else {
-                        ask(ClinchTarget::TopSeed, false, true, dest_limit)
-                            .0
-                            .map(|w| !w)
+                        controls(ClinchTarget::TopSeed)
                     };
-                    if dest_top == Some(true) {
-                        if st_div == ClinchState::Alive && dest_div.is_none() {
-                            dest_div = Some(true);
+                    if dest_top.0 == Some(true) {
+                        if st_div == ClinchState::Alive && dest_div.0.is_none() {
+                            dest_div = dest_top;
                         }
-                        if st_po == ClinchState::Alive && dest_po.is_none() {
-                            dest_po = Some(true);
+                        if st_po == ClinchState::Alive && dest_po.0.is_none() {
+                            dest_po = dest_top;
                         }
                     }
                 }
@@ -468,6 +480,19 @@ pub fn compute_clinch(
         let mut team_out = Vec::with_capacity(targets.len());
         let mut any_open = false;
         for &t in &targets {
+            // A target with a fault in one of its questions stays open, whatever the other targets imply for it.
+            if st.faulted[slot_of(t, false, false)] {
+                team_out.push(ClinchStatus {
+                    team: idx.team_ids[team].clone(),
+                    target: t,
+                    status: ClinchState::Alive,
+                    controls_destiny: None,
+                    timed_out: true,
+                    by_solver: false,
+                    destiny_by_solver: false,
+                });
+                continue;
+            }
             let (miss, miss_sol) = get_miss(t);
             let (make, make_sol) = get_make(t);
             let status = status_of(t);
@@ -475,14 +500,14 @@ pub fn compute_clinch(
             if undecided {
                 any_open = true;
             }
-            let controls_destiny = if status == ClinchState::Alive && opts.destiny {
+            let (controls_destiny, destiny_by_solver) = if status == ClinchState::Alive && opts.destiny {
                 match t {
                     ClinchTarget::Division => dest_div,
                     ClinchTarget::Playoffs => dest_po,
                     ClinchTarget::TopSeed => dest_top,
                 }
             } else {
-                None
+                (None, false)
             };
             let timed_out = undecided
                 || (status == ClinchState::Alive && opts.destiny && controls_destiny.is_none());
@@ -499,6 +524,7 @@ pub fn compute_clinch(
                 controls_destiny,
                 timed_out,
                 by_solver,
+                destiny_by_solver: destiny_by_solver && controls_destiny == Some(true),
             });
         }
         st.statuses = team_out;
@@ -510,6 +536,8 @@ pub fn compute_clinch(
             cache: [CachedAns::default(); 9],
             statuses: Vec::new(),
             open: true,
+            faults: Vec::new(),
+            faulted: [false; 3],
         })
         .collect();
 
@@ -554,6 +582,7 @@ pub fn compute_clinch(
         }
     }
 
+    let faults: Vec<String> = states.iter().flat_map(|s| s.faults.iter().cloned()).collect();
     let statuses: Vec<ClinchStatus> = states.into_iter().flat_map(|s| s.statuses).collect();
 
     Ok(ClinchOutput {
@@ -567,6 +596,7 @@ pub fn compute_clinch(
         targets,
         statuses,
         solver: solver_available(),
+        faults,
         runtime_ms: started.elapsed().as_millis() as u64,
     })
 }
@@ -757,9 +787,20 @@ pub fn compute_scenarios(
         targets.push(ClinchTarget::TopSeed);
     }
 
+    // Statuses that are not handed in are part of this run: they use its time, and a fault in them is its fault.
+    let mut status_faults: Vec<String> = Vec::new();
     let statuses = match &opts.statuses {
         Some(st) => st.clone(),
-        None => compute_clinch(input, &ClinchOptions::default())?.statuses,
+        None => {
+            let mut clinch_opts = ClinchOptions::default();
+            if let Some(limit) = opts.total_time_limit {
+                let left = limit.saturating_sub(started.elapsed());
+                clinch_opts.total_time_limit = Some(clinch_opts.total_time_limit.map_or(left, |own| own.min(left)));
+            }
+            let clinch = compute_clinch(input, &clinch_opts)?;
+            status_faults = clinch.faults;
+            clinch.statuses
+        }
     };
 
     let earlier_res = opts.earlier.as_ref().map(|ear| {
@@ -928,10 +969,11 @@ pub fn compute_scenarios(
 
     // Phase 1: Clinch lists across all teams (`TopSeed => Division => Playoffs`).
     let run_clinch_team = |tw: &mut TeamWork, q_lim: Option<Duration>, retry_only: bool| {
+        let last_pass = retry_only || !use_two_pass;
         let team = tw.team;
         let team_id = &idx.team_ids[team];
         for (pos, &target) in tw.clinch_targets.iter().enumerate() {
-            if retry_only && tw.clinch_scenarios[pos].complete {
+            if retry_only && (tw.clinch_scenarios[pos].complete || tw.clinch_scenarios[pos].fault.is_some()) {
                 continue;
             }
             let (inh_kept, inh_sov, inh_by_sol): (Vec<Cube>, Vec<SovThresholdWay>, bool) =
@@ -972,18 +1014,21 @@ pub fn compute_scenarios(
                 q_lim,
                 deadline,
             );
+            // A list lends its ways only once it is final: complete, or not to be tried again. A list that is tried
+            // again can end in a fault, and what it lent before would stay in the lists that finished with it.
+            let lends = sc.scenario.fault.is_none() && (sc.scenario.complete || last_pass);
+            let (lent_kept, lent_sov) = if lends { (sc.raw_kept, sc.raw_sov) } else { (Vec::new(), Vec::new()) };
+            let lent_by_solver = sc.used_solver && (!lent_kept.is_empty() || !lent_sov.is_empty());
             match target {
                 ClinchTarget::TopSeed => {
-                    tw.top_clinch_by_solver =
-                        sc.used_solver && (!sc.raw_kept.is_empty() || !sc.raw_sov.is_empty());
-                    tw.top_clinch_kept = sc.raw_kept;
-                    tw.top_clinch_sov = sc.raw_sov;
+                    tw.top_clinch_by_solver = lent_by_solver;
+                    tw.top_clinch_kept = lent_kept;
+                    tw.top_clinch_sov = lent_sov;
                 }
                 ClinchTarget::Division => {
-                    tw.div_clinch_by_solver =
-                        sc.used_solver && (!sc.raw_kept.is_empty() || !sc.raw_sov.is_empty());
-                    tw.div_clinch_kept = sc.raw_kept;
-                    tw.div_clinch_sov = sc.raw_sov;
+                    tw.div_clinch_by_solver = lent_by_solver;
+                    tw.div_clinch_kept = lent_kept;
+                    tw.div_clinch_sov = lent_sov;
                 }
                 ClinchTarget::Playoffs => {}
             }
@@ -997,10 +1042,11 @@ pub fn compute_scenarios(
 
     // Phase 2: Eliminate (`Playoffs => Division => TopSeed` ONLY — never reverse!).
     let run_elim_non_top = |tw: &mut TeamWork, q_lim: Option<Duration>, retry_only: bool| {
+        let last_pass = retry_only || !use_two_pass;
         let team = tw.team;
         let team_id = &idx.team_ids[team];
         for (pos, &target) in tw.elim_non_top.iter().enumerate() {
-            if retry_only && tw.elim_non_top_scenarios[pos].complete {
+            if retry_only && (tw.elim_non_top_scenarios[pos].complete || tw.elim_non_top_scenarios[pos].fault.is_some()) {
                 continue;
             }
             let (inh_kept_slice, inh_sov_slice, inh_by_sol): (
@@ -1040,18 +1086,21 @@ pub fn compute_scenarios(
                 q_lim,
                 deadline,
             );
+            // A list lends its ways only once it is final: complete, or not to be tried again. A list that is tried
+            // again can end in a fault, and what it lent before would stay in the lists that finished with it.
+            let lends = sc.scenario.fault.is_none() && (sc.scenario.complete || last_pass);
+            let (lent_kept, lent_sov) = if lends { (sc.raw_kept, sc.raw_sov) } else { (Vec::new(), Vec::new()) };
+            let lent_by_solver = sc.used_solver && (!lent_kept.is_empty() || !lent_sov.is_empty());
             match target {
                 ClinchTarget::Playoffs => {
-                    tw.playoffs_elim_by_solver =
-                        sc.used_solver && (!sc.raw_kept.is_empty() || !sc.raw_sov.is_empty());
-                    tw.playoffs_elim_kept = sc.raw_kept;
-                    tw.playoffs_elim_sov = sc.raw_sov;
+                    tw.playoffs_elim_by_solver = lent_by_solver;
+                    tw.playoffs_elim_kept = lent_kept;
+                    tw.playoffs_elim_sov = lent_sov;
                 }
                 ClinchTarget::Division => {
-                    tw.div_elim_by_solver =
-                        sc.used_solver && (!sc.raw_kept.is_empty() || !sc.raw_sov.is_empty());
-                    tw.div_elim_kept = sc.raw_kept;
-                    tw.div_elim_sov = sc.raw_sov;
+                    tw.div_elim_by_solver = lent_by_solver;
+                    tw.div_elim_kept = lent_kept;
+                    tw.div_elim_sov = lent_sov;
                 }
                 ClinchTarget::TopSeed => unreachable!(),
             }
@@ -1067,7 +1116,7 @@ pub fn compute_scenarios(
         if !tw.open_top_elim {
             return;
         }
-        if tw.top_elim_scenario.as_ref().is_some_and(|s| s.complete) {
+        if tw.top_elim_scenario.as_ref().is_some_and(|s| s.complete || s.fault.is_some()) {
             return;
         }
         let team = tw.team;
@@ -1145,11 +1194,13 @@ pub fn compute_scenarios(
     }
 
     let mut scenarios_out = Vec::new();
+    let mut faults: Vec<String> = status_faults.into_iter().map(|fault| format!("status of {fault}")).collect();
     for tw in team_works {
-        scenarios_out.extend(tw.clinch_scenarios);
-        scenarios_out.extend(tw.elim_non_top_scenarios);
-        if let Some(top_s) = tw.top_elim_scenario {
-            scenarios_out.push(top_s);
+        for list in tw.clinch_scenarios.into_iter().chain(tw.elim_non_top_scenarios).chain(tw.top_elim_scenario) {
+            match &list.fault {
+                Some(why) => faults.push(format!("{} {:?} {:?}: {why}", list.team, list.target, list.outcome)),
+                None => scenarios_out.push(list),
+            }
         }
     }
 
@@ -1167,6 +1218,7 @@ pub fn compute_scenarios(
         scenarios: scenarios_out,
         solver: solver_available(),
         earlier: earlier_res.map(|er| er.reports),
+        faults,
         runtime_ms: started.elapsed().as_millis() as u64,
     })
 }
@@ -1233,7 +1285,6 @@ fn solve_scenario_list(
     run_deadline: Option<Instant>,
 ) -> ListSolveResult {
     let started = Instant::now();
-    let _hard_guard = HardDeadlineGuard::set(run_deadline);
     let w = week_games.len();
     let want_make = outcome == ScenarioOutcome::Eliminate;
     let own_game_pos = week_games
@@ -1301,6 +1352,7 @@ fn solve_scenario_list(
                 runtime_ms: started.elapsed().as_millis() as u64,
                 earlier_ways: earlier_ways_opt,
                 by_solver: earlier_by_solver,
+                fault: None,
             },
             raw_kept: final_cubes,
             raw_sov: final_sovs,
@@ -1337,6 +1389,7 @@ fn solve_scenario_list(
                 runtime_ms: started.elapsed().as_millis() as u64,
                 earlier_ways: None,
                 by_solver: false,
+                fault: None,
             },
             raw_kept: Vec::new(),
             raw_sov: Vec::new(),
@@ -1346,8 +1399,6 @@ fn solve_scenario_list(
 
     let weights = compute_week_weights(idx, baseline, team, target, want_make, week_games);
     let fav_pts = compute_favorable_points(idx, baseline, team, target, outcome, week_games);
-    let (direct_contenders, pure_sov_pool) =
-        compute_pure_sov_pool(idx, baseline, team, target, want_make, week_games);
 
     let mut in_week = vec![false; idx.game_ids.len()];
     for &wg in week_games {
@@ -1362,9 +1413,21 @@ fn solve_scenario_list(
         })
         .collect();
 
-    let mut cegar = SeasonCegarSolver::new(
-        idx, baseline, rules, team, target, want_make, false, false, week_games,
+    let mut asker = Asker::new(
+        idx,
+        baseline,
+        rules,
+        team,
+        target,
+        want_make,
+        Mode::Plain,
+        week_games,
+        AskOptions { stop_at: list_deadline, cut_at: list_deadline, ..AskOptions::default() },
     );
+    // The ways a search answered impossible as they stand. A kept way inside none of them gets a second proof.
+    let mut search_proven: Vec<Cube> = Vec::new();
+    // What stopped this list, if the engine contradicted itself on it. Such a list is not written.
+    let mut fault: Option<String> = None;
 
     let mut map_solver = Solver::default();
     let m_vars: Vec<DomainId> = (0..w)
@@ -1419,20 +1482,17 @@ fn solve_scenario_list(
             break;
         }
         known_unsat_cubes.push(inh.clone());
-        let widened = minimize_unsat_cube(
+        // A way borrowed from the stronger target, widened for this one. The wider way is a new claim: unless a
+        // search proves it as it stands, it gets its second proof with the others below.
+        let widened = match widen(
             inh,
-            &direct_contenders,
             &weights,
-            &post_non_team_open,
             &kept_cubes,
             &mut known_unsat_cubes,
-            &mut cegar,
+            &mut search_proven,
+            &mut asker,
             &mut seen_sat_points,
-            &mut learned_regions,
             &mut saved_witnesses,
-            &mut map_solver,
-            &m_vars,
-            &mut map_exhausted,
             idx,
             baseline,
             rules,
@@ -1440,9 +1500,19 @@ fn solve_scenario_list(
             target,
             want_make,
             week_games,
-            post_non_team_open.len() <= 32,
-            list_deadline,
-        );
+        ) {
+            Ok(way) => way,
+            // Stopped while widening: the way stays as it was proven.
+            Err(Stop::Stopped) => {
+                complete = false;
+                inh.clone()
+            }
+            Err(Stop::Fault(why)) => {
+                fault = Some(why);
+                complete = false;
+                inh.clone()
+            }
+        };
         block_cube_in_map(&mut map_solver, &m_vars, &mut map_exhausted, &widened);
         known_unsat_cubes.push(widened.clone());
         kept_cubes.push(widened);
@@ -1453,9 +1523,8 @@ fn solve_scenario_list(
     let mut bound_lit_cache: Vec<Option<Literal>> = vec![None; max_dev + 1];
     let mut scratch_generalize = SeasonState::new(idx);
     let mut scratch_adapt = SeasonState::new(idx);
-    let mut fallback_to_marco = false;
 
-    if post_non_team_open.len() > 32 {
+    if post_non_team_open.len() > 32 && fault.is_none() {
         // Top-down depth-first cube explorer (`scenarios.ts:Explorer`, D65/D70/D76) for mid-season weeks
         // (`> 2` full weeks remaining), where scenarios depend on 1-5 games and leaving the remaining
         // 11-15 games open (`MASK_ANY`) avoids enumerating or widening `3^16` bottom-up point cubes!
@@ -1668,7 +1737,6 @@ fn solve_scenario_list(
         };
 
         let mut stack: Vec<Cube> = vec![vec![MASK_ANY; w]];
-        let mut deferred_leaves: Vec<(Cube, Duration)> = Vec::new();
         let mut later_scratch = SeasonState::new(idx);
 
         let build_later_from = |ls: &mut SeasonState, w_res: &[Outcome]| {
@@ -1714,28 +1782,9 @@ fn solve_scenario_list(
         };
 
         'topdown: loop {
-            let (mut cube, leaf_budget_opt): (Cube, Option<Duration>) =
-                if let Some(c) = stack.pop() {
-                    (c, None)
-                } else if !deferred_leaves.is_empty() {
-                    let min_idx = deferred_leaves
-                        .iter()
-                        .enumerate()
-                        .min_by_key(|(_, (_, ms))| *ms)
-                        .map(|(i, _)| i)
-                        .unwrap();
-                    let (c, prev_dur) = deferred_leaves.swap_remove(min_idx);
-                    let next_dur = prev_dur.saturating_mul(2);
-                    if let Some(dl) = list_deadline
-                        && dl.saturating_duration_since(Instant::now()) < prev_dur
-                    {
-                        complete = false;
-                        break 'topdown;
-                    }
-                    (c, Some(next_dur))
-                } else {
-                    break 'topdown;
-                };
+            let Some(mut cube) = stack.pop() else {
+                break 'topdown;
+            };
 
             if let Some(dl) = list_deadline
                 && Instant::now() >= dl
@@ -1766,7 +1815,7 @@ fn solve_scenario_list(
                 }
 
                 let mut probe_pt_opt: Option<Cube> = None;
-                if leaf_budget_opt.is_none() {
+                {
                     if map_exhausted {
                         break 'examine;
                     }
@@ -1930,63 +1979,25 @@ fn solve_scenario_list(
                 }
 
                 if !inside_known_sat && found_witness.is_none() {
-                    let rem_all =
-                        list_deadline.map(|dl| dl.saturating_duration_since(Instant::now()));
-                    let leaf_cap = leaf_budget_opt.unwrap_or(Duration::from_millis(8_000));
-                    let is_retry_pass = question_limit.is_none_or(|d| d > Duration::from_millis(2_000));
-                    let cube_cap = if open_in_cube >= 3
-                        && want_make
-                        && target == ClinchTarget::TopSeed
-                        && cegar.ever_used_sov_mip
-                    {
-                        Some(rem_all.map_or(Duration::from_millis(240), |r| {
-                            r.min(Duration::from_millis(240))
-                        }))
-                    } else if open_in_cube >= 2 && want_make {
-                        let base_cap_ms = if is_retry_pass { 3_600 } else { 1_200 };
-                        Some(rem_all.map_or(Duration::from_millis(base_cap_ms), |r| {
-                            r.min(Duration::from_millis(base_cap_ms))
-                        }))
-                    } else if open_in_cube >= 2 {
-                        Some(rem_all.map_or(Duration::from_millis(650), |r| {
-                            r.min(Duration::from_millis(650))
-                        }))
-                    } else if open_in_cube >= 1 && want_make {
-                        Some(rem_all.map_or(Duration::from_millis(1_500), |r| {
-                            r.min(Duration::from_millis(1_500))
-                        }))
-                    } else if open_in_cube >= 1 {
-                        Some(rem_all.map_or(Duration::from_millis(1_800), |r| {
-                            r.min(Duration::from_millis(1_800))
-                        }))
-                    } else {
-                        Some(rem_all.map_or(leaf_cap, |r| r.min(leaf_cap)))
-                    };
-                    let ans = cegar.solve_cube(&cube, cube_cap);
-                    match ans {
-                        CegarAnswer::Unsat { core_cube, .. } => {
+                    match asker.ask(&cube) {
+                        Ok(Answer::Impossible { way: core_cube, by }) => {
+                            note_impossible(&mut known_unsat_cubes, &mut search_proven, &core_cube, by);
                             let mut start_core = cube.clone();
                             for u in 0..w {
                                 if core_cube[u] == MASK_ANY {
                                     start_core[u] = MASK_ANY;
                                 }
                             }
-                            record_known_unsat(&mut known_unsat_cubes, &start_core);
                             let prev_saved = saved_witnesses.len();
-                            let prime = minimize_unsat_cube(
+                            let prime = match widen(
                                 &start_core,
-                                &direct_contenders,
                                 &weights,
-                                &post_non_team_open,
                                 &kept_cubes,
                                 &mut known_unsat_cubes,
-                                &mut cegar,
+                                &mut search_proven,
+                                &mut asker,
                                 &mut seen_sat_points,
-                                &mut learned_regions,
                                 &mut saved_witnesses,
-                                &mut map_solver,
-                                &m_vars,
-                                &mut map_exhausted,
                                 idx,
                                 baseline,
                                 rules,
@@ -1994,9 +2005,19 @@ fn solve_scenario_list(
                                 target,
                                 want_make,
                                 week_games,
-                                false,
-                                list_deadline,
-                            );
+                            ) {
+                                Ok(way) => way,
+                                // Stopped while widening: the way stays as it was proven.
+                                Err(Stop::Stopped) => {
+                                    complete = false;
+                                    start_core.clone()
+                                }
+                                Err(Stop::Fault(why)) => {
+                                    fault = Some(why);
+                                    complete = false;
+                                    break 'topdown;
+                                }
+                            };
                             if saved_witnesses.len() > prev_saved {
                                 for sw in saved_witnesses[prev_saved..].iter().take(2) {
                                     let w_pt: Cube = week_games
@@ -2032,191 +2053,17 @@ fn solve_scenario_list(
                             kept_cubes.push(prime);
                             break 'examine;
                         }
-                        CegarAnswer::Sat {
-                            witness_results, ..
-                        } => {
-                            found_witness = Some(witness_results);
+                        Ok(Answer::Possible { results, .. }) => {
+                            found_witness = Some(results);
                         }
-                        CegarAnswer::Unknown => {
-                            if let Some(unv_w) = cegar.last_unverified_witness.take() {
-                                saved_witnesses.retain(|sw| {
-                                    (0..idx.game_ids.len()).any(|g| {
-                                        baseline.result[g] == Outcome::Unplayed
-                                            && !in_week[g]
-                                            && sw.results[g] != unv_w[g]
-                                    })
-                                });
-                                record_saved_witness(&mut saved_witnesses, idx, baseline, &unv_w);
-                                build_later_from(&mut later_scratch, &unv_w);
-                                let ro_cap = Instant::now() + Duration::from_millis(25);
-                                let ro_dl = Some(list_deadline.map_or(ro_cap, |d| d.min(ro_cap)));
-                                if later_state_holds_for_region(
-                                    idx,
-                                    &later_scratch,
-                                    rules,
-                                    team,
-                                    target,
-                                    want_make,
-                                    week_games,
-                                    &cube,
-                                    8_192,
-                                    ro_dl,
-                                ) {
-                                    let wide_reg =
-                                        widen_ruled_out(&cube, &later_scratch, list_deadline);
-                                    block_cube_in_map(
-                                        &mut map_solver,
-                                        &m_vars,
-                                        &mut map_exhausted,
-                                        &wide_reg,
-                                    );
-                                    learn_region(&mut learned_regions, wide_reg);
-                                    break 'examine;
-                                }
-                            }
-
-                            let mut handled_by_probe = false;
-                            if open_in_cube > 0
-                                && (saved_witnesses.len() < 3 || open_in_cube <= 2)
-                                && let Some(probe_pt) = probe_pt_opt
-                            {
-                                if let Some(adapted_pt) = try_adapt_saved_witnesses(
-                                    idx,
-                                    baseline,
-                                    rules,
-                                    team,
-                                    target,
-                                    want_make,
-                                    week_games,
-                                    &post_non_team_open,
-                                    &probe_pt,
-                                    &saved_witnesses,
-                                    4,
-                                    8,
-                                    &mut scratch_adapt,
-                                ) {
-                                    found_witness = Some(adapted_pt);
-                                    handled_by_probe = true;
-                                } else {
-                                    let rem_pt = list_deadline
-                                        .map(|dl| dl.saturating_duration_since(Instant::now()));
-                                    let probe_ms = if want_make { 900 } else { 600 };
-                                    let pt_cap = Some(rem_pt.map_or(Duration::from_millis(probe_ms), |r| {
-                                        r.min(Duration::from_millis(probe_ms))
-                                    }));
-                                    match cegar.solve_cube(&probe_pt, pt_cap) {
-                                        CegarAnswer::Sat {
-                                            witness_results, ..
-                                        } => {
-                                            found_witness = Some(witness_results);
-                                            handled_by_probe = true;
-                                        }
-                                        CegarAnswer::Unsat {
-                                            core_cube: pt_core, ..
-                                        } => {
-                                            record_known_unsat(&mut known_unsat_cubes, &pt_core);
-                                            let prev_saved = saved_witnesses.len();
-                                            let prime = minimize_unsat_cube(
-                                                &pt_core,
-                                                &direct_contenders,
-                                                &weights,
-                                                &post_non_team_open,
-                                                &kept_cubes,
-                                                &mut known_unsat_cubes,
-                                                &mut cegar,
-                                                &mut seen_sat_points,
-                                                &mut learned_regions,
-                                                &mut saved_witnesses,
-                                                &mut map_solver,
-                                                &m_vars,
-                                                &mut map_exhausted,
-                                                idx,
-                                                baseline,
-                                                rules,
-                                                team,
-                                                target,
-                                                want_make,
-                                                week_games,
-                                                false,
-                                                list_deadline,
-                                            );
-                                            if saved_witnesses.len() > prev_saved {
-                                                for sw in saved_witnesses[prev_saved..].iter().take(2)
-                                                {
-                                                    let w_pt: Cube = week_games
-                                                        .iter()
-                                                        .map(|&g| match sw.results[g] {
-                                                            Outcome::HomeWin => MASK_HOME,
-                                                            Outcome::AwayWin => MASK_AWAY,
-                                                            Outcome::Tie => MASK_TIE,
-                                                            Outcome::Unplayed => MASK_HOME,
-                                                        })
-                                                        .collect();
-                                                    let reg = generalize_witness_region(
-                                                        idx,
-                                                        baseline,
-                                                        rules,
-                                                        team,
-                                                        target,
-                                                        want_make,
-                                                        week_games,
-                                                        &weights,
-                                                        &w_pt,
-                                                        &sw.results,
-                                                        None,
-                                                        243,
-                                                        &mut scratch_generalize,
-                                                    );
-                                                    block_cube_in_map(
-                                                        &mut map_solver,
-                                                        &m_vars,
-                                                        &mut map_exhausted,
-                                                        &reg,
-                                                    );
-                                                    learn_region(&mut learned_regions, reg);
-                                                }
-                                            }
-                                            record_known_unsat(&mut known_unsat_cubes, &prime);
-                                            block_cube_in_map(
-                                                &mut map_solver,
-                                                &m_vars,
-                                                &mut map_exhausted,
-                                                &prime,
-                                            );
-                                            let covered_all = covers(&prime, &cube);
-                                            if !covered_all
-                                                && let Some(sv) =
-                                                    pick_split_var(&cube, Some(&prime), &mut dyn_state)
-                                            {
-                                                push_split_children(
-                                                    &mut stack,
-                                                    &cube,
-                                                    sv,
-                                                    Some(prime[sv]),
-                                                );
-                                            }
-                                            kept_cubes.push(prime);
-                                            break 'examine;
-                                        }
-                                        CegarAnswer::Unknown => {}
-                                    }
-                                }
-                            }
-
-                            if !handled_by_probe {
-                                if open_in_cube > 0
-                                    && let Some(sv) = pick_split_var(&cube, None, &mut dyn_state)
-                                {
-                                    push_split_children(&mut stack, &cube, sv, None);
-                                } else if open_in_cube == 0
-                                    && rem_all.is_none_or(|r| r > leaf_cap.saturating_mul(2))
-                                {
-                                    deferred_leaves.push((cube, leaf_cap));
-                                } else {
-                                    complete = false;
-                                }
-                                break 'examine;
-                            }
+                        Err(Stop::Stopped) => {
+                            complete = false;
+                            break 'topdown;
+                        }
+                        Err(Stop::Fault(why)) => {
+                            fault = Some(why);
+                            complete = false;
+                            break 'topdown;
                         }
                     }
                 }
@@ -2299,65 +2146,9 @@ fn solve_scenario_list(
                 }
                 break 'examine;
             }
-            let is_fast_pass = question_limit.is_some_and(|d| d <= Duration::from_millis(1_500));
-            if !is_fast_pass
-                && target == ClinchTarget::TopSeed
-                && want_make
-                && (cegar.has_mccormick_highs() || cegar.ever_used_sov_mip)
-                && kept_cubes.len() < 4
-                && (!stack.is_empty() || !deferred_leaves.is_empty())
-                && started.elapsed() >= Duration::from_millis(3_500)
-            {
-                fallback_to_marco = true;
-                break 'topdown;
-            }
         }
     }
-    if post_non_team_open.len() <= 32 || fallback_to_marco {
-        cegar.in_marco = true;
-    }
-    if fallback_to_marco && !kept_cubes.is_empty() {
-        let prev_kept = std::mem::take(&mut kept_cubes);
-        for kc in prev_kept {
-            if kept_cubes.iter().any(|p| covers(p, &kc)) {
-                continue;
-            }
-            if map_exhausted {
-                kept_cubes.push(kc);
-                continue;
-            }
-            cegar.last_unsat_by_solver = true;
-            cegar.last_unsat_used_sov = cegar.ever_used_sov_mip;
-            let prime = minimize_unsat_cube(
-                &kc,
-                &direct_contenders,
-                &weights,
-                &post_non_team_open,
-                &kept_cubes,
-                &mut known_unsat_cubes,
-                &mut cegar,
-                &mut seen_sat_points,
-                &mut learned_regions,
-                &mut saved_witnesses,
-                &mut map_solver,
-                &m_vars,
-                &mut map_exhausted,
-                idx,
-                baseline,
-                rules,
-                team,
-                target,
-                want_make,
-                week_games,
-                true,
-                list_deadline,
-            );
-            block_cube_in_map(&mut map_solver, &m_vars, &mut map_exhausted, &prime);
-            record_known_unsat(&mut known_unsat_cubes, &prime);
-            kept_cubes.push(prime);
-        }
-    }
-    if post_non_team_open.len() <= 32 || fallback_to_marco {
+    if post_non_team_open.len() <= 32 && fault.is_none() {
     'marco: loop {
         if map_exhausted {
             break 'marco;
@@ -2500,92 +2291,52 @@ fn solve_scenario_list(
             continue 'marco;
         }
 
-        let rem_timeout = list_deadline.map(|dl| dl.saturating_duration_since(Instant::now()));
-
-        let point_ans = cegar.solve_cube(&point_cube, rem_timeout);
-        match point_ans {
-            CegarAnswer::Unknown => {
+        match asker.ask(&point_cube) {
+            Err(Stop::Stopped) => {
                 complete = false;
                 break 'marco;
             }
-            CegarAnswer::Unsat {
-                mut core_cube,
-                cegar_cuts: _,
-            } => {
-                record_known_unsat(&mut known_unsat_cubes, &core_cube);
-                // Check if this UNSAT cube is a genuine multi-game SOV *k-of-n* threshold
-                // (also batch-strips `pure_sov_pool` games in one shot when `c_d` remains UNSAT!).
-                let sov_opt = if cegar.last_unsat_used_sov {
-                    try_extract_sov_at_least(
-                        &mut core_cube,
-                        &point_cube,
-                        &pure_sov_pool,
-                        &direct_contenders,
-                        &weights,
-                        &post_non_team_open,
-                        &mut known_unsat_cubes,
-                        &mut cegar,
-                        &mut seen_sat_points,
-                        &mut saved_witnesses,
-                        &mut map_solver,
-                        &m_vars,
-                        &mut map_exhausted,
-                        idx,
-                        baseline,
-                        rules,
-                        team,
-                        target,
-                        outcome,
-                        want_make,
-                        week_games,
-                        list_deadline,
-                    )
-                } else {
-                    None
-                };
-                if let Some(sov_way) = sov_opt {
-                    block_sov_threshold_in_map(
-                        &mut map_solver,
-                        &m_vars,
-                        &mut map_exhausted,
-                        &sov_way,
-                    );
-                    kept_sov_ways.push(sov_way);
-                } else {
-                    record_known_unsat(&mut known_unsat_cubes, &core_cube);
-                    let prime = minimize_unsat_cube(
-                        &core_cube,
-                        &direct_contenders,
-                        &weights,
-                        &post_non_team_open,
-                        &kept_cubes,
-                        &mut known_unsat_cubes,
-                        &mut cegar,
-                        &mut seen_sat_points,
-                        &mut learned_regions,
-                        &mut saved_witnesses,
-                        &mut map_solver,
-                        &m_vars,
-                        &mut map_exhausted,
-                        idx,
-                        baseline,
-                        rules,
-                        team,
-                        target,
-                        want_make,
-                        week_games,
-                        true,
-                        list_deadline,
-                    );
-                    block_cube_in_map(&mut map_solver, &m_vars, &mut map_exhausted, &prime);
-                    record_known_unsat(&mut known_unsat_cubes, &prime);
-                    kept_cubes.push(prime);
-                }
+            Err(Stop::Fault(why)) => {
+                fault = Some(why);
+                complete = false;
+                break 'marco;
             }
-            CegarAnswer::Sat {
-                witness_results,
-                cegar_cuts: _,
-            } => {
+            Ok(Answer::Impossible { way: core_cube, by }) => {
+                note_impossible(&mut known_unsat_cubes, &mut search_proven, &core_cube, by);
+                let prime = match widen(
+                    &core_cube,
+                    &weights,
+                    &kept_cubes,
+                    &mut known_unsat_cubes,
+                    &mut search_proven,
+                    &mut asker,
+                    &mut seen_sat_points,
+                    &mut saved_witnesses,
+                    idx,
+                    baseline,
+                    rules,
+                    team,
+                    target,
+                    want_make,
+                    week_games,
+                ) {
+                    Ok(way) => way,
+                    // Stopped while widening: the way stays as it was proven.
+                    Err(Stop::Stopped) => {
+                        complete = false;
+                        core_cube.clone()
+                    }
+                    Err(Stop::Fault(why)) => {
+                        fault = Some(why);
+                        complete = false;
+                        break 'marco;
+                    }
+                };
+                block_cube_in_map(&mut map_solver, &m_vars, &mut map_exhausted, &prime);
+                record_known_unsat(&mut known_unsat_cubes, &prime);
+                kept_cubes.push(prime);
+            }
+            Ok(Answer::Possible { results: witness_results, .. }) => {
                 // Keep raw witness for `generalize_witness_region` (retains interior two-sided NFC slack!),
                 // and save both raw and relaxed witnesses into `saved_witnesses`!
                 record_sat_point(&mut seen_sat_points, &point_cube);
@@ -2625,8 +2376,9 @@ fn solve_scenario_list(
     }
     }
 
-    // Merge into prime implicants FIRST, then run `confirm_unsat_cube` (`presolve = on & off`, D73/D83)
-    // across ALL solver-backed ways (`cegar.used_highs || !kept_sov_ways.is_empty()`), bounded by `verify_deadline`!
+    // A kept way that no search proved as it stands gets its second proof now, before the ways are merged or lent to
+    // another list (`Asker::second_proof`). A way that came from an earlier run or from a stronger target was
+    // proven where it was kept.
     let verify_deadline = match (
         list_deadline.map(|dl| dl + Duration::from_secs(60)),
         run_deadline,
@@ -2636,8 +2388,41 @@ fn solve_scenario_list(
         (None, Some(b)) => Some(b),
         (None, None) => None,
     };
+    asker.set_stop_at(verify_deadline);
+    let mut dropped_unconfirmed = false;
+    if fault.is_none() {
+        let mut proven: Vec<Cube> = Vec::with_capacity(kept_cubes.len());
+        for c in std::mem::take(&mut kept_cubes) {
+            let already_given = inherited_kept.iter().any(|inh| covers(inh, &c))
+                || earlier_carried
+                    .iter()
+                    .any(|cw| matches!(cw, CarriedWay::Cube(ec) if covers(ec, &c)));
+            if already_given || search_proven.iter().any(|p| covers(p, &c)) {
+                proven.push(c);
+                continue;
+            }
+            match asker.second_proof(&c) {
+                Ok(Proof::Search) => proven.push(c),
+                Ok(Proof::LeanSolver | Proof::ReducedSolver | Proof::Solver) => {
+                    any_kept_by_solver = true;
+                    proven.push(c);
+                }
+                // Stopped before the proof: the way is not written.
+                Err(Stop::Stopped) => {
+                    complete = false;
+                    dropped_unconfirmed = true;
+                }
+                Err(Stop::Fault(why)) => {
+                    fault = Some(why);
+                    complete = false;
+                    break;
+                }
+            }
+        }
+        kept_cubes = proven;
+    }
 
-    let mut pre_merged_cubes = if kept_cubes.is_empty() {
+    let pre_merged_cubes = if kept_cubes.is_empty() || fault.is_some() {
         Vec::new()
     } else {
         let (primes, pi_ok) = prime_implicants_bounded(&kept_cubes, verify_deadline);
@@ -2646,81 +2431,8 @@ fn solve_scenario_list(
         }
         irredundant_bounded(primes, 200_000, verify_deadline)
     };
-
-    let mut dropped_unconfirmed = false;
-    if cegar.used_highs || !kept_sov_ways.is_empty() {
-        let mut shared_clean_verifier = Vec::new();
-        let mut verified_cubes = Vec::with_capacity(pre_merged_cubes.len());
-        for c in pre_merged_cubes {
-            let already_given = inherited_kept.iter().any(|inh| covers(inh, &c))
-                || earlier_carried
-                    .iter()
-                    .any(|cw| matches!(cw, CarriedWay::Cube(ec) if covers(ec, &c)));
-            if already_given {
-                verified_cubes.push(c);
-                continue;
-            }
-            if verify_deadline.is_some_and(|dl| Instant::now() >= dl) {
-                complete = false;
-                dropped_unconfirmed = true;
-                continue;
-            }
-            let conf_rem =
-                verify_deadline.map(|dl| dl.saturating_duration_since(Instant::now()));
-            let (conf_ans, by_sol) = cegar.confirm_unsat_cube_shared(
-                &c,
-                None,
-                conf_rem,
-                &mut shared_clean_verifier,
-            );
-            if matches!(conf_ans, CegarAnswer::Unsat { .. }) {
-                any_kept_by_solver |= by_sol;
-                verified_cubes.push(c);
-            } else {
-                complete = false;
-                dropped_unconfirmed = true;
-            }
-        }
-        pre_merged_cubes = verified_cubes;
-
-        let mut verified_sov = Vec::with_capacity(kept_sov_ways.len());
-        for sw in kept_sov_ways {
-            let already_given = inherited_sov.iter().any(|is_s| {
-                covers(&is_s.direct_cube, &sw.direct_cube)
-                    && is_s.sov_vars == sw.sov_vars
-                    && is_s.min_half_wins <= sw.min_half_wins
-            }) || earlier_carried.iter().any(|cw| {
-                matches!(
-                    cw,
-                    CarriedWay::Sov(es)
-                        if covers(&es.direct_cube, &sw.direct_cube)
-                            && es.sov_vars == sw.sov_vars
-                            && es.min_half_wins <= sw.min_half_wins
-                )
-            });
-            if already_given {
-                verified_sov.push(sw);
-                continue;
-            }
-            if verify_deadline.is_some_and(|dl| Instant::now() >= dl) {
-                complete = false;
-                continue;
-            }
-            let conf_rem =
-                verify_deadline.map(|dl| dl.saturating_duration_since(Instant::now()));
-            let (conf_ans, by_sol) = cegar.confirm_unsat_cube(
-                &sw.direct_cube,
-                Some((&sw.sov_vars, i64::from(sw.min_half_wins))),
-                conf_rem,
-            );
-            if matches!(conf_ans, CegarAnswer::Unsat { .. }) {
-                any_kept_by_solver |= by_sol;
-                verified_sov.push(sw);
-            } else {
-                complete = false;
-            }
-        }
-        kept_sov_ways = verified_sov;
+    if fault.is_some() {
+        kept_sov_ways.clear();
     }
 
     let (final_cubes, final_sovs, alternatives, fin_ok) = finalize_alternatives(
@@ -2749,12 +2461,13 @@ fn solve_scenario_list(
             target,
             outcome,
             complete,
-            cegar_cuts: cegar.total_cuts_added,
+            cegar_cuts: asker.corrections(),
             cubes: cubes_examined,
             runtime_ms: started.elapsed().as_millis() as u64,
             earlier_ways: earlier_ways_opt,
             by_solver: used_solver && !alternatives.is_empty(),
             alternatives,
+            fault,
         },
         raw_kept: final_cubes,
         raw_sov: final_sovs,
@@ -3008,45 +2721,6 @@ fn record_known_unsat(known: &mut Vec<Cube>, cube: &Cube) {
         known.remove(0);
     }
     known.push(cube.clone());
-}
-
-fn is_subsumed_by_unsat(cand: &[u8], unsat_cubes: &[Cube], depth: u8) -> bool {
-    if unsat_cubes.iter().any(|uc| covers(uc, cand)) {
-        return true;
-    }
-    if depth >= 2 {
-        return false;
-    }
-    for v in 0..cand.len() {
-        let m = cand[v];
-        if m == MASK_ANY || allowed_count(m) <= 1 {
-            continue;
-        }
-        let has_partial = unsat_cubes.iter().any(|uc| {
-            (uc[v] & m) != 0
-                && (m & !uc[v]) != 0
-                && (0..cand.len()).all(|u| u == v || (cand[u] & !uc[u]) == 0)
-        });
-        if !has_partial {
-            continue;
-        }
-        let mut sub = cand.to_vec();
-        let mut all_covered = true;
-        for bit in [MASK_HOME, MASK_AWAY, MASK_TIE] {
-            if (m & bit) == 0 {
-                continue;
-            }
-            sub[v] = bit;
-            if !is_subsumed_by_unsat(&sub, unsat_cubes, depth + 1) {
-                all_covered = false;
-                break;
-            }
-        }
-        if all_covered {
-            return true;
-        }
-    }
-    false
 }
 
 /// Microsecond pure-Rust post-week witness repair!
@@ -3654,844 +3328,29 @@ fn compute_pure_sov_pool(
     (direct_contenders, pure_sov_pool)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn try_extract_sov_at_least(
-    core_cube: &mut Cube,
-    point_cube: &[u8],
-    pure_sov_pool: &[bool],
-    direct_contenders: &[bool],
-    weights: &[i32],
-    post_non_team_open: &[usize],
-    known_unsat_cubes: &mut Vec<Cube>,
-    cegar: &mut SeasonCegarSolver<'_>,
-    seen_sat_points: &mut Vec<Cube>,
-    saved_witnesses: &mut Vec<SavedWitness>,
-    map_solver: &mut Solver,
-    m_vars: &[DomainId],
-    map_exhausted: &mut bool,
-    idx: &SeasonIndex,
-    baseline: &SeasonState,
-    rules: &RulesModule,
-    team: usize,
-    target: ClinchTarget,
-    outcome: ScenarioOutcome,
-    want_make: bool,
-    week_games: &[usize],
-    deadline: Option<Instant>,
-) -> Option<SovThresholdWay> {
-    let active_sov_count = (0..core_cube.len())
-        .filter(|&v| pure_sov_pool[v] && core_cube[v] != MASK_ANY)
-        .count();
-    if active_sov_count < 2 {
-        return None;
+/// Notes a way that was answered impossible: it is known from now on, and when a search answered it, it is proven as
+/// it stands (and so is every way inside it).
+fn note_impossible(known: &mut Vec<Cube>, search_proven: &mut Vec<Cube>, way: &Cube, by: Method) {
+    record_known_unsat(known, way);
+    if by == Method::Search {
+        record_known_unsat(search_proven, way);
     }
-
-    let mut scratch_gen = SeasonState::new(idx);
-    let mut record_witness = |witness_results: &[Outcome],
-                              seen: &mut Vec<Cube>,
-                              saved: &mut Vec<SavedWitness>,
-                              ms: &mut Solver,
-                              ex: &mut bool| {
-        let w_pt: Cube = week_games
-            .iter()
-            .map(|&g| match witness_results[g] {
-                Outcome::HomeWin => MASK_HOME,
-                Outcome::AwayWin => MASK_AWAY,
-                Outcome::Tie => MASK_TIE,
-                Outcome::Unplayed => MASK_HOME,
-            })
-            .collect();
-        record_sat_point(seen, &w_pt);
-        record_saved_witness(saved, idx, baseline, witness_results);
-        let reg = generalize_witness_region(
-            idx,
-            baseline,
-            rules,
-            team,
-            target,
-            want_make,
-            week_games,
-            weights,
-            &w_pt,
-            witness_results,
-            None,
-            2_187,
-            &mut scratch_gen,
-        );
-        block_cube_in_map(ms, m_vars, ex, &reg);
-    };
-
-    // Fast gate: strip `pure_sov_pool` into `c_d`.
-    // 1) If `c_d` is STILL Unsat, update `*core_cube` so `minimize_unsat_cube` keeps that reduction for free!
-    // 2) If `c_d` is Sat, inspect its `verify_completion` trace: unless SOV/SOS actually decided the trace,
-    //    return `None` immediately (zero extra MIP solves on non-SOV mid-season cubes!).
-    let mut c_d = core_cube.clone();
-    for v in 0..c_d.len() {
-        if pure_sov_pool[v] {
-            c_d[v] = MASK_ANY;
-        }
-    }
-
-    let outcome_bit = |out: Outcome| -> u8 {
-        match out {
-            Outcome::HomeWin => MASK_HOME,
-            Outcome::AwayWin => MASK_AWAY,
-            Outcome::Tie => MASK_TIE,
-            Outcome::Unplayed => 0,
-        }
-    };
-
-    let cached_cd_witness: Option<Vec<Outcome>> = saved_witnesses
-        .iter()
-        .rev()
-        .find(|sw| {
-            week_games
-                .iter()
-                .enumerate()
-                .all(|(v, &wg)| (c_d[v] & outcome_bit(sw.results[wg])) != 0)
-        })
-        .map(|sw| sw.results.clone());
-
-    let mut scratch_cd_adapt = SeasonState::new(idx);
-    let cd_witness = if let Some(w_res) = cached_cd_witness {
-        w_res
-    } else if is_subsumed_by_unsat(&c_d, known_unsat_cubes, 0) {
-        for u in 0..core_cube.len() {
-            if c_d[u] == MASK_ANY {
-                core_cube[u] = MASK_ANY;
-            }
-        }
-        return None;
-    } else if let Some(adapted_cd) = try_adapt_saved_witnesses(
-        idx,
-        baseline,
-        rules,
-        team,
-        target,
-        want_make,
-        week_games,
-        post_non_team_open,
-        &c_d,
-        saved_witnesses,
-        1,
-        2,
-        &mut scratch_cd_adapt,
-    ) {
-        record_witness(
-            &adapted_cd,
-            seen_sat_points,
-            saved_witnesses,
-            map_solver,
-            map_exhausted,
-        );
-        adapted_cd
-    } else {
-        let cd_cap_ms = if post_non_team_open.len() > 36 {
-            350
-        } else {
-            1_500
-        };
-        let rem = deadline
-            .map(|dl| dl.saturating_duration_since(Instant::now()))
-            .map(|r| r.min(Duration::from_millis(cd_cap_ms)))
-            .or(Some(Duration::from_millis(cd_cap_ms)));
-        match cegar.solve_cube(&c_d, rem) {
-            CegarAnswer::Unsat {
-                core_cube: narrowed_cd,
-                ..
-            } => {
-                for u in 0..core_cube.len() {
-                    if c_d[u] == MASK_ANY || narrowed_cd[u] == MASK_ANY {
-                        core_cube[u] = MASK_ANY;
-                    }
-                }
-                record_known_unsat(known_unsat_cubes, core_cube);
-                return None;
-            }
-            CegarAnswer::Sat {
-                witness_results, ..
-            } => {
-                record_witness(
-                    &witness_results,
-                    seen_sat_points,
-                    saved_witnesses,
-                    map_solver,
-                    map_exhausted,
-                );
-                witness_results
-            }
-            CegarAnswer::Unknown => return None,
-        }
-    };
-    if post_non_team_open.len() > 36 {
-        return None;
-    }
-
-    let mut cd_state = baseline.clone();
-    for (g, &out) in cd_witness.iter().enumerate() {
-        if cd_state.result[g] == Outcome::Unplayed && out != Outcome::Unplayed {
-            cd_state.apply(idx, g, out, None);
-        }
-    }
-    let mut trace_buf = Vec::new();
-    let _ = verify_completion(
-        idx,
-        &cd_state,
-        rules,
-        team,
-        target,
-        want_make,
-        false,
-        Some(&mut trace_buf),
-    );
-    let has_sov_or_sos = trace_buf.iter().any(|d| {
-        matches!(
-            d.step,
-            DecisionKind::Step(StepId::StrengthOfVictory | StepId::StrengthOfSchedule)
-        )
-    });
-    if !has_sov_or_sos {
-        return None;
-    }
-
-    // Compute exact SOV/SOS differential per `pure_sov_pool` game directly from `trace_buf`!
-    let trace_game_coef = |wg: usize| -> i64 {
-        let h = idx.home[wg];
-        let a = idx.away[wg];
-        let mut total_coef = 0i64;
-        for dec in &trace_buf {
-            let is_sov = match dec.step {
-                DecisionKind::Step(StepId::StrengthOfVictory) => true,
-                DecisionKind::Step(StepId::StrengthOfSchedule) => false,
-                _ => continue,
-            };
-            if !dec.clubs.contains(team) {
-                continue;
-            }
-            let w_opp = |c: usize, o: usize| -> i64 {
-                if is_sov {
-                    if (cd_state.beaten_mask[c] & (1u64 << o)) != 0 {
-                        i64::from(cd_state.h2h_w[c * MAX_TEAMS + o])
-                    } else {
-                        0
-                    }
-                } else if (cd_state.played_opp_mask[c] & (1u64 << o)) != 0 {
-                    i64::from(cd_state.played_opp_count[c * MAX_TEAMS + o])
-                } else {
-                    0
-                }
-            };
-            let den_of = |c: usize| -> i64 {
-                let mask = if is_sov {
-                    cd_state.beaten_mask[c]
-                } else {
-                    cd_state.played_opp_mask[c]
-                };
-                let mut b = 0i64;
-                for o in ClubSet(mask).iter() {
-                    b += w_opp(c, o) * cd_state.pct_den(o);
-                }
-                b.max(1)
-            };
-            let den_t = den_of(team);
-            for r in dec.clubs.iter() {
-                if r == team {
-                    continue;
-                }
-                let den_r = den_of(r);
-                // Positive when HomeWin helps `team` beat `r`!
-                let t_vs_r = (w_opp(team, h) - w_opp(team, a)) * den_r
-                    - (w_opp(r, h) - w_opp(r, a)) * den_t;
-                if outcome == ScenarioOutcome::Clinch {
-                    if dec.survivors.contains(r) {
-                        total_coef += t_vs_r;
-                    }
-                } else if !dec.survivors.contains(r) {
-                    total_coef -= t_vs_r;
-                }
-            }
-        }
-        total_coef
-    };
-
-    // Also compute `live_contenders` under `c_d` (filtering out rivals like ARI eliminated by `c_d`)
-    let bounds_under_cd = |c: usize| -> (i64, i64) {
-        let mut lo = baseline.pct_num(c);
-        let mut hi = lo;
-        for &g in &idx.team_games[c] {
-            if baseline.result[g] != Outcome::Unplayed {
-                continue;
-            }
-            if let Some(wv) = week_games.iter().position(|&wg| wg == g) {
-                let m = c_d[wv];
-                let win_b = if idx.home[g] == c { MASK_HOME } else { MASK_AWAY };
-                let loss_b = if idx.home[g] == c { MASK_AWAY } else { MASK_HOME };
-                let mn = if (m & loss_b) != 0 {
-                    0
-                } else if (m & MASK_TIE) != 0 {
-                    1
-                } else {
-                    2
-                };
-                let mx = if (m & win_b) != 0 {
-                    2
-                } else if (m & MASK_TIE) != 0 {
-                    1
-                } else {
-                    0
-                };
-                lo += mn;
-                hi += mx;
-            } else if c == team {
-                if want_make {
-                    lo += 2;
-                    hi += 2;
-                }
-            } else if idx.opponent(g, c) == team {
-                if !want_make {
-                    lo += 2;
-                    hi += 2;
-                }
-            } else {
-                hi += 2;
-            }
-        }
-        (lo, hi)
-    };
-
-    let (t_cd_lo, t_cd_hi) = bounds_under_cd(team);
-    let g_t = i64::from(idx.scheduled_games_count[team]).max(1);
-    let mut live_contenders = vec![false; idx.n];
-    for c in 0..idx.n {
-        if c != team && direct_contenders[c] {
-            let (c_lo, c_hi) = bounds_under_cd(c);
-            let g_c = i64::from(idx.scheduled_games_count[c]).max(1);
-            if c_hi * g_t >= t_cd_lo * g_c && c_lo * g_t <= t_cd_hi * g_c {
-                live_contenders[c] = true;
-            }
-        }
-    }
-
-    let max_wins_over = |club: usize, opp: usize| -> i32 {
-        let mut wins = i32::from(baseline.h2h_w[club * MAX_TEAMS + opp]);
-        for &g in &idx.team_games[club] {
-            if baseline.result[g] == Outcome::Unplayed && idx.opponent(g, club) == opp {
-                if let Some(wv) = week_games.iter().position(|&wg| wg == g) {
-                    let m = c_d[wv];
-                    let win_bit = if idx.home[g] == club {
-                        MASK_HOME
-                    } else {
-                        MASK_AWAY
-                    };
-                    if (m & win_bit) != 0 {
-                        wins += 1;
-                    }
-                } else {
-                    wins += 1;
-                }
-            }
-        }
-        wins
-    };
-
-    let sign = if outcome == ScenarioOutcome::Clinch {
-        1
-    } else {
-        -1
-    };
-    let score_club = |x: usize| -> i32 {
-        let wt = max_wins_over(team, x);
-        let mut max_wr = 0i32;
-        let mut sum_wr = 0i32;
-        for r in 0..idx.n {
-            if live_contenders[r] {
-                let wr = max_wins_over(r, x);
-                max_wr = max_wr.max(wr);
-                sum_wr += wr;
-            }
-        }
-        sign * (100 * (wt - max_wr) - 5 * sum_wr)
-    };
-
-    let mut sov_cands: Vec<(usize, bool)> = Vec::new();
-    for (v, &wg) in week_games.iter().enumerate() {
-        if !pure_sov_pool[v] {
-            continue;
-        }
-        let tc = trace_game_coef(wg);
-        if tc != 0 {
-            sov_cands.push((v, tc > 0));
-        }
-    }
-    if sov_cands.len() < 2 {
-        sov_cands.clear();
-        for (v, &wg) in week_games.iter().enumerate() {
-            if !pure_sov_pool[v] {
-                continue;
-            }
-            let tc = trace_game_coef(wg);
-            if tc != 0 {
-                sov_cands.push((v, tc > 0));
-                continue;
-            }
-            let h = idx.home[wg];
-            let a = idx.away[wg];
-            let sh = score_club(h);
-            let sa = score_club(a);
-            if sh != sa {
-                sov_cands.push((v, sh > sa));
-            }
-        }
-    }
-
-    let point_half_wins = |cands: &[(usize, bool)]| -> i64 {
-        cands
-            .iter()
-            .map(|&(v, fav_h)| {
-                let win_b = if fav_h { MASK_HOME } else { MASK_AWAY };
-                if (point_cube[v] & win_b) != 0 {
-                    2
-                } else if (point_cube[v] & MASK_TIE) != 0 {
-                    1
-                } else {
-                    0
-                }
-            })
-            .sum()
-    };
-
-    if sov_cands.len() < 2 || point_half_wins(&sov_cands) < 3 {
-        return None;
-    }
-
-    let cube_half_wins = |pt: &[u8], cands: &[(usize, bool)]| -> i64 {
-        cands
-            .iter()
-            .map(|&(v, fav_h)| {
-                let win_b = if fav_h { MASK_HOME } else { MASK_AWAY };
-                if (pt[v] & win_b) != 0 {
-                    2
-                } else if (point_cube[v] & MASK_TIE) != 0 && (pt[v] & MASK_TIE) != 0 {
-                    1
-                } else if (pt[v] & MASK_TIE) != 0 {
-                    1
-                } else {
-                    0
-                }
-            })
-            .sum()
-    };
-
-    // 1) Fast 1-call algebraic `2 * m - 1` gate BEFORE running `|sov_cands|` per-game probes:
-    //    If ANY valid `at_least` way `(K, h)` (`|K| >= 2, h <= 2|K| - 1`) exists in `sov_cands`,
-    //    `c_d && (sum_{g in sov_cands} x_g >= 2 * m - 1)` MUST be UNSAT!
-    //    99.9% of non-`at_least` cubes (e.g. Week 13-15) are SAT here and exit in 1 solve!
-    let init_gate_lb = 2 * (sov_cands.len() as i64) - 1;
-    if seen_sat_points
-        .iter()
-        .any(|pt| covers(&c_d, pt) && cube_half_wins(pt, &sov_cands) >= init_gate_lb)
-    {
-        return None;
-    }
-    let probe_rem = || {
-        Some(deadline.map_or(Duration::from_millis(350), |dl| {
-            dl.saturating_duration_since(Instant::now())
-                .min(Duration::from_millis(350))
-        }))
-    };
-    let rem_init = probe_rem();
-    match cegar.solve_cube_with_sov_bounds(&c_d, &sov_cands, Some(init_gate_lb), None, rem_init) {
-        CegarAnswer::Unsat { .. } => {}
-        CegarAnswer::Sat {
-            witness_results, ..
-        } => {
-            record_witness(
-                &witness_results,
-                seen_sat_points,
-                saved_witnesses,
-                map_solver,
-                map_exhausted,
-            );
-            return None;
-        }
-        CegarAnswer::Unknown => return None,
-    }
-
-    // 2) 1-game win gate: in any genuine symmetric `h >= 3` *k-of-n* threshold way `(K, h)`,
-    //    every `v_one` in `K` MUST satisfy `c_d + [v_one = win_mask]` is SAT (`2 < 3 <= h` half-wins).
-    let mut check_cands = sov_cands.clone();
-    check_cands.sort_by_key(|&(v, fav_h)| {
-        let win_b = if fav_h { MASK_HOME } else { MASK_AWAY };
-        let not_exact_win = (core_cube[v] & !win_b) != 0;
-        (
-            not_exact_win,
-            std::cmp::Reverse(trace_game_coef(week_games[v]).abs()),
-        )
-    });
-    let mut blocked_win_vars: Vec<usize> = Vec::new();
-    for (v_one, fav_h) in check_cands {
-        if let Some(dl) = deadline
-            && Instant::now() >= dl
-        {
-            return None;
-        }
-        let win_b = if fav_h { MASK_HOME } else { MASK_AWAY };
-        let mut c_one = c_d.clone();
-        c_one[v_one] = win_b;
-        if is_subsumed_by_unsat(&c_one, known_unsat_cubes, 0) {
-            if (core_cube[v_one] & !win_b) == 0 && covers(&c_one, point_cube) {
-                for u in 0..core_cube.len() {
-                    if c_one[u] == MASK_ANY {
-                        core_cube[u] = MASK_ANY;
-                    }
-                }
-                return None;
-            }
-            blocked_win_vars.push(v_one);
-            continue;
-        }
-        if seen_sat_points.iter().any(|pt| covers(&c_one, pt)) {
-            continue;
-        }
-        if let Some(adapted_one) = try_adapt_saved_witnesses(
-            idx,
-            baseline,
-            rules,
-            team,
-            target,
-            want_make,
-            week_games,
-            post_non_team_open,
-            &c_one,
-            saved_witnesses,
-            1,
-            2,
-            &mut scratch_cd_adapt,
-        ) {
-            record_witness(
-                &adapted_one,
-                seen_sat_points,
-                saved_witnesses,
-                map_solver,
-                map_exhausted,
-            );
-            continue;
-        }
-        let rem_one = probe_rem();
-        match cegar.solve_cube(&c_one, rem_one) {
-            CegarAnswer::Unsat {
-                core_cube: narrowed_one,
-                ..
-            } => {
-                let mut u_one = c_one.clone();
-                for u in 0..u_one.len() {
-                    if narrowed_one[u] == MASK_ANY {
-                        u_one[u] = MASK_ANY;
-                    }
-                }
-                record_known_unsat(known_unsat_cubes, &u_one);
-                if (core_cube[v_one] & !win_b) == 0 && covers(&c_one, point_cube) {
-                    for u in 0..core_cube.len() {
-                        if c_one[u] == MASK_ANY || narrowed_one[u] == MASK_ANY {
-                            core_cube[u] = MASK_ANY;
-                        }
-                    }
-                    return None;
-                }
-                blocked_win_vars.push(v_one);
-            }
-            CegarAnswer::Sat {
-                witness_results, ..
-            } => {
-                record_witness(
-                    &witness_results,
-                    seen_sat_points,
-                    saved_witnesses,
-                    map_solver,
-                    map_exhausted,
-                );
-            }
-            CegarAnswer::Unknown => return None,
-        }
-    }
-    let gate_lb = if !blocked_win_vars.is_empty() {
-        sov_cands.retain(|&(v, _)| !blocked_win_vars.contains(&v));
-        if sov_cands.len() < 2 || point_half_wins(&sov_cands) < 3 {
-            return None;
-        }
-        let glb = 2 * (sov_cands.len() as i64) - 1;
-        if seen_sat_points
-            .iter()
-            .any(|pt| covers(&c_d, pt) && cube_half_wins(pt, &sov_cands) >= glb)
-        {
-            return None;
-        }
-        let rem = deadline.map(|dl| dl.saturating_duration_since(Instant::now()));
-        match cegar.solve_cube_with_sov_bounds(&c_d, &sov_cands, Some(glb), None, rem) {
-            CegarAnswer::Unsat { .. } => glb,
-            CegarAnswer::Sat {
-                witness_results, ..
-            } => {
-                record_witness(
-                    &witness_results,
-                    seen_sat_points,
-                    saved_witnesses,
-                    map_solver,
-                    map_exhausted,
-                );
-                return None;
-            }
-            CegarAnswer::Unknown => return None,
-        }
-    } else {
-        init_gate_lb
-    };
-
-    // Drop unnecessary direct games (`!pure_sov_pool[v]`) while holding `sov_cands` at `gate_lb`
-    let mut direct_vars: Vec<usize> = (0..c_d.len())
-        .filter(|&v| !pure_sov_pool[v] && c_d[v] != MASK_ANY)
-        .collect();
-    direct_vars.sort_by(|&a, &b| weights[a].cmp(&weights[b]).then_with(|| b.cmp(&a)));
-    for v in direct_vars {
-        if let Some(dl) = deadline
-            && Instant::now() >= dl
-        {
-            return None;
-        }
-        let prev = c_d[v];
-        c_d[v] = MASK_ANY;
-        let rem = deadline.map(|dl| dl.saturating_duration_since(Instant::now()));
-        match cegar.solve_cube_with_sov_bounds(&c_d, &sov_cands, Some(gate_lb), None, rem) {
-            CegarAnswer::Unsat { .. } => {}
-            CegarAnswer::Sat {
-                witness_results, ..
-            } => {
-                c_d[v] = prev;
-                record_witness(
-                    &witness_results,
-                    seen_sat_points,
-                    saved_witnesses,
-                    map_solver,
-                    map_exhausted,
-                );
-            }
-            CegarAnswer::Unknown => return None,
-        }
-    }
-
-    // Binary search minimal `h` in `1..=gate_lb`
-    let mut lo = 1i64;
-    let mut hi = gate_lb;
-    while lo < hi {
-        if let Some(dl) = deadline
-            && Instant::now() >= dl
-        {
-            return None;
-        }
-        let mid = (lo + hi) / 2;
-        let rem = deadline.map(|dl| dl.saturating_duration_since(Instant::now()));
-        match cegar.solve_cube_with_sov_bounds(&c_d, &sov_cands, Some(mid), None, rem) {
-            CegarAnswer::Unsat { .. } => hi = mid,
-            CegarAnswer::Sat {
-                witness_results, ..
-            } => {
-                lo = mid + 1;
-                record_witness(
-                    &witness_results,
-                    seen_sat_points,
-                    saved_witnesses,
-                    map_solver,
-                    map_exhausted,
-                );
-            }
-            CegarAnswer::Unknown => return None,
-        }
-    }
-    let mut h = lo;
-    let mut k_vars = sov_cands;
-
-    // Drop irrelevant games from `k_vars` in one pass (`sum_{j != i} x_j >= h - 2` still Unsat!)
-    let mut idx_k = k_vars.len();
-    while idx_k > 0 {
-        idx_k -= 1;
-        if let Some(dl) = deadline
-            && Instant::now() >= dl
-        {
-            return None;
-        }
-        let mut k_without = k_vars.clone();
-        k_without.remove(idx_k);
-        let h_without = (h - 2).max(0);
-        let rem = deadline.map(|dl| dl.saturating_duration_since(Instant::now()));
-        let ans = if h_without == 0 || k_without.is_empty() {
-            cegar.solve_cube(&c_d, rem)
-        } else {
-            cegar.solve_cube_with_sov_bounds(&c_d, &k_without, Some(h_without), None, rem)
-        };
-        match ans {
-            CegarAnswer::Unsat { .. } => {
-                k_vars = k_without;
-                h = h_without;
-            }
-            CegarAnswer::Sat {
-                witness_results, ..
-            } => {
-                record_witness(
-                    &witness_results,
-                    seen_sat_points,
-                    saved_witnesses,
-                    map_solver,
-                    map_exhausted,
-                );
-            }
-            CegarAnswer::Unknown => return None,
-        }
-    }
-
-    // Only emit structured `at_least` when `|K| >= 2` and `3 <= h < 2 * |K|`.
-    // When `h == 2 * |K|` (all `|K|` games must win) or `(|K| == 1 && h == 1)` (win_or_tie),
-    // preserve the already-proven-UNSAT narrowed cube into `*core_cube` so `minimize_unsat_cube`
-    // doesn't have to re-drop 10+ irrelevant games from scratch!
-    if k_vars.len() < 2 || h < 3 || (h as usize) >= 2 * k_vars.len() {
-        if !k_vars.is_empty() && h > 0 {
-            if (h as usize) == 2 * k_vars.len() {
-                let mut narrowed = c_d;
-                for &(wv, fav_h) in &k_vars {
-                    narrowed[wv] = if fav_h { MASK_HOME } else { MASK_AWAY };
-                }
-                if covers(&narrowed, point_cube) {
-                    *core_cube = narrowed;
-                }
-            } else if k_vars.len() == 1 && h == 1 {
-                let mut narrowed = c_d;
-                let (wv, fav_h) = k_vars[0];
-                narrowed[wv] = if fav_h {
-                    MASK_HOME | MASK_TIE
-                } else {
-                    MASK_AWAY | MASK_TIE
-                };
-                if covers(&narrowed, point_cube) {
-                    *core_cube = narrowed;
-                }
-            }
-        }
-        return None;
-    }
-
-    if point_half_wins(&k_vars) < h {
-        return None;
-    }
-
-    // Try widening single-outcome direct conditions in `c_d` at the exact threshold `h`
-    let single_direct: Vec<usize> = (0..c_d.len())
-        .filter(|&v| !pure_sov_pool[v] && c_d[v] != MASK_ANY && allowed_count(c_d[v]) == 1)
-        .collect();
-    for v in single_direct {
-        for bit in [MASK_TIE, MASK_HOME, MASK_AWAY] {
-            if (c_d[v] & bit) != 0 {
-                continue;
-            }
-            let cand_m = c_d[v] | bit;
-            if cand_m == MASK_ANY {
-                continue;
-            }
-            let prev = c_d[v];
-            c_d[v] = cand_m;
-            let rem = deadline.map(|dl| dl.saturating_duration_since(Instant::now()));
-            match cegar.solve_cube_with_sov_bounds(&c_d, &k_vars, Some(h), None, rem) {
-                CegarAnswer::Unsat { .. } => break,
-                CegarAnswer::Sat {
-                    witness_results, ..
-                } => {
-                    c_d[v] = prev;
-                    record_witness(
-                        &witness_results,
-                        seen_sat_points,
-                        saved_witnesses,
-                        map_solver,
-                        map_exhausted,
-                    );
-                }
-                CegarAnswer::Unknown => {
-                    c_d[v] = prev;
-                    return None;
-                }
-            }
-        }
-    }
-
-    // Exact boundary symmetry & primality verification across every `i` in `k_vars`!
-    for i in 0..k_vars.len() {
-        if let Some(dl) = deadline
-            && Instant::now() >= dl
-        {
-            return None;
-        }
-        let (wv, fav_h) = k_vars[i];
-        let mut k_rest = k_vars.clone();
-        k_rest.remove(i);
-        let win_mask = if fav_h { MASK_HOME } else { MASK_AWAY };
-        let loss_mask = if fav_h { MASK_AWAY } else { MASK_HOME };
-
-        for (fixed_mask, target_rest) in [
-            (loss_mask, h - 1),
-            (MASK_TIE, h - 2),
-            (win_mask, h - 3),
-        ] {
-            let mut c_test = c_d.clone();
-            c_test[wv] = fixed_mask;
-            let rem = deadline.map(|dl| dl.saturating_duration_since(Instant::now()));
-            match cegar.solve_cube_with_sov_bounds(
-                &c_test,
-                &k_rest,
-                Some(target_rest),
-                Some(target_rest),
-                rem,
-            ) {
-                CegarAnswer::Sat {
-                    witness_results, ..
-                } => {
-                    record_witness(
-                        &witness_results,
-                        seen_sat_points,
-                        saved_witnesses,
-                        map_solver,
-                        map_exhausted,
-                    );
-                }
-                CegarAnswer::Unsat { .. } if target_rest <= 0 => {
-                    if covers(&c_test, point_cube) {
-                        *core_cube = c_test;
-                    }
-                    return None;
-                }
-                _ => return None,
-            }
-        }
-    }
-
-    Some(SovThresholdWay {
-        direct_cube: c_d,
-        sov_vars: k_vars,
-        min_half_wins: h as u32,
-    })
 }
 
+/// Widens a way that was answered impossible, one condition at a time, the least relevant game first. A condition
+/// is dropped or, while the solver answers this list (a question with two results then costs no more than one with
+/// one), widened to two of the three results. The wider way is kept only when that exact way is impossible too:
+/// because ways already known cover it, or because it is asked and answered so.
 #[allow(clippy::too_many_arguments)]
-fn minimize_unsat_cube(
+fn widen(
     core: &[u8],
-    direct_contenders: &[bool],
     weights: &[i32],
-    post_non_team_open: &[usize],
     kept_cubes: &[Cube],
     known_unsat_cubes: &mut Vec<Cube>,
-    cegar: &mut SeasonCegarSolver<'_>,
+    search_proven: &mut Vec<Cube>,
+    asker: &mut Asker<'_>,
     seen_sat_points: &mut Vec<Cube>,
-    sat_regions: &mut Vec<Cube>,
     saved_witnesses: &mut Vec<SavedWitness>,
-    map_solver: &mut Solver,
-    m_vars: &[DomainId],
-    map_exhausted: &mut bool,
     idx: &SeasonIndex,
     baseline: &SeasonState,
     rules: &RulesModule,
@@ -4499,797 +3358,76 @@ fn minimize_unsat_cube(
     target: ClinchTarget,
     want_make: bool,
     week_games: &[usize],
-    in_marco: bool,
-    deadline: Option<Instant>,
-) -> Cube {
-    let mut wide = core.to_vec();
-    let full_widen = in_marco || cegar.last_unsat_by_solver;
-    cegar.widen_allow_solver = cegar.last_unsat_by_solver || in_marco;
-    cegar.widen_used_sov = cegar.last_unsat_used_sov;
-    let min_gen_nodes = if cegar.ever_used_sov_mip && target == ClinchTarget::TopSeed {
-        729
-    } else {
-        2_187
-    };
-    let mut scratch_gen = SeasonState::new(idx);
-    let mut scratch_adapt = SeasonState::new(idx);
-
-    let record_min_witness = |witness_results: &[Outcome],
-                                  seen: &mut Vec<Cube>,
-                                  sregs: &mut Vec<Cube>,
-                                  saved: &mut Vec<SavedWitness>,
-                                  ms: &mut Solver,
-                                  ex: &mut bool,
-                                  sg: &mut SeasonState,
-                                  sa: &mut SeasonState| {
-        let w_pt: Cube = week_games
+) -> Result<Cube, Stop> {
+    let mut in_week = vec![false; idx.game_ids.len()];
+    for &wg in week_games {
+        in_week[wg] = true;
+    }
+    let mut later = SeasonState::new(idx);
+    let to_point = |results: &[Outcome]| -> Cube {
+        week_games
             .iter()
-            .map(|&g| match witness_results[g] {
+            .map(|&g| match results[g] {
                 Outcome::HomeWin => MASK_HOME,
                 Outcome::AwayWin => MASK_AWAY,
                 Outcome::Tie => MASK_TIE,
                 Outcome::Unplayed => MASK_HOME,
             })
-            .collect();
-        record_sat_point(seen, &w_pt);
-        record_saved_witness(saved, idx, baseline, witness_results);
-        if !full_widen {
-            return;
-        }
-        let mut relaxed_w = witness_results.to_vec();
-        relax_post_week_witness(
-            idx,
-            baseline,
-            rules,
-            team,
-            target,
-            want_make,
-            post_non_team_open,
-            &mut relaxed_w,
-            sa,
-        );
-        record_saved_witness(saved, idx, baseline, &relaxed_w);
-        let reg = generalize_witness_region(
-            idx,
-            baseline,
-            rules,
-            team,
-            target,
-            want_make,
-            week_games,
-            weights,
-            &w_pt,
-            &relaxed_w,
-            None,
-            min_gen_nodes,
-            sg,
-        );
-        let reg_raw = generalize_witness_region(
-            idx,
-            baseline,
-            rules,
-            team,
-            target,
-            want_make,
-            week_games,
-            weights,
-            &w_pt,
-            witness_results,
-            Some(&relaxed_w),
-            min_gen_nodes,
-            sg,
-        );
-        block_cube_in_map(ms, m_vars, ex, &reg);
-        if reg_raw != reg {
-            block_cube_in_map(ms, m_vars, ex, &reg_raw);
-            record_sat_region(sregs, reg_raw);
-        }
-        record_sat_region(sregs, reg);
+            .collect()
     };
 
-    let try_fast_sat_probe = |prev_cube: &[u8],
-                              cand_cube: &[u8],
-                              saved: &[SavedWitness],
-                              sa: &mut SeasonState|
-     -> Option<Vec<Outcome>> {
-        if saved.is_empty() {
-            return None;
-        }
-        let pref = &saved
-            .iter()
-            .rev()
-            .take(16)
-            .min_by_key(|sw| {
-                cand_cube
-                    .iter()
-                    .enumerate()
-                    .filter(|&(u, &cm)| {
-                        let bit = match sw.results[week_games[u]] {
-                            Outcome::HomeWin => MASK_HOME,
-                            Outcome::AwayWin => MASK_AWAY,
-                            Outcome::Tie => MASK_TIE,
-                            Outcome::Unplayed => MASK_HOME,
-                        };
-                        (cm & bit) == 0
-                    })
-                    .count()
-            })
-            .unwrap()
-            .results;
-        let mut pt = vec![MASK_HOME; cand_cube.len()];
-        for (u, &cm) in cand_cube.iter().enumerate() {
-            let pm = prev_cube[u];
-            let diff_bits = cm & !pm;
-            let pick_mask = if diff_bits != 0 { diff_bits } else { cm };
-            let pref_bit = match pref[week_games[u]] {
-                Outcome::HomeWin => MASK_HOME,
-                Outcome::AwayWin => MASK_AWAY,
-                Outcome::Tie => MASK_TIE,
-                Outcome::Unplayed => MASK_HOME,
-            };
-            pt[u] = if (pick_mask & pref_bit) != 0 {
-                pref_bit
-            } else if (pick_mask & MASK_HOME) != 0 {
-                MASK_HOME
-            } else if (pick_mask & MASK_AWAY) != 0 {
-                MASK_AWAY
-            } else {
-                MASK_TIE
-            };
-        }
-        try_adapt_saved_witnesses(
-            idx,
-            baseline,
-            rules,
-            team,
-            target,
-            want_make,
-            week_games,
-            post_non_team_open,
-            &pt,
-            saved,
-            4,
-            8,
-            sa,
-        )
-    };
-
-    let mut kept_freq = vec![0usize; wide.len()];
-    for kc in kept_cubes {
-        for (u, &m) in kc.iter().enumerate() {
-            if m != MASK_ANY {
-                kept_freq[u] += 1;
-            }
-        }
-    }
-
-    let cube_meets = |a: &[u8], b: &[u8]| -> bool { (0..a.len()).all(|u| (a[u] & b[u]) != 0) };
-    let blocked_by_sat = |cand: &[u8], pts: &[Cube], regs: &[Cube]| -> bool {
-        pts.iter().any(|pt| covers(cand, pt)) || regs.iter().any(|m| cube_meets(cand, m))
-    };
-
-    // 0. Batch drop all low-relevance (`weight <= 1`) AND historically inactive (`kept_freq[u] == 0`) games first!
-    let low_vars: Vec<usize> = (0..wide.len())
-        .filter(|&u| {
-            wide[u] != MASK_ANY
-                && (weights[u] <= 1 || (kept_cubes.len() >= 3 && kept_freq[u] == 0))
-        })
-        .collect();
-    if low_vars.len() >= 2 {
-        let mut cand = wide.clone();
-        for &u in &low_vars {
-            cand[u] = MASK_ANY;
-        }
-        if is_subsumed_by_unsat(&cand, known_unsat_cubes, 0) {
-            wide = cand;
-        } else if !blocked_by_sat(&cand, seen_sat_points, sat_regions) {
-            if let Some(adapted_w) =
-                try_fast_sat_probe(&wide, &cand, saved_witnesses, &mut scratch_adapt)
-            {
-                record_min_witness(
-                    &adapted_w,
-                    seen_sat_points,
-                    sat_regions,
-                    saved_witnesses,
-                    map_solver,
-                    map_exhausted,
-                    &mut scratch_gen,
-                    &mut scratch_adapt,
-                );
-            } else {
-                let chunk_widen_ms = if !full_widen || post_non_team_open.len() <= 32 {
-                    160
-                } else if cegar.ever_used_sov_mip && target == ClinchTarget::TopSeed {
-                    320
-                } else {
-                    950
-                };
-                let rem = deadline
-                    .map(|dl| dl.saturating_duration_since(Instant::now()))
-                    .map(|r| r.min(Duration::from_millis(chunk_widen_ms)))
-                    .or(Some(Duration::from_millis(chunk_widen_ms)));
-                match cegar.solve_cube_widen(&cand, rem) {
-                    CegarAnswer::Unsat { core_cube, .. } => {
-                        wide = cand;
-                        for u in 0..wide.len() {
-                            if core_cube[u] == MASK_ANY {
-                                wide[u] = MASK_ANY;
-                            }
-                        }
-                        record_known_unsat(known_unsat_cubes, &wide);
-                    }
-                    CegarAnswer::Sat {
-                        witness_results, ..
-                    } => {
-                        record_min_witness(
-                            &witness_results,
-                            seen_sat_points,
-                            sat_regions,
-                            saved_witnesses,
-                            map_solver,
-                            map_exhausted,
-                            &mut scratch_gen,
-                            &mut scratch_adapt,
-                        );
-                    }
-                    CegarAnswer::Unknown => {}
-                }
-            }
-        }
-    }
-
-    // 1. Drop unnecessary games via witness-guided hitting-set batching (`MARCO/CLIME` model rotation):
-    //    test dropping all remaining non-refuted games at once, and whenever a SAT witness `W` refutes
-    //    the batch, remove the highest-weight (`most likely essential`) variable violated by `W`!
-    let mut set_vars: Vec<usize> = (0..wide.len()).filter(|&v| wide[v] != MASK_ANY).collect();
-    let use_freq = kept_cubes.len() >= 3;
-    set_vars.sort_by(|&a, &b| {
-        let fa = if use_freq { kept_freq[a] } else { 0 };
-        let fb = if use_freq { kept_freq[b] } else { 0 };
-        fa.cmp(&fb)
-            .then_with(|| weights[a].cmp(&weights[b]))
-            .then_with(|| b.cmp(&a))
-    });
-
-    if in_marco && (post_non_team_open.len() > 32 || cegar.has_active_sov()) {
-        let mut drop_batch = set_vars.clone();
-        let mut shrunk_on_unknown = false;
-        while drop_batch.len() >= 2 {
-            if let Some(dl) = deadline
-                && Instant::now() >= dl
-            {
-                break;
-            }
-            let mut cand = wide.clone();
-            for &u in &drop_batch {
-                cand[u] = MASK_ANY;
-            }
-            loop {
-                if drop_batch.len() < 2 {
-                    break;
-                }
-                let mut hit_pos = None;
-                for pt in seen_sat_points.iter() {
-                    if covers(&cand, pt) {
-                        hit_pos = drop_batch.iter().rposition(|&u| (wide[u] & pt[u]) == 0);
-                        if hit_pos.is_some() {
-                            break;
-                        }
-                    }
-                }
-                if hit_pos.is_none() {
-                    for reg in sat_regions.iter() {
-                        if cube_meets(&cand, reg) {
-                            hit_pos = drop_batch.iter().rposition(|&u| (wide[u] & reg[u]) == 0);
-                            if hit_pos.is_some() {
-                                break;
-                            }
-                        }
-                    }
-                }
-                if let Some(pos) = hit_pos {
-                    let u = drop_batch.remove(pos);
-                    cand[u] = wide[u];
-                } else {
-                    break;
-                }
-            }
-            if drop_batch.len() < 2 {
-                break;
-            }
-            if is_subsumed_by_unsat(&cand, known_unsat_cubes, 0) {
-                wide = cand;
-                break;
-            }
-            if let Some(adapted_w) =
-                try_fast_sat_probe(&wide, &cand, saved_witnesses, &mut scratch_adapt)
-            {
-                let pos_opt = drop_batch.iter().rposition(|&u| {
-                    let bit = match adapted_w[week_games[u]] {
-                        Outcome::HomeWin => MASK_HOME,
-                        Outcome::AwayWin => MASK_AWAY,
-                        Outcome::Tie => MASK_TIE,
-                        Outcome::Unplayed => 0,
-                    };
-                    (wide[u] & bit) == 0
-                });
-                record_min_witness(
-                    &adapted_w,
-                    seen_sat_points,
-                    sat_regions,
-                    saved_witnesses,
-                    map_solver,
-                    map_exhausted,
-                    &mut scratch_gen,
-                    &mut scratch_adapt,
-                );
-                if let Some(pos) = pos_opt {
-                    drop_batch.remove(pos);
-                    continue;
-                }
-                break;
-            }
-            let chunk_widen_ms = if !full_widen {
-                160
-            } else if cegar.ever_used_sov_mip && target == ClinchTarget::TopSeed {
-                320
-            } else {
-                950
-            };
-            let rem = deadline
-                .map(|dl| dl.saturating_duration_since(Instant::now()))
-                .map(|r| r.min(Duration::from_millis(chunk_widen_ms)))
-                .or(Some(Duration::from_millis(chunk_widen_ms)));
-            match cegar.solve_cube_widen(&cand, rem) {
-                CegarAnswer::Unsat { core_cube, .. } => {
-                    wide = cand;
-                    for u in 0..wide.len() {
-                        if core_cube[u] == MASK_ANY {
-                            wide[u] = MASK_ANY;
-                        }
-                    }
-                    record_known_unsat(known_unsat_cubes, &wide);
-                    break;
-                }
-                CegarAnswer::Sat {
-                    witness_results, ..
-                } => {
-                    let pos_opt = drop_batch.iter().rposition(|&u| {
-                        let bit = match witness_results[week_games[u]] {
-                            Outcome::HomeWin => MASK_HOME,
-                            Outcome::AwayWin => MASK_AWAY,
-                            Outcome::Tie => MASK_TIE,
-                            Outcome::Unplayed => 0,
-                        };
-                        (wide[u] & bit) == 0
-                    });
-                    record_min_witness(
-                        &witness_results,
-                        seen_sat_points,
-                        sat_regions,
-                        saved_witnesses,
-                        map_solver,
-                        map_exhausted,
-                        &mut scratch_gen,
-                        &mut scratch_adapt,
-                    );
-                    if let Some(pos) = pos_opt {
-                        drop_batch.remove(pos);
-                    } else {
-                        break;
-                    }
-                }
-                CegarAnswer::Unknown => {
-                    if !shrunk_on_unknown && drop_batch.len() >= 4 {
-                        shrunk_on_unknown = true;
-                        drop_batch.truncate(drop_batch.len() / 2);
-                    } else {
-                        break;
-                    }
-                }
-            }
-        }
-    } else if set_vars.len() >= 6 {
-        let half = set_vars.len() / 2;
-        let mut cand = wide.clone();
-        for &u in &set_vars[..half] {
-            cand[u] = MASK_ANY;
-        }
-        if is_subsumed_by_unsat(&cand, known_unsat_cubes, 0) {
-            wide = cand;
-        } else if !blocked_by_sat(&cand, seen_sat_points, sat_regions) {
-            if let Some(adapted_w) =
-                try_fast_sat_probe(&wide, &cand, saved_witnesses, &mut scratch_adapt)
-            {
-                record_min_witness(
-                    &adapted_w,
-                    seen_sat_points,
-                    sat_regions,
-                    saved_witnesses,
-                    map_solver,
-                    map_exhausted,
-                    &mut scratch_gen,
-                    &mut scratch_adapt,
-                );
-            } else {
-                let half_ms = if cegar.has_active_sov() { 250 } else { 160 };
-                let rem = deadline
-                    .map(|dl| dl.saturating_duration_since(Instant::now()))
-                    .map(|r| r.min(Duration::from_millis(half_ms)))
-                    .or(Some(Duration::from_millis(half_ms)));
-                match cegar.solve_cube_widen(&cand, rem) {
-                    CegarAnswer::Unsat { core_cube, .. } => {
-                        wide = cand;
-                        for u in 0..wide.len() {
-                            if core_cube[u] == MASK_ANY {
-                                wide[u] = MASK_ANY;
-                            }
-                        }
-                        record_known_unsat(known_unsat_cubes, &wide);
-                    }
-                    CegarAnswer::Sat {
-                        witness_results, ..
-                    } => {
-                        record_min_witness(
-                            &witness_results,
-                            seen_sat_points,
-                            sat_regions,
-                            saved_witnesses,
-                            map_solver,
-                            map_exhausted,
-                            &mut scratch_gen,
-                            &mut scratch_adapt,
-                        );
-                    }
-                    CegarAnswer::Unknown => {}
-                }
-            }
-        }
-    }
-
-    let max_unknown_streak = if !in_marco {
-        4
-    } else if cegar.ever_used_sov_mip
-        && target == ClinchTarget::TopSeed
-        && post_non_team_open.len() > 32
-    {
-        2
-    } else {
-        usize::MAX
-    };
-    let per_var_widen_ms = if !full_widen {
-        50
-    } else if !in_marco {
-        160
-    } else if post_non_team_open.len() > 32 {
-        if cegar.ever_used_sov_mip && target == ClinchTarget::TopSeed {
-            240
-        } else {
-            950
-        }
-    } else if cegar.has_active_sov() {
-        250
-    } else {
-        160
-    };
-    let mut unknown_streak = 0usize;
-    for v in set_vars {
+    let mut wide: Cube = core.to_vec();
+    let mut order: Vec<usize> = (0..wide.len()).filter(|&v| wide[v] != MASK_ANY).collect();
+    order.sort_by(|&a, &b| weights[a].cmp(&weights[b]).then_with(|| b.cmp(&a)));
+    for v in order {
         if wide[v] == MASK_ANY {
             continue;
         }
-        if unknown_streak >= max_unknown_streak {
-            break;
+        let kept = wide[v];
+        let mut masks: Vec<u8> = vec![MASK_ANY];
+        if allowed_count(kept) == 1 && asker.solver_answers_lately() {
+            masks.extend([MASK_HOME, MASK_AWAY, MASK_TIE].into_iter().filter(|&b| b != kept).map(|b| kept | b));
         }
-        if let Some(dl) = deadline
-            && Instant::now() >= dl
-        {
-            break;
-        }
-        let prev = wide[v];
-        let mut prev_cube = wide.clone();
-        wide[v] = MASK_ANY;
-        if is_subsumed_by_unsat(&wide, known_unsat_cubes, 0) {
-            continue;
-        }
-        if blocked_by_sat(&wide, seen_sat_points, sat_regions) {
-            wide[v] = prev;
-            continue;
-        }
-        if let Some(adapted_w) =
-            try_fast_sat_probe(&prev_cube, &wide, saved_witnesses, &mut scratch_adapt)
-        {
-            wide[v] = prev;
-            record_min_witness(
-                &adapted_w,
-                seen_sat_points,
-                sat_regions,
-                saved_witnesses,
-                map_solver,
-                map_exhausted,
-                &mut scratch_gen,
-                &mut scratch_adapt,
-            );
-            continue;
-        }
-        prev_cube[v] = prev;
-        // Since `wide[prev]` is already proved UNSAT, `wide[MASK_ANY]` is UNSAT iff `wide[MASK_ANY & !prev]` is UNSAT!
-        let comp_mask = MASK_ANY & !prev;
-        wide[v] = comp_mask;
-        if is_subsumed_by_unsat(&wide, known_unsat_cubes, 0) {
-            wide[v] = MASK_ANY;
-            continue;
-        }
-        let rem = deadline
-            .map(|dl| dl.saturating_duration_since(Instant::now()))
-            .map(|r| r.min(Duration::from_millis(per_var_widen_ms)))
-            .or(Some(Duration::from_millis(per_var_widen_ms)));
-        match cegar.solve_cube_widen(&wide, rem) {
-            CegarAnswer::Unsat { .. } => {
-                unknown_streak = 0;
-                wide[v] = MASK_ANY;
-                record_known_unsat(known_unsat_cubes, &wide);
-            }
-            CegarAnswer::Sat {
-                witness_results, ..
-            } => {
-                unknown_streak = 0;
-                wide[v] = prev;
-                record_min_witness(
-                    &witness_results,
-                    seen_sat_points,
-                    sat_regions,
-                    saved_witnesses,
-                    map_solver,
-                    map_exhausted,
-                    &mut scratch_gen,
-                    &mut scratch_adapt,
-                );
-            }
-            CegarAnswer::Unknown => {
-                unknown_streak += 1;
-                wide[v] = prev;
-            }
-        }
-    }
-
-    // 2. Widen single-outcome conditions (try adding Tie first, then opposite side).
-    // In mid-season top-down exploration (`!in_marco`), `prime_implicants`
-    // merges sibling cubes algebraically at the end (`scenarios.ts:717`), avoiding per-cube bit probes!
-    if !full_widen || !in_marco {
-        return wide;
-    }
-    let bit_widen_ms = if post_non_team_open.len() <= 32 {
-        90
-    } else if cegar.ever_used_sov_mip && target == ClinchTarget::TopSeed {
-        220
-    } else {
-        600
-    };
-    // 2a. Batch-widen `MASK_TIE` across remaining single-outcome games via hitting-set filtering!
-    let mut tie_batch: Vec<usize> = (0..wide.len())
-        .filter(|&v| wide[v] != MASK_ANY && allowed_count(wide[v]) == 1 && (wide[v] & MASK_TIE) == 0)
-        .collect();
-    tie_batch.sort_by(|&a, &b| {
-        weights[a]
-            .cmp(&weights[b])
-            .then_with(|| kept_freq[a].cmp(&kept_freq[b]))
-            .then_with(|| b.cmp(&a))
-    });
-    while post_non_team_open.len() > 32 && !cegar.ever_used_sov_mip && tie_batch.len() >= 2 {
-        if let Some(dl) = deadline
-            && Instant::now() >= dl
-        {
-            break;
-        }
-        let mut cand = wide.clone();
-        for &u in &tie_batch {
-            cand[u] = wide[u] | MASK_TIE;
-        }
-        loop {
-            if tie_batch.len() < 2 {
-                break;
-            }
-            let mut hit_pos = None;
-            for pt in seen_sat_points.iter() {
-                if covers(&cand, pt) {
-                    hit_pos = tie_batch.iter().rposition(|&u| pt[u] == MASK_TIE);
-                    if hit_pos.is_some() {
-                        break;
-                    }
-                }
-            }
-            if hit_pos.is_none() {
-                for reg in sat_regions.iter() {
-                    if cube_meets(&cand, reg) {
-                        hit_pos = tie_batch
-                            .iter()
-                            .rposition(|&u| (wide[u] & reg[u]) == 0 && (reg[u] & MASK_TIE) != 0);
-                        if hit_pos.is_some() {
-                            break;
-                        }
-                    }
-                }
-            }
-            if let Some(pos) = hit_pos {
-                let u = tie_batch.remove(pos);
-                cand[u] = wide[u];
-            } else {
-                break;
-            }
-        }
-        if tie_batch.len() < 2 {
-            break;
-        }
-        if is_subsumed_by_unsat(&cand, known_unsat_cubes, 0) {
-            wide = cand;
-            break;
-        }
-        if let Some(adapted_w) =
-            try_fast_sat_probe(&wide, &cand, saved_witnesses, &mut scratch_adapt)
-        {
-            let pos_opt = tie_batch
-                .iter()
-                .rposition(|&u| adapted_w[week_games[u]] == Outcome::Tie);
-            record_min_witness(
-                &adapted_w,
-                seen_sat_points,
-                sat_regions,
-                saved_witnesses,
-                map_solver,
-                map_exhausted,
-                &mut scratch_gen,
-                &mut scratch_adapt,
-            );
-            if let Some(pos) = pos_opt {
-                tie_batch.remove(pos);
-                continue;
-            }
-            break;
-        }
-        let rem = deadline
-            .map(|dl| dl.saturating_duration_since(Instant::now()))
-            .map(|r| r.min(Duration::from_millis(bit_widen_ms)))
-            .or(Some(Duration::from_millis(bit_widen_ms)));
-        match cegar.solve_cube_widen(&cand, rem) {
-            CegarAnswer::Unsat { .. } => {
+        'masks: for mask in masks {
+            let mut cand = wide.clone();
+            cand[v] = mask;
+            if known_unsat_cubes.iter().any(|k| covers(k, &cand)) || kept_cubes.iter().any(|k| covers(k, &cand)) {
                 wide = cand;
-                record_known_unsat(known_unsat_cubes, &wide);
                 break;
             }
-            CegarAnswer::Sat {
-                witness_results, ..
-            } => {
-                let pos_opt = tie_batch
-                    .iter()
-                    .rposition(|&u| witness_results[week_games[u]] == Outcome::Tie);
-                record_min_witness(
-                    &witness_results,
-                    seen_sat_points,
-                    sat_regions,
-                    saved_witnesses,
-                    map_solver,
-                    map_exhausted,
-                    &mut scratch_gen,
-                    &mut scratch_adapt,
-                );
-                if let Some(pos) = pos_opt {
-                    tie_batch.remove(pos);
-                } else {
+            if seen_sat_points.iter().any(|pt| covers(&cand, pt)) {
+                continue;
+            }
+            // A counterexample that keeps the later games of one found before settles the wider way cheaply.
+            for sw_idx in (0..saved_witnesses.len()).rev().take(6) {
+                later.copy_from(baseline);
+                for g in 0..idx.game_ids.len() {
+                    if later.result[g] == Outcome::Unplayed && !in_week[g] {
+                        later.apply(idx, g, saved_witnesses[sw_idx].results[g], None);
+                    }
+                }
+                if let Some((true, Some(results))) = exact_combinatorial_search_with_ties(
+                    idx, &later, rules, team, target, want_make, false, false, week_games, &cand, 4_096, None,
+                ) && asker.holds(&cand, &results)
+                {
+                    record_sat_point(seen_sat_points, &to_point(&results));
+                    continue 'masks;
+                }
+            }
+            match asker.ask(&cand)? {
+                Answer::Impossible { way: proven, by } => {
+                    note_impossible(known_unsat_cubes, search_proven, &proven, by);
+                    wide = proven;
                     break;
                 }
-            }
-            CegarAnswer::Unknown => break,
-        }
-    }
-
-    // Since `wide[prev]` is already proved UNSAT, `wide[prev | extra_bit]` is UNSAT iff `wide[extra_bit]` is UNSAT!
-    // Test `team`'s own game LAST so `team`'s final record stays 1-bit (`span_t == 0` in McCormick) on all other probes!
-    let mut active_vars: Vec<usize> = (0..wide.len())
-        .filter(|&v| wide[v] != MASK_ANY && allowed_count(wide[v]) == 1)
-        .collect();
-    active_vars.sort_by_key(|&v| {
-        let wg = week_games[v];
-        u8::from(idx.home[wg] == team || idx.away[wg] == team)
-    });
-    let max_bit_unknown = if cegar.ever_used_sov_mip
-        && target == ClinchTarget::TopSeed
-        && post_non_team_open.len() > 32
-    {
-        2
-    } else {
-        4
-    };
-    unknown_streak = 0;
-
-    for v in active_vars {
-        if unknown_streak >= max_bit_unknown {
-            break;
-        }
-        if let Some(dl) = deadline
-            && Instant::now() >= dl
-        {
-            break;
-        }
-        let wg = week_games[v];
-        let can_be_no_tie = idx.home[wg] != team
-            && idx.away[wg] != team
-            && direct_contenders[idx.home[wg]]
-            && direct_contenders[idx.away[wg]];
-        for extra_bit in [MASK_TIE, MASK_HOME, MASK_AWAY] {
-            if (wide[v] & extra_bit) != 0 {
-                continue;
-            }
-            if wide[v] != MASK_TIE && extra_bit != MASK_TIE && !can_be_no_tie {
-                continue;
-            }
-            let cand_mask = wide[v] | extra_bit;
-            if cand_mask == MASK_ANY {
-                continue;
-            }
-            let prev = wide[v];
-            let prev_cube = wide.clone();
-            wide[v] = extra_bit;
-            if is_subsumed_by_unsat(&wide, known_unsat_cubes, 0) {
-                wide[v] = cand_mask;
-                record_known_unsat(known_unsat_cubes, &wide);
-                break;
-            }
-            if blocked_by_sat(&wide, seen_sat_points, sat_regions) {
-                wide[v] = prev;
-                continue;
-            }
-            if let Some(adapted_w) =
-                try_fast_sat_probe(&prev_cube, &wide, saved_witnesses, &mut scratch_adapt)
-            {
-                wide[v] = prev;
-                record_min_witness(
-                    &adapted_w,
-                    seen_sat_points,
-                    sat_regions,
-                    saved_witnesses,
-                    map_solver,
-                    map_exhausted,
-                    &mut scratch_gen,
-                    &mut scratch_adapt,
-                );
-                continue;
-            }
-            let rem = deadline
-                .map(|dl| dl.saturating_duration_since(Instant::now()))
-                .map(|r| r.min(Duration::from_millis(bit_widen_ms)))
-                .or(Some(Duration::from_millis(bit_widen_ms)));
-            match cegar.solve_cube_widen(&wide, rem) {
-                CegarAnswer::Unsat { .. } => {
-                    unknown_streak = 0;
-                    wide[v] = cand_mask;
-                    record_known_unsat(known_unsat_cubes, &wide);
-                    break;
-                }
-                CegarAnswer::Sat {
-                    witness_results, ..
-                } => {
-                    unknown_streak = 0;
-                    wide[v] = prev;
-                    record_min_witness(
-                        &witness_results,
-                        seen_sat_points,
-                        sat_regions,
-                        saved_witnesses,
-                        map_solver,
-                        map_exhausted,
-                        &mut scratch_gen,
-                        &mut scratch_adapt,
-                    );
-                }
-                CegarAnswer::Unknown => {
-                    unknown_streak += 1;
-                    wide[v] = prev;
+                Answer::Possible { results, .. } => {
+                    record_sat_point(seen_sat_points, &to_point(&results));
+                    record_saved_witness(saved_witnesses, idx, baseline, &results);
                 }
             }
         }
     }
-
-    wide
+    Ok(wide)
 }
 
 /// Pushes non-tied conference rivals in `witness_results` away from `team`'s record threshold

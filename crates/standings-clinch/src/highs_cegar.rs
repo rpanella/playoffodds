@@ -2339,8 +2339,10 @@ impl<'a> HighsCegarBackend<'a> {
     /// One turn of the solver loop on `way`: solve, replay the candidate through the seeding code, correct the model
     /// where the candidate fails, and solve again, until a candidate holds, the model has no solution inside the
     /// way, or `allowance` is used up. The allowance is in CP-SAT's deterministic time, summed over every solve of
-    /// the turn; no clock is read. With `presolve` off, an "impossible" is found without CP-SAT's presolve.
-    pub fn turn(&mut self, way: &[u8], allowance: f64, presolve: bool) -> Turn {
+    /// the turn. With `presolve` off, an "impossible" is found without CP-SAT's presolve. A turn that is still
+    /// running at `cut_at` is cut there and is unfinished, like one whose allowance ran out: the clock ends a turn,
+    /// and never decides an answer.
+    pub fn turn(&mut self, way: &[u8], allowance: f64, presolve: bool, cut_at: Option<Instant>) -> Turn {
         for (v, &m) in way.iter().enumerate() {
             // A game with no result allowed, or a game already played with another result than the way allows.
             let played = match self.base.result[self.week_games[v]] {
@@ -2362,14 +2364,15 @@ impl<'a> HighsCegarBackend<'a> {
         let mut trace: Vec<StepDecision> = Vec::new();
         let turn = loop {
             let left = allowance - (self.effort - start);
-            if left <= 0.0 {
+            let seconds = cut_at.map(|at| at.saturating_duration_since(Instant::now()).as_secs_f64());
+            if left <= 0.0 || seconds.is_some_and(|s| s <= 0.0) {
                 break Turn::Unfinished;
             }
             // Without presolve, a game the model has no row about is given a result first: any one will do.
             let pinned = if presolve { Vec::new() } else { self.pin_free_games() };
             let before = self.model.effort_used;
             let result =
-                self.model.solve(SolveLimits { effort: Some(left), seconds: None }, presolve, &mut self.sol_buf);
+                self.model.solve(SolveLimits { effort: Some(left), seconds }, presolve, &mut self.sol_buf);
             self.effort += self.model.effort_used - before + SOLVE_CHARGE;
             for (col, asked) in pinned {
                 self.model.set_temp_col_bounds(col, asked.0, asked.1);

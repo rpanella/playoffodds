@@ -3214,9 +3214,10 @@ pub fn status_first_search_counted(
     week_games: &[usize],
     cube: &[u8],
     node_limit: usize,
+    cut_at: Option<Instant>,
 ) -> (ExactSearchOutcome, SearchWork) {
     let (out, gave_up, _, _, nodes) = status_first_search_run(
-        idx, s, rules, team, target, want_make, false, false, use_conditional, week_games, cube, node_limit, None,
+        idx, s, rules, team, target, want_make, false, false, use_conditional, week_games, cube, node_limit, cut_at,
         DEFAULT_REFINE_DEPTH, false,
     );
     (out, SearchWork { nodes, gave_up })

@@ -203,6 +203,77 @@ fn the_row_test_flags_a_wrong_row() {
     assert!(report.excluded > 0 && report.failed(), "a row that excludes real counterexamples is reported");
 }
 
+/// A way is carried from an earlier run only if this engine's method proved it. The stored false list of 2023 week
+/// 15 comes back as the output of an earlier run, once under the method of the engine that made it and once under
+/// today's: the first is refused, and its way, which has a counterexample, is in no list.
+#[test]
+fn an_earlier_output_of_another_method_is_not_carried() {
+    let input = read_input(&input_path("2023w15").unwrap()).unwrap();
+    let stored = false_lists().into_iter().find(|f| f["week"] == "2023w15" && f["list"]["team"] == "nfl-lac").unwrap();
+    // The stored conditions name a game and its results; an output also says them from a club's side.
+    let mut list = stored["list"].clone();
+    for way in list["alternatives"].as_array_mut().unwrap() {
+        for condition in way.as_array_mut().unwrap() {
+            let game = input.games.iter().find(|g| g.id == condition["game"].as_str().unwrap()).unwrap();
+            condition["team"] = json!(game.home);
+            condition["result"] = json!(match mask(&condition["results"]) {
+                1 => "win",
+                2 => "loss",
+                4 => "tie",
+                5 => "win_or_tie",
+                6 => "loss_or_tie",
+                _ => "win_or_loss",
+            });
+        }
+    }
+    let run = |method: &str| {
+        let earlier = json!({
+            "id": "earlier",
+            "input": serde_json::to_value(&input).unwrap(),
+            "output": {
+                "schema": "scenarios-output/1",
+                "engine_version": standings_core::STANDINGS_VERSION,
+                "rules_id": "nfl@2020",
+                "method": method,
+                "league": input.league,
+                "season": input.season,
+                "as_of": input.as_of,
+                "week": 15,
+                "games": stored["games"],
+                "scenarios": [list],
+            },
+        });
+        // No time for a question: a list is written with what it was given.
+        let out = compute_scenarios(
+            &input,
+            &ScenarioOptions {
+                statuses: Some(Vec::new()),
+                teams: Some(vec!["nfl-lac".to_string()]),
+                earlier: Some(vec![serde_json::from_value(earlier).unwrap()]),
+                question_time_limit: Some(Duration::ZERO),
+                total_time_limit: Some(Duration::from_secs(30)),
+                started_at: Some(Instant::now()),
+                workers: 1,
+                ..ScenarioOptions::default()
+            },
+        )
+        .unwrap();
+        let report = out.earlier.clone().unwrap().remove(0);
+        let ways = out
+            .scenarios
+            .iter()
+            .find(|l| l.target == ClinchTarget::Playoffs && l.outcome == standings_clinch::ScenarioOutcome::Eliminate)
+            .map_or(0, |l| l.alternatives.len());
+        (report, ways)
+    };
+    let (report, ways) = run("exact-scenarios@2");
+    assert!(!report.used && report.reason.as_deref().is_some_and(|r| r.contains("another engine")), "{report:?}");
+    assert_eq!(ways, 0, "a way of the earlier engine is in the list");
+    // The same output under today's method is taken, which is what the refusal above rests on.
+    let (report, ways) = run(standings_clinch::SCENARIO_METHOD);
+    assert!(report.used && ways > 0, "{report:?}, {ways} ways");
+}
+
 /// The quick end of the gate's `weeks` command: two late weeks whose lists the engine finishes in a second.
 #[test]
 fn the_engine_matches_the_reference_on_two_late_weeks() {
