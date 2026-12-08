@@ -68,7 +68,7 @@ fn the_checker_flags_each_false_list() {
     for doc in false_lists() {
         let season = load_season(doc["week"].as_str().unwrap()).unwrap();
         let output = json!({ "games": doc["games"], "scenarios": [doc["list"]] });
-        let opts = CheckOptions { max_ways: 0, max_probes: 0, seed: 1, team: None };
+        let opts = CheckOptions { max_ways: 0, max_probes: 0, seed: 1, team: None, every_pair: true };
         let report = check_output(&season, &output, &opts).unwrap();
         assert_eq!(report.false_lists, 1, "{} {}", doc["week"], doc["list"]["team"]);
         assert!(report.failed());
@@ -86,7 +86,7 @@ fn the_checker_passes_a_true_way() {
         "team": "nfl-lv", "target": "playoffs", "outcome": "eliminate", "complete": false,
         "alternatives": [[{ "game": season.idx.game_ids[own], "results": [loss] }]],
     }] });
-    let opts = CheckOptions { max_ways: 0, max_probes: 0, seed: 1, team: None };
+    let opts = CheckOptions { max_ways: 0, max_probes: 0, seed: 1, team: None, every_pair: true };
     let report = check_output(&season, &output, &opts).unwrap();
     assert_eq!((report.ways_checked, report.false_ways), (1, 0));
 }
@@ -399,7 +399,7 @@ fn ways_carried_past_a_played_game_give_the_same_lists() {
         let (ways_a, ways_b) = (cubes(a), cubes(b));
         assert!(all_inside(&ways_a, &ways_b) && all_inside(&ways_b, &ways_a), "{} {:?} {:?}", a.team, a.target, a.outcome);
     }
-    let checked = check_output(&season, &serde_json::to_value(&carried).unwrap(), &CheckOptions { max_ways: 0, max_probes: 0, seed: 1, team: None })
+    let checked = check_output(&season, &serde_json::to_value(&carried).unwrap(), &CheckOptions { max_ways: 0, max_probes: 0, seed: 1, team: None, every_pair: true })
         .unwrap();
     assert!(checked.lists > 0 && !checked.failed(), "{:?}", checked.findings);
 }
@@ -529,4 +529,57 @@ fn a_condition_that_counts_wins_is_not_read() {
         assert!(serde_json::from_value::<Scenario>(list(&marked)).is_err(), "a list's condition with `{field}`");
         assert!(serde_json::from_value::<ReproveClaim>(claim(&marked)).is_err(), "a claim's condition with `{field}`");
     }
+}
+
+/// A complete list of this engine is every way that cannot be widened, and the checker says so where it is not: two
+/// ways that differ in one game merge into a third, and a list without it is not the full set. A list of another
+/// engine is not held to that: the reference lists are trimmed.
+#[test]
+fn the_checker_flags_a_complete_list_that_is_not_the_full_set() {
+    let season = load_season("2023w16").unwrap();
+    let games: Vec<&str> = season.week.iter().map(|&g| season.idx.game_ids[g].as_str()).collect();
+    let list = |ways: Value| json!({ "team": "nfl-lv", "target": "playoffs", "outcome": "eliminate", "complete": true, "alternatives": ways });
+    // A condition as the engine writes it: the results of the game, and the same from the home club's side.
+    let condition = |game: usize, results: &[&str]| {
+        let said = match results {
+            ["home"] => "win",
+            ["away"] => "loss",
+            ["home", "away"] => "win_or_loss",
+            _ => panic!("a wording for {results:?}"),
+        };
+        json!({ "game": games[game], "results": results, "team": season.idx.team_ids[season.idx.home[season.week[game]]], "result": said })
+    };
+    // "The first game is a home win", "it is an away win and the second a home win": with a home win in the second
+    // game the first may go either way, and that way is missing.
+    let trimmed = json!([[condition(0, &["home"])], [condition(0, &["away"]), condition(1, &["home"])]]);
+    let full = json!([
+        [condition(0, &["home"])],
+        [condition(0, &["home", "away"]), condition(1, &["home"])],
+    ]);
+    let opts = CheckOptions { max_ways: 0, max_probes: 1, seed: 1, team: None, every_pair: true };
+    let check = |method: Option<&str>, ways: &Value| {
+        let mut output = json!({ "games": games, "scenarios": [list(ways.clone())] });
+        if let Some(method) = method {
+            output["method"] = json!(method);
+        }
+        check_output(&season, &output, &opts).unwrap()
+    };
+    let report = check(Some(standings_clinch::SCENARIO_METHOD), &trimmed);
+    assert_eq!(report.badly_written, 1);
+    assert!(report.failed() && report.findings.iter().any(|f| f.starts_with("NOT FULL")), "{:?}", report.findings);
+    assert_eq!(check(Some(standings_clinch::SCENARIO_METHOD), &full).badly_written, 0);
+    assert_eq!(check(None, &trimmed).badly_written, 0);
+    assert_eq!(check(Some("exact-scenarios@2"), &trimmed).badly_written, 0);
+
+    // The same for a condition whose wording does not say what its results say, and for one that is not a plain
+    // condition, even where it stands for the same results as a plain one would.
+    let mut misworded = full.clone();
+    misworded[0][0]["result"] = json!("loss");
+    let report = check(Some(standings_clinch::SCENARIO_METHOD), &misworded);
+    assert!(report.badly_written == 1 && report.findings.iter().any(|f| f.starts_with("WORDING")), "{:?}", report.findings);
+    let mut grouped = full.clone();
+    grouped[0][0] = json!({ "kind": "at_least", "min_half_wins": 2, "games": [full[0][0].clone()] });
+    let report = check(Some(standings_clinch::SCENARIO_METHOD), &grouped);
+    assert!(report.badly_written == 1 && report.findings.iter().any(|f| f.starts_with("GROUPED")), "{:?}", report.findings);
+    assert_eq!(check(Some("exact-scenarios@2"), &grouped).badly_written, 0);
 }

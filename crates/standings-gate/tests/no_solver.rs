@@ -49,7 +49,7 @@ fn without_the_solver_the_engine_claims_nothing_false() {
         let scenarios = compute_scenarios(&input, &options).unwrap();
         assert!(scenarios.faults.is_empty(), "{name}: {:?}", scenarios.faults);
         let output = serde_json::to_value(scenarios).unwrap();
-        let report = check_output(&season, &output, &CheckOptions { max_ways: 0, max_probes: 0, seed: 1, team: None }).unwrap();
+        let report = check_output(&season, &output, &CheckOptions { max_ways: 0, max_probes: 0, seed: 1, team: None, every_pair: true }).unwrap();
         assert!(report.lists > 0 && !report.failed(), "{name}: {:?}", report.findings);
     }
 }

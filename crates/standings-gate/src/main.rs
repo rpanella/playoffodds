@@ -1,7 +1,7 @@
 //! gate rows [--samples N] [--seed N] [--learned] [--team ID] [--jobs N] [--fails FILE] [--keep-per-list N --counterexamples FILE] <what>...
 //! gate ask [--samples N] [--seed N] [--team ID] [--rounds N] [--less-used-first] [--jobs N] [--fails FILE] <what>...
-//! gate check [--ways N] [--probes N] [--full] [--seed N] [--team ID] [--findings FILE] <season> <scenarios-output.json>
-//! gate weeks [--total-ms N] [--workers N] [--jobs N] [--from DIR] [--keep DIR] [--check] [--ways N] [--probes N] <week>...
+//! gate check [--ways N] [--probes N] [--full] [--every-pair] [--seed N] [--team ID] [--findings FILE] <season> <scenarios-output.json>
+//! gate weeks [--total-ms N] [--workers N] [--jobs N] [--from DIR] [--keep DIR] [--check] [--every-pair] [--ways N] [--probes N] <week>...
 //!
 //! gate quick | full [--jobs N] [--workers N] [--total-ms N] [--keep DIR]
 //!
@@ -12,8 +12,10 @@
 //! (random small seasons by seed, each also known as `random-<seed>`), or a path to an input file; `<season>` is one
 //! such name or path. `input` prints a season's input file, which is how a random season that showed a fault is
 //! stored. `check` looks at 200 ways and 300 outside
-//! results of each list unless told otherwise; `--full` looks at everything. A command ends with a failure status
-//! when its check finds anything.
+//! results of each list unless told otherwise; `--full` looks at everything. A complete list is also checked for
+//! being the full set of its ways, on as many pairs of ways as the engine looks at in a run; `--every-pair` (which
+//! `--full` and the full tier include) looks at every pair, which takes hours on the largest lists. A command ends
+//! with a failure status when its check finds anything.
 //!
 //! `weeks` runs the engine (the `standings` binary beside this one) on benchmark weeks, as the site would, and
 //! compares its statuses and lists with the expected data; `--check` also puts each output through the checker.
@@ -71,7 +73,7 @@ const VALUE_FLAGS: [&str; 15] = [
     "--samples", "--seed", "--team", "--jobs", "--fails", "--ways", "--probes", "--findings", "--total-ms", "--workers", "--from", "--keep",
     "--keep-per-list", "--counterexamples", "--rounds",
 ];
-const PLAIN_FLAGS: [&str; 4] = ["--learned", "--full", "--check", "--less-used-first"];
+const PLAIN_FLAGS: [&str; 5] = ["--learned", "--full", "--check", "--less-used-first", "--every-pair"];
 
 fn parse(args: &[String]) -> Result<Args, String> {
     let (mut flags, mut rest) = (Vec::new(), Vec::new());
@@ -316,11 +318,12 @@ fn check(args: &Args) -> Result<bool, String> {
         max_probes: if full { 0 } else { args.number("--probes", 300) as usize },
         seed: args.number("--seed", 1),
         team: args.value("--team").map(str::to_string),
+        every_pair: full || args.has("--every-pair"),
     };
     let started = Instant::now();
     let r = check_output(&season, &doc, &opts)?;
     println!(
-        "check {}: lists {} (complete {}) ways {} (looked at {}) FALSE lists {} ways {} | outside results {} suspect lists {} ({:.0} s)",
+        "check {}: lists {} (complete {}) ways {} (looked at {}) FALSE lists {} ways {} | outside results {} suspect lists {} | badly written {} ({:.0} s)",
         season.name,
         r.lists,
         r.complete_lists,
@@ -330,6 +333,7 @@ fn check(args: &Args) -> Result<bool, String> {
         r.false_ways,
         r.probes,
         r.suspect_lists,
+        r.badly_written,
         started.elapsed().as_secs_f64()
     );
     match args.value("--findings") {
@@ -369,6 +373,7 @@ struct WeekResult {
     report: ListReport,
     false_ways: usize,
     suspects: usize,
+    badly_written: usize,
     findings: Vec<String>,
     scenarios_ms: u64,
     incomplete: usize,
@@ -412,19 +417,20 @@ fn one_week(name: &str, args: &Args) -> Result<WeekResult, String> {
             report.mismatches.push(format!("{name}: the engine reports a fault in {kind}: {}", fault.as_str().unwrap_or("?")));
         }
     }
-    let (mut false_ways, mut suspects, mut findings) = (0, 0, Vec::new());
+    let (mut false_ways, mut suspects, mut badly_written, mut findings) = (0, 0, 0, Vec::new());
     if args.has("--check") {
         let opts = CheckOptions {
             max_ways: args.number("--ways", 200) as usize,
             max_probes: args.number("--probes", 300) as usize,
             seed: args.number("--seed", 1),
             team: None,
+            every_pair: args.has("--every-pair"),
         };
         let r = check_output(&season, &scenarios, &opts)?;
-        (false_ways, suspects, findings) = (r.false_ways, r.suspects, r.findings);
+        (false_ways, suspects, badly_written, findings) = (r.false_ways, r.suspects, r.badly_written, r.findings);
     }
     let incomplete = scenarios["scenarios"].as_array().map_or(0, |l| l.iter().filter(|s| s["complete"] == false).count());
-    Ok(WeekResult { report, false_ways, suspects, findings, scenarios_ms: scenarios["runtime_ms"].as_u64().unwrap_or(0), incomplete })
+    Ok(WeekResult { report, false_ways, suspects, badly_written, findings, scenarios_ms: scenarios["runtime_ms"].as_u64().unwrap_or(0), incomplete })
 }
 
 fn weeks(args: &Args) -> Result<bool, String> {
@@ -451,12 +457,12 @@ fn weeks(args: &Args) -> Result<bool, String> {
     });
     let mut done = done.into_inner().unwrap();
     done.sort_by_key(|(i, _)| *i);
-    let (mut total, mut false_ways, mut suspects, mut incomplete) = (ListReport::default(), 0, 0, 0);
+    let (mut total, mut false_ways, mut suspects, mut badly_written, mut incomplete) = (ListReport::default(), 0, 0, 0, 0);
     for (i, result) in done {
         let w = result?;
         let r = &w.report;
         println!(
-            "weeks {}: lists {} equal {} engine-unfinished {} reference-unfinished {} both-unfinished {} | statuses {} destiny-unanswered {} | mismatches {} | false ways {} suspects {} | {:.0} s",
+            "weeks {}: lists {} equal {} engine-unfinished {} reference-unfinished {} both-unfinished {} | statuses {} destiny-unanswered {} | mismatches {} | false ways {} suspects {} badly written {} | {:.0} s",
             names[i],
             r.lists,
             r.equal,
@@ -468,6 +474,7 @@ fn weeks(args: &Args) -> Result<bool, String> {
             r.mismatches.len(),
             w.false_ways,
             w.suspects,
+            w.badly_written,
             w.scenarios_ms as f64 / 1000.0
         );
         for line in r.mismatches.iter().chain(&w.findings).take(12) {
@@ -483,10 +490,11 @@ fn weeks(args: &Args) -> Result<bool, String> {
         total.mismatches.extend(r.mismatches.iter().cloned());
         false_ways += w.false_ways;
         suspects += w.suspects;
+        badly_written += w.badly_written;
         incomplete += w.incomplete;
     }
     println!(
-        "weeks TOTAL: lists {} equal {} engine-unfinished {} reference-unfinished {} both-unfinished {} (engine lists not complete: {}) | statuses {} destiny-unanswered {} | mismatches {} | false ways {} suspects {}",
+        "weeks TOTAL: lists {} equal {} engine-unfinished {} reference-unfinished {} both-unfinished {} (engine lists not complete: {}) | statuses {} destiny-unanswered {} | mismatches {} | false ways {} suspects {} badly written {}",
         total.lists,
         total.equal,
         total.engine_partial,
@@ -497,9 +505,10 @@ fn weeks(args: &Args) -> Result<bool, String> {
         total.destiny_unanswered,
         total.mismatches.len(),
         false_ways,
-        suspects
+        suspects,
+        badly_written
     );
-    Ok(!total.failed() && false_ways + suspects == 0)
+    Ok(!total.failed() && false_ways + suspects + badly_written == 0)
 }
 
 /// A tier of the gate: the row test, the question check, then the weeks with the checker. Each runs even when one
@@ -536,6 +545,9 @@ fn tier(full: bool, args: &Args) -> Result<bool, String> {
     let rows_ok = weeks_rows && small_rows && small_asks && weeks_asks;
     let mut week_flags = pass(&["--jobs", "--workers", "--total-ms", "--keep"]);
     week_flags.push("--check".to_string());
+    if full {
+        week_flags.push("--every-pair".to_string());
+    }
     let weeks_ok = weeks(&Args { flags: week_flags, rest: what(if full { &["weeks"] } else { &["quick"] }) })?;
     Ok(rows_ok && weeks_ok)
 }

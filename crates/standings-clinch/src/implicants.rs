@@ -1,8 +1,10 @@
-//! Fast prime-implicant merging and irredundant cover over 3-outcome game cubes.
-//! Each game mask uses bit 0 = HomeWin (1), bit 1 = AwayWin (2), bit 2 = Tie (4), ANY = 7.
+//! Ways as sets of results, and the merge of a list's kept ways into every way that cannot be widened.
+//!
+//! A way gives each game of the week a mask of the results it allows: bit 0 = home win (1), bit 1 = away win (2),
+//! bit 2 = tie (4), any result = 7. The merge is a set operation on such ways and has no limit of steps or time: a
+//! list is merged only when it is complete (`fullset.rs` checks what comes out).
 
 use std::collections::HashSet;
-use std::time::Instant;
 
 pub const MASK_HOME: u8 = 1;
 pub const MASK_AWAY: u8 = 2;
@@ -77,15 +79,10 @@ fn consensus(a: &[u8], b: &[u8], v: usize) -> Option<Cube> {
     Some(r)
 }
 
-fn by_consensus(cubes: &[Cube], deadline: Option<Instant>) -> Option<Vec<Cube>> {
+fn by_consensus(cubes: &[Cube]) -> Vec<Cube> {
     let mut queue: Vec<Cube> = cubes.to_vec();
     let mut list: Vec<Cube> = Vec::new();
-    let mut ticks = 0usize;
     while let Some(c) = queue.pop() {
-        ticks += 1;
-        if (ticks & 63) == 0 && deadline.is_some_and(|dl| Instant::now() >= dl) {
-            return None;
-        }
         if list.iter().any(|x| covers(x, &c)) {
             continue;
         }
@@ -106,10 +103,10 @@ fn by_consensus(cubes: &[Cube], deadline: Option<Instant>) -> Option<Vec<Cube>> 
         }
         list.push(c);
     }
-    Some(list)
+    list
 }
 
-fn intersect(a: &[Cube], b: &[Cube], deadline: Option<Instant>) -> Option<Vec<Cube>> {
+fn intersect(a: &[Cube], b: &[Cube]) -> Vec<Cube> {
     let mut seen: HashSet<Cube> = HashSet::new();
     let mut parts: Vec<Cube> = Vec::new();
     let mut push = |c: Cube| {
@@ -118,10 +115,7 @@ fn intersect(a: &[Cube], b: &[Cube], deadline: Option<Instant>) -> Option<Vec<Cu
         }
     };
 
-    for (ix, x) in a.iter().enumerate() {
-        if (ix & 31) == 0 && deadline.is_some_and(|dl| Instant::now() >= dl) {
-            return None;
-        }
+    for x in a {
         if b.iter().any(|y| covers(y, x)) {
             push(x.clone());
             continue;
@@ -145,19 +139,19 @@ fn intersect(a: &[Cube], b: &[Cube], deadline: Option<Instant>) -> Option<Vec<Cu
             }
         }
     }
-    Some(absorb(&parts))
+    absorb(&parts)
 }
 
-fn prime_implicants_inner(cubes: &[Cube], deadline: Option<Instant>) -> Option<Vec<Cube>> {
-    if deadline.is_some_and(|dl| Instant::now() >= dl) {
-        return None;
-    }
+/// Every way that lies inside the union of `cubes` and cannot be widened there: the full set of section 5 of the
+/// plan. By splitting on one game: the ways for each of its results, and for two or three of its results the ways
+/// common to those of each.
+pub fn prime_implicants(cubes: &[Cube]) -> Vec<Cube> {
     let clean = absorb(cubes);
     if clean.len() <= 1 {
-        return Some(clean);
+        return clean;
     }
     if clean.len() <= 20 {
-        return by_consensus(&clean, deadline);
+        return by_consensus(&clean);
     }
 
     let w = clean[0].len();
@@ -188,7 +182,7 @@ fn prime_implicants_inner(cubes: &[Cube], deadline: Option<Instant>) -> Option<V
         }
     }
     if !found_any {
-        return Some(clean);
+        return clean;
     }
 
     let part = |bit: u8| -> Vec<Cube> {
@@ -203,14 +197,14 @@ fn prime_implicants_inner(cubes: &[Cube], deadline: Option<Instant>) -> Option<V
             .collect()
     };
 
-    let p1 = prime_implicants_inner(&part(MASK_HOME), deadline)?;
-    let p2 = prime_implicants_inner(&part(MASK_AWAY), deadline)?;
-    let p4 = prime_implicants_inner(&part(MASK_TIE), deadline)?;
+    let p1 = prime_implicants(&part(MASK_HOME));
+    let p2 = prime_implicants(&part(MASK_AWAY));
+    let p4 = prime_implicants(&part(MASK_TIE));
 
-    let p3 = intersect(&p1, &p2, deadline)?;
-    let p5 = intersect(&p1, &p4, deadline)?;
-    let p6 = intersect(&p2, &p4, deadline)?;
-    let p7 = intersect(&p3, &p4, deadline)?;
+    let p3 = intersect(&p1, &p2);
+    let p5 = intersect(&p1, &p4);
+    let p6 = intersect(&p2, &p4);
+    let p7 = intersect(&p3, &p4);
 
     let get_primes = |mask: u8| -> &[Cube] {
         match mask {
@@ -252,100 +246,5 @@ fn prime_implicants_inner(cubes: &[Cube], deadline: Option<Instant>) -> Option<V
             }
         }
     }
-    Some(out)
-}
-
-/// Exact prime implicants via Shannon cofactor expansion, bounded by `deadline`.
-/// Returns `(cubes, completed)`. If `deadline` expires, falls back to `absorb(cubes)` with `completed = false`.
-pub fn prime_implicants_bounded(cubes: &[Cube], deadline: Option<Instant>) -> (Vec<Cube>, bool) {
-    match prime_implicants_inner(cubes, deadline) {
-        Some(primes) => (primes, true),
-        None => (absorb(cubes), false),
-    }
-}
-
-pub fn prime_implicants(cubes: &[Cube]) -> Vec<Cube> {
-    prime_implicants_bounded(cubes, None).0
-}
-
-fn covered_by(c: &[u8], cubes: &[&Cube], steps: &mut i64, deadline: Option<Instant>) -> bool {
-    let meeting: Vec<&Cube> = cubes.iter().copied().filter(|x| meets(x, c)).collect();
-    if meeting.is_empty() {
-        return false;
-    }
-    if meeting.iter().any(|x| covers(x, c)) {
-        return true;
-    }
-    *steps -= 1;
-    if *steps < 0 {
-        return false;
-    }
-    if (*steps & 255) == 0 && deadline.is_some_and(|dl| Instant::now() >= dl) {
-        *steps = -1;
-        return false;
-    }
-    let x = meeting[0];
-    let mut v = 0usize;
-    while (c[v] & !x[v]) == 0 {
-        v += 1;
-    }
-    for bit in [MASK_HOME, MASK_AWAY, MASK_TIE] {
-        if (c[v] & bit) == 0 {
-            continue;
-        }
-        let mut part = c.to_vec();
-        part[v] = bit;
-        if !covered_by(&part, &meeting, steps, deadline) {
-            return false;
-        }
-    }
-    true
-}
-
-pub fn irredundant_bounded(
-    cubes: Vec<Cube>,
-    max_steps: i64,
-    deadline: Option<Instant>,
-) -> Vec<Cube> {
-    if cubes.len() <= 1 {
-        return cubes;
-    }
-    let combos = |c: &Cube| -> u128 { c.iter().map(|&m| u128::from(allowed_count(m))).product() };
-    let mut indices: Vec<usize> = (0..cubes.len()).collect();
-    indices.sort_by(|&ia, &ib| {
-        let a = &cubes[ia];
-        let b = &cubes[ib];
-        games_set(b)
-            .cmp(&games_set(a))
-            .then_with(|| combos(a).cmp(&combos(b)))
-            .then_with(|| a.cmp(b))
-    });
-
-    let mut alive = vec![true; cubes.len()];
-    let mut steps = max_steps;
-    for &idx in &indices {
-        if steps < 0 || deadline.is_some_and(|dl| Instant::now() >= dl) {
-            break;
-        }
-        let rest: Vec<&Cube> = indices
-            .iter()
-            .copied()
-            .filter(|&j| j != idx && alive[j])
-            .map(|j| &cubes[j])
-            .collect();
-        if covered_by(&cubes[idx], &rest, &mut steps, deadline) {
-            alive[idx] = false;
-        }
-    }
-
-    cubes
-        .into_iter()
-        .enumerate()
-        .filter(|&(i, _)| alive[i])
-        .map(|(_, c)| c)
-        .collect()
-}
-
-pub fn irredundant(cubes: Vec<Cube>, max_steps: i64) -> Vec<Cube> {
-    irredundant_bounded(cubes, max_steps, None)
+    out
 }

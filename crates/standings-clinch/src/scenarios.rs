@@ -26,11 +26,11 @@ use standings_core::{
 };
 
 use crate::ask::{Answer, AskOptions, Asker, Method, Mode, Proof, Stop};
-use crate::earlier::{EarlierReport, EarlierScenarios, earlier_ways};
+use crate::earlier::{EarlierReport, EarlierScenarios, earlier_ways, results_to_mask};
+use crate::fullset::{PAIRS_IN_A_RUN, check_written};
 use crate::cpsat::solver_available;
 use crate::implicants::{
-    Cube, MASK_ANY, MASK_AWAY, MASK_HOME, MASK_TIE, allowed_count, covers, games_set,
-    irredundant_bounded, prime_implicants_bounded,
+    Cube, MASK_ANY, MASK_AWAY, MASK_HOME, MASK_TIE, absorb, allowed_count, covers, games_set, prime_implicants,
 };
 use crate::points_bnb::{
     cube_out_of_reach_on_points, exact_combinatorial_search_with_ties,
@@ -1294,17 +1294,10 @@ fn solve_scenario_list(
         given.extend(earlier_carried.iter().cloned());
         let given_by_solver =
             (inherited_by_solver && !inherited_kept.is_empty()) || (earlier_by_solver && !earlier_carried.is_empty());
-        let (final_cubes, alternatives, _) = finalize_alternatives(
-            idx,
-            baseline,
-            week_games,
-            team,
-            target,
-            own_game_pos,
-            given,
-            false,
-            run_deadline,
-        );
+        let (kept, alternatives, fault) = match write_list(idx, baseline, week_games, team, target, own_game_pos, &given, false) {
+            Ok((kept, alternatives)) => (kept, alternatives, None),
+            Err(why) => (Vec::new(), Vec::new(), Some(why)),
+        };
         return ListSolveResult {
             scenario: Scenario {
                 team: idx.team_ids[team].clone(),
@@ -1317,9 +1310,9 @@ fn solve_scenario_list(
                 earlier_ways: earlier_ways_opt,
                 by_solver: given_by_solver && !alternatives.is_empty(),
                 alternatives,
-                fault: None,
+                fault,
             },
-            raw_kept: final_cubes,
+            raw_kept: kept,
             used_solver: given_by_solver,
         };
     }
@@ -2419,31 +2412,19 @@ fn solve_scenario_list(
     }
     }
 
-    // Every kept way was proven as it stands when it was kept, so the merge has only proven ways before it.
-    let merge_deadline = clock.proofs_stop;
-    let pre_merged_cubes = if kept_cubes.is_empty() || fault.is_some() {
-        Vec::new()
+    // Every kept way was proven as it stands when it was kept, so only proven ways are written, merged or not.
+    let (kept, alternatives) = if fault.is_some() {
+        (Vec::new(), Vec::new())
     } else {
-        let (primes, pi_ok) = prime_implicants_bounded(&kept_cubes, merge_deadline);
-        if !pi_ok {
-            complete = false;
+        match write_list(idx, baseline, week_games, team, target, own_game_pos, &kept_cubes, complete) {
+            Ok(written) => written,
+            Err(why) => {
+                fault = Some(why);
+                complete = false;
+                (Vec::new(), Vec::new())
+            }
         }
-        irredundant_bounded(primes, 200_000, merge_deadline)
     };
-    let (final_cubes, alternatives, fin_ok) = finalize_alternatives(
-        idx,
-        baseline,
-        week_games,
-        team,
-        target,
-        own_game_pos,
-        pre_merged_cubes,
-        true,
-        merge_deadline,
-    );
-    if !fin_ok {
-        complete = false;
-    }
 
     let used_solver = any_kept_by_solver
         || (inherited_by_solver && !inherited_kept.is_empty())
@@ -2463,36 +2444,34 @@ fn solve_scenario_list(
             alternatives,
             fault,
         },
-        raw_kept: final_cubes,
+        raw_kept: kept,
         used_solver,
     }
 }
 
+/// What a list writes. A complete list is merged into every way that is impossible and cannot be widened, without a
+/// limit of steps or time. A list that was stopped is written as the ways it holds, unmerged: each of them is
+/// proven, and a merge has no place on the way out of a stopped run. In both cases a way that lies inside another
+/// kept way is left out, the ways are written in a fixed order, and the conditions as they were written are read
+/// back and checked against the kept ways (`fullset::check_written`). A list that fails the check is a fault.
+///
+/// The answer is the kept ways (which are what the list lends) and the conditions of the written ways.
 #[allow(clippy::too_many_arguments)]
-fn finalize_alternatives(
+fn write_list(
     idx: &SeasonIndex,
     baseline: &SeasonState,
     week_games: &[usize],
     team: usize,
     target: ClinchTarget,
     own_game_pos: Option<usize>,
-    kept_cubes: Vec<Cube>,
-    already_reduced: bool,
-    deadline: Option<Instant>,
-) -> (Vec<Cube>, Vec<Vec<GameCondition>>, bool) {
-    let mut all_ok = true;
-    let mut final_cubes = if kept_cubes.is_empty() || already_reduced {
-        kept_cubes
-    } else {
-        let (primes, pi_ok) = prime_implicants_bounded(&kept_cubes, deadline);
-        if !pi_ok {
-            all_ok = false;
-        }
-        irredundant_bounded(primes, 200_000, deadline)
-    };
+    kept_cubes: &[Cube],
+    complete: bool,
+) -> Result<(Vec<Cube>, Vec<Vec<GameCondition>>), String> {
+    let kept = absorb(kept_cubes);
+    let mut written = if complete { prime_implicants(&kept) } else { kept.clone() };
 
-    // Sort standard cubes: fewest conditions first, team's own game first
-    final_cubes.sort_by(|a, b| {
+    // The fewest conditions first, and among those the ways that name the team's own game.
+    written.sort_by(|a, b| {
         games_set(a)
             .cmp(&games_set(b))
             .then_with(|| {
@@ -2506,12 +2485,63 @@ fn finalize_alternatives(
             })
             .then_with(|| a.cmp(b))
     });
+    let alternatives: Vec<Vec<GameCondition>> =
+        written.iter().map(|c| render_cube_conditions(idx, baseline, week_games, c, team, target, own_game_pos)).collect();
 
-    // The ways as conditions, in the order of the ways: the fewest conditions first.
-    let alternatives =
-        final_cubes.iter().map(|c| render_cube_conditions(idx, baseline, week_games, c, team, target, own_game_pos)).collect();
+    // The check is against the ways as the list holds them, before any is left out.
+    let read_back = ways_of_conditions(idx, week_games, &alternatives)?;
+    check_written(&read_back, kept_cubes, complete, PAIRS_IN_A_RUN)
+        .map_err(|why| format!("the ways as they were written are not the ways the list holds: {why}"))?;
+    Ok((kept, alternatives))
+}
 
-    (final_cubes, alternatives, all_ok)
+/// The ways that written conditions stand for: for each game of the week the results a way allows. A condition
+/// says its results twice, as results of the game and as a result of one of its clubs, and the two have to agree.
+fn ways_of_conditions(idx: &SeasonIndex, week_games: &[usize], alternatives: &[Vec<GameCondition>]) -> Result<Vec<Cube>, String> {
+    alternatives
+        .iter()
+        .map(|conditions| {
+            let mut way: Cube = vec![MASK_ANY; week_games.len()];
+            for condition in conditions {
+                let v = idx
+                    .game_index
+                    .get(&condition.game)
+                    .and_then(|g| week_games.iter().position(|wg| wg == g))
+                    .ok_or_else(|| format!("a condition names {}, which is no game of the week", condition.game))?;
+                if !wording_fits(idx, condition) {
+                    return Err(format!(
+                        "a condition gives {} the results {:?} and says {} {:?}",
+                        condition.game, condition.results, condition.team, condition.result
+                    ));
+                }
+                way[v] &= results_to_mask(&condition.results);
+            }
+            Ok(way)
+        })
+        .collect()
+}
+
+/// Whether the wording of a condition (a club and its result) says what the condition's results of the game say.
+pub fn wording_fits(idx: &SeasonIndex, condition: &GameCondition) -> bool {
+    let Some(&g) = idx.game_index.get(&condition.game) else {
+        return false;
+    };
+    let (win, loss) = if idx.team_ids[idx.home[g]] == condition.team {
+        (MASK_HOME, MASK_AWAY)
+    } else if idx.team_ids[idx.away[g]] == condition.team {
+        (MASK_AWAY, MASK_HOME)
+    } else {
+        return false;
+    };
+    let said = match condition.result {
+        TeamResult::Win => win,
+        TeamResult::Loss => loss,
+        TeamResult::Tie => MASK_TIE,
+        TeamResult::WinOrTie => win | MASK_TIE,
+        TeamResult::LossOrTie => loss | MASK_TIE,
+        TeamResult::WinOrLoss => win | loss,
+    };
+    said == results_to_mask(&condition.results)
 }
 
 #[inline]
@@ -6896,6 +6926,64 @@ fn render_cube_conditions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A complete list is written as every way that cannot be widened, a list that was stopped as the ways it
+    /// holds. Three kept ways over two games: "home", "away", and "a tie with a home win in the second game" merge
+    /// into "home or away" and "a home win in the second game".
+    #[test]
+    fn a_complete_list_is_merged_and_a_stopped_one_is_not() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../standings-gate/data/seasons/wildcard-three-clubs-sweep.input.json");
+        let input: StandingsInput = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let rules = select_rules(&input.league, input.season).unwrap();
+        let (idx, baseline) = prepare_season(&input, Some(rules.conferences)).unwrap();
+        let (_, week_games, _) = select_this_week(&idx, &baseline).unwrap();
+        let w = week_games.len();
+        assert!(w >= 2, "the season has two games in its week");
+        let way = |first: u8, second: u8| -> Cube {
+            let mut way = vec![MASK_ANY; w];
+            way[0] = first;
+            way[1] = second;
+            way
+        };
+        // The third way is given twice over: as it is, and as a part of itself, which is left out.
+        let kept = vec![
+            way(MASK_HOME, MASK_ANY),
+            way(MASK_AWAY, MASK_ANY),
+            way(MASK_TIE, MASK_HOME),
+            way(MASK_TIE, MASK_HOME),
+        ];
+        let written = |complete: bool| -> (Vec<Cube>, Vec<Cube>) {
+            let (held, alternatives) = write_list(&idx, &baseline, &week_games, 0, ClinchTarget::Playoffs, None, &kept, complete).unwrap();
+            let mut ways = ways_of_conditions(&idx, &week_games, &alternatives).unwrap();
+            ways.sort();
+            (held, ways)
+        };
+        let sorted = |mut ways: Vec<Cube>| {
+            ways.sort();
+            ways
+        };
+
+        let (held, ways) = written(true);
+        assert_eq!(ways, sorted(vec![way(MASK_HOME | MASK_AWAY, MASK_ANY), way(MASK_ANY, MASK_HOME)]));
+        assert_eq!(sorted(held), sorted(kept[..3].to_vec()), "what the list lends is what it holds");
+
+        let (held, ways) = written(false);
+        assert_eq!(ways, sorted(kept[..3].to_vec()));
+        assert_eq!(sorted(held), ways);
+
+        // A condition says its results twice, and what is read back is refused where the two disagree: another
+        // result of the club, or a club that does not play in the game.
+        let (_, alternatives) = write_list(&idx, &baseline, &week_games, 0, ClinchTarget::Playoffs, None, &kept, false).unwrap();
+        assert!(alternatives.iter().flatten().all(|condition| wording_fits(&idx, condition)));
+        let mut misworded = alternatives.clone();
+        misworded[0][0].result = if misworded[0][0].result == TeamResult::Tie { TeamResult::Win } else { TeamResult::Tie };
+        assert!(ways_of_conditions(&idx, &week_games, &misworded).unwrap_err().contains("and says"));
+        let mut another_club = alternatives.clone();
+        let game = week_games.iter().copied().find(|&g| idx.game_ids[g] == another_club[0][0].game).unwrap();
+        another_club[0][0].team = (0..idx.n).map(|c| idx.team_ids[c].clone()).find(|id| *id != idx.team_ids[idx.home[game]] && *id != idx.team_ids[idx.away[game]]).unwrap();
+        assert!(ways_of_conditions(&idx, &week_games, &another_club).is_err());
+    }
 
     /// A way that counts as impossible and holds results the list found possible is a fault of the engine: where a
     /// list is about to keep the way, and where the widening is about to take a step on a way already known.

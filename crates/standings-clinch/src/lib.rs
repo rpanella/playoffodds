@@ -1,6 +1,7 @@
 pub mod ask;
 pub mod cpsat;
 pub mod earlier;
+pub mod fullset;
 pub mod highs_cegar;
 pub mod implicants;
 pub mod model;

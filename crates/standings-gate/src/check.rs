@@ -12,6 +12,9 @@
 use serde_json::Value;
 use standings_clinch::implicants::{MASK_ANY, MASK_AWAY, MASK_HOME, MASK_TIE};
 use standings_clinch::points_bnb::exact_combinatorial_search;
+use standings_clinch::SCENARIO_METHOD;
+use standings_clinch::fullset::{PAIRS_IN_A_RUN, check_full};
+use standings_clinch::scenarios::wording_fits;
 use standings_clinch::status_search::status_first_search;
 use standings_core::{ClinchTarget, Outcome, verify_completion};
 
@@ -25,6 +28,9 @@ pub struct CheckOptions {
     pub seed: u64,
     /// Only this team's lists.
     pub team: Option<String>,
+    /// Every pair of ways of a complete list is looked at for the full set, however many there are; otherwise as
+    /// many as the engine looks at in a run.
+    pub every_pair: bool,
 }
 
 #[derive(Default)]
@@ -38,13 +44,17 @@ pub struct CheckReport {
     pub probes: usize,
     pub suspect_lists: usize,
     pub suspects: usize,
-    /// One line per false way (with the whole completion that refutes it) and per suspect.
+    /// Lists of this engine that are not written as it writes them: a complete list that is not the full set of
+    /// its ways, a condition whose wording does not say what its results say, a condition of another kind.
+    pub badly_written: usize,
+    /// One line per false way (with the whole completion that refutes it), per suspect and per list that is badly
+    /// written.
     pub findings: Vec<String>,
 }
 
 impl CheckReport {
     pub fn failed(&self) -> bool {
-        self.false_ways + self.suspects > 0
+        self.false_ways + self.suspects + self.badly_written > 0
     }
 }
 
@@ -247,10 +257,23 @@ pub fn check_output(season: &Season, output: &Value, opts: &CheckOptions) -> Res
         report.lists += 1;
         report.complete_lists += usize::from(complete);
 
+        // What this engine writes is held to more than what any engine writes: plain conditions only, whose wording
+        // says what their results say.
+        let of_this_engine = output["method"].as_str() == Some(SCENARIO_METHOD);
+        let mut badly_written: Option<String> = None;
         let mut ways: Vec<Way> = Vec::with_capacity(alternatives.len());
         for alt in alternatives {
             let mut w = Way { cube: vec![MASK_ANY; cx.week.len()], at_least: Vec::new() };
             for c in alt.as_array().ok_or("a way that is not a list of conditions")? {
+                if of_this_engine && badly_written.is_none() {
+                    let plain = c.get("kind").is_none() && c.get("min_half_wins").is_none() && c.get("games").is_none();
+                    let fits = serde_json::from_value(c.clone()).is_ok_and(|condition| wording_fits(idx, &condition));
+                    if !plain {
+                        badly_written = Some(format!("GROUPED {name}: a condition that is not a plain one: {c}"));
+                    } else if !fits {
+                        badly_written = Some(format!("WORDING {name}: a condition whose wording does not say what its results say: {c}"));
+                    }
+                }
                 if c.get("kind").and_then(Value::as_str) == Some("at_least") {
                     let mut games = Vec::new();
                     for g in c["games"].as_array().ok_or("an at-least condition without games")? {
@@ -268,6 +291,19 @@ pub fn check_output(season: &Season, output: &Value, opts: &CheckOptions) -> Res
             ways.push(w);
         }
         report.ways += ways.len();
+
+        // 0. A complete list of this engine is every way that cannot be widened: no way lies inside another, and
+        // no two ways merge into a way that is not there (`fullset.rs`).
+        if of_this_engine && complete && badly_written.is_none() {
+            let cubes: Vec<Vec<u8>> = ways.iter().map(|w| w.cube.clone()).collect();
+            if let Err(why) = check_full(&cubes, if opts.every_pair { usize::MAX } else { PAIRS_IN_A_RUN }) {
+                badly_written = Some(format!("NOT FULL {name}: {why}"));
+            }
+        }
+        if let Some(finding) = badly_written {
+            report.badly_written += 1;
+            report.findings.push(finding);
+        }
 
         // 1. A counterexample inside a way.
         let mut list_false = false;

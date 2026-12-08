@@ -530,7 +530,7 @@ fn matches_unreduced_brute_force_oracle_across_all_19_random_seasons() {
             );
         }
 
-        // 2. Verify every Scenario list is complete, exact, prime, and irredundant!
+        // 2. Verify every Scenario list is complete, exact, prime, and the full set!
         for sc in &sc_out.scenarios {
             let team = *o.idx.team_index.get(&sc.team).unwrap();
             let label = format!("{} {:?} {:?} (seed {seed})", sc.team, sc.target, sc.outcome);
@@ -582,18 +582,41 @@ fn matches_unreduced_brute_force_oracle_across_all_19_random_seasons() {
                 }
             }
 
-            // Irredundancy check: every alternative uniquely covers at least one combo
-            for (k, alt) in sc.alternatives.iter().enumerate() {
-                let unique = (0..o.combos).any(|combo| {
-                    alt_holds(alt, &sc_out.games, combo)
-                        && !sc
-                            .alternatives
-                            .iter()
-                            .enumerate()
-                            .any(|(j, d)| j != k && alt_holds(d, &sc_out.games, combo))
-                });
-                assert!(unique, "{label}: alt {k} is redundant");
+            // Full-set check: the list is every way whose every combo decides and that cannot be widened, no more
+            // and no less. By trying every way there is over the week's games.
+            let w = sc_out.games.len();
+            let deciding: Vec<bool> =
+                (0..o.combos).map(|combo| o.decides(team, sc.target, sc.outcome, combo)).collect();
+            let all_decide = |c: &[u8]| (0..o.combos).all(|combo| !in_cube(c, combo) || deciding[combo]);
+            let mut expected: Vec<Cube> = Vec::new();
+            let mut way = vec![MASK_HOME; w];
+            loop {
+                if all_decide(&way) {
+                    let can_widen = (0..w).any(|v| {
+                        [MASK_HOME, MASK_AWAY, MASK_TIE].into_iter().filter(|bit| (way[v] & bit) == 0).any(|bit| {
+                            let mut wider = way.clone();
+                            wider[v] |= bit;
+                            all_decide(&wider)
+                        })
+                    });
+                    if !can_widen {
+                        expected.push(way.clone());
+                    }
+                }
+                let mut v = 0;
+                while v < w && way[v] == MASK_ANY {
+                    way[v] = MASK_HOME;
+                    v += 1;
+                }
+                if v == w {
+                    break;
+                }
+                way[v] += 1;
             }
+            let mut written: Vec<Cube> = sc.alternatives.iter().map(|alt| as_cube(alt, &sc_out.games)).collect();
+            expected.sort();
+            written.sort();
+            assert_eq!(written, expected, "{label}: the list is not the full set");
         }
 
         // Verify all open (team, target) pairs are present
