@@ -424,9 +424,11 @@ fn region_options(args: &Args) -> RegionOptions {
 /// What the region test found, as the end of a line.
 fn region_words(r: &RegionReport) -> String {
     format!(
-        "regions {} results looked at {} possible {} undecided {} wrong {} suspects {} lists without a region {}{}",
+        "regions {} with later results {} results looked at {} replayed with them {} possible {} undecided {} wrong {} suspects {} lists without a region {}{}",
         r.regions,
+        r.with_later,
         r.points,
+        r.replayed,
         r.possible,
         r.undecided,
         r.wrong,
@@ -439,7 +441,9 @@ fn region_words(r: &RegionReport) -> String {
 fn add_regions(total: &mut RegionReport, r: &RegionReport) {
     total.lists += r.lists;
     total.regions += r.regions;
+    total.with_later += r.with_later;
     total.points += r.points;
+    total.replayed += r.replayed;
     total.possible += r.possible;
     total.undecided += r.undecided;
     total.wrong += r.wrong;

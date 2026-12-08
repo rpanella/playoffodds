@@ -351,6 +351,21 @@ impl<'a> Asker<'a> {
         results.len() == self.idx.game_ids.len() && self.in_mode(way).is_ok_and(|asked| self.replay(&asked, results))
     }
 
+    /// A completion that did not come from a question and is handed in as a counterexample inside `way`: the result
+    /// of a search with the later games fixed, or a completion made from another one. It goes through the replay
+    /// that every "possible" answer goes through. One that fails is the same fault: what made it says of a
+    /// completion what the seeding code does not, and the list cannot go on as if nothing had been said.
+    pub fn replayed(&mut self, way: &[u8], results: &[Outcome], source: &str) -> Result<(), String> {
+        if self.holds(way, results) {
+            Ok(())
+        } else {
+            Err(format!(
+                "{source} returned a completion that the seeding code does not accept as a counterexample ({})",
+                self.describe(way)
+            ))
+        }
+    }
+
     /// Whether the solver answered at least three quarters of the list's last sixteen questions that came to turns.
     pub fn solver_answers_lately(&self) -> bool {
         let seen = self.turn_questions.min(16);

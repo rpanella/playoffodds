@@ -16,7 +16,7 @@ use standings_clinch::SCENARIO_METHOD;
 use standings_clinch::fullset::{PAIRS_IN_A_RUN, check_full, check_proof_records};
 use standings_clinch::scenarios::wording_fits;
 use standings_clinch::status_search::status_first_search;
-use standings_core::{ClinchTarget, Outcome, verify_completion};
+use standings_core::{ClinchTarget, Outcome, SeasonState, verify_completion};
 
 use crate::{Rng, Season, letter_of, mask_of};
 
@@ -239,6 +239,47 @@ impl<'a> Ctx<'a> {
             }
         }
         if matches!(a, Some((false, _))) && matches!(b, Some((false, _))) { Settled::SearchesSayDecided } else { Settled::Undecided }
+    }
+
+    /// The season with the games after the week settled as a region's `later` has them: a letter for each game the
+    /// season counts (the regular-season games of the input that were not cancelled), in the input's order (`H`,
+    /// `A`, `T`, and `-` for a game of the week or one played before it). Every game that is open after the week
+    /// has to have a result there, and no other game may have one.
+    pub(crate) fn with_later(&self, later: &str) -> Result<SeasonState, String> {
+        let (idx, baseline) = (&self.season.idx, &self.season.baseline);
+        let letters: Vec<char> = later.chars().collect();
+        if letters.len() != idx.game_ids.len() {
+            return Err(format!("later results for {} games, and the season counts {}", letters.len(), idx.game_ids.len()));
+        }
+        let mut state = baseline.clone();
+        for (g, &letter) in letters.iter().enumerate() {
+            let open_later = baseline.result[g] == Outcome::Unplayed && !self.week.contains(&g);
+            let result = match letter {
+                'H' => Outcome::HomeWin,
+                'A' => Outcome::AwayWin,
+                'T' => Outcome::Tie,
+                '-' if !open_later => continue,
+                '-' => return Err(format!("later results that leave game {} open", idx.game_ids[g])),
+                other => return Err(format!("later results with the letter {other:?}")),
+            };
+            if !open_later {
+                return Err(format!("later results for game {}, which is of the week or was played before it", idx.game_ids[g]));
+            }
+            state.apply(idx, g, result, None);
+        }
+        Ok(state)
+    }
+
+    /// Whether the one completion made of these later results and this combination of the week's results leaves the
+    /// question open. Nothing is searched: the completion goes through the seeding code.
+    pub(crate) fn open_with(&self, later: &SeasonState, team: usize, target: ClinchTarget, want_make: bool, pt: &[u8]) -> bool {
+        let idx = &self.season.idx;
+        let mut state = later.clone();
+        for (&g, &m) in self.week.iter().zip(pt) {
+            let result = [Outcome::HomeWin, Outcome::AwayWin, Outcome::Tie].into_iter().find(|&r| mask_of(r) == m).expect("one result for each game of the week");
+            state.apply(idx, g, result, None);
+        }
+        verify_completion(idx, &state, self.season.rules, team, target, want_make, false, None)
     }
 
     pub(crate) fn show_week(&self, pt: &[u8]) -> String {

@@ -310,7 +310,11 @@ fn the_engine_matches_the_reference_on_two_late_weeks() {
 /// The region test finds a region that is not possible. The regions that Pittsburgh's and the Chargers' lists found
 /// possible at the start of 2021 week 18 stand: every combination of results looked at inside them has a
 /// completion that leaves the question open. A way of a list, handed to the test as if it were a region, does not:
-/// inside a way every completion is decided.
+/// inside a way every completion is decided. A region that the list accepted with one set of later results is
+/// written with them and held to them: each combination inside it goes through the seeding code with exactly those
+/// later results, the team's own games among them, and later results that do not fit the season are not read. A
+/// region says whether it holds with later results or by counting points, and one that says neither is refused. An
+/// output is read back for the carry whatever its sample of regions looks like.
 #[test]
 fn the_region_test_finds_a_region_that_is_not_possible() {
     let name = "2021w18";
@@ -335,6 +339,7 @@ fn the_region_test_finds_a_region_that_is_not_possible() {
     let found = check_regions(&season, &output, &opts).unwrap();
     assert!(found.regions > 0 && found.points > 0, "the lists wrote regions");
     assert_eq!((found.possible, found.wrong), (found.points, 0), "{:?}", found.findings);
+    assert!(found.with_later > 0 && found.replayed > 0, "regions come with the later results they hold with");
 
     // Without the option a run writes none.
     let plain = compute_scenarios(
@@ -349,7 +354,7 @@ fn the_region_test_finds_a_region_that_is_not_possible() {
 
     let lists = output["scenarios"].as_array_mut().unwrap();
     let list = lists.iter_mut().find(|list| !list["alternatives"].as_array().unwrap().is_empty()).unwrap();
-    list["regions"] = json!([list["alternatives"][0]]);
+    list["regions"] = json!([{ "conditions": list["alternatives"][0], "by_points": true }]);
     let found = check_regions(&season, &output, &opts).unwrap();
     assert!(found.wrong > 0 && found.failed(), "a way is no region: {} of {} decided", found.wrong, found.points);
     assert!(found.findings[0].starts_with("WRONG REGION 2021w18 nfl-"), "{}", found.findings[0]);
@@ -418,10 +423,124 @@ fn the_region_test_finds_a_region_that_is_not_possible() {
     let has_a_way = |list: &Value| list["alternatives"].as_array().unwrap().first().is_some_and(|way| !way.as_array().unwrap().is_empty());
     let list = lists.iter_mut().find(|list| list["complete"] == true && has_a_way(list)).unwrap();
     let team = list["team"].as_str().unwrap().to_string();
-    list["regions"] = json!([list["alternatives"][0]]);
+    list["regions"] = json!([{ "conditions": list["alternatives"][0], "by_points": true }]);
     let found = check_regions(&season, &output, &RegionOptions { points: 2, seed: 1, team: Some(team) }).unwrap();
     assert!(found.suspects > 0 && found.wrong == 0 && found.failed(), "{} suspects, {} undecided: {:?}", found.suspects, found.undecided, found.findings);
     assert!(found.findings.iter().any(|finding| finding.starts_with("SUSPECT REGION 2022w16 ")), "{:?}", found.findings);
+
+    // A region that came with later results is held to them, and no search is needed to find it wrong: a way of the
+    // list, written as a region with the later results of a real one, is decided at every combination.
+    let mut output = serde_json::to_value(&out).unwrap();
+    let lists = output["scenarios"].as_array_mut().unwrap();
+    let later_of = |list: &Value| list["regions"].as_array().unwrap().iter().find_map(|region| region.get("later").cloned());
+    let at = lists.iter().position(|list| list["complete"] == true && has_a_way(list) && later_of(list).is_some()).unwrap();
+    let one_team = RegionOptions { points: 2, seed: 1, team: Some(lists[at]["team"].as_str().unwrap().to_string()) };
+    let later = later_of(&lists[at]).unwrap();
+    lists[at]["regions"] = json!([{ "conditions": lists[at]["alternatives"][0], "later": later }]);
+    // The forged list alone, so that every combination looked at is one of its region: each has to be wrong. (The
+    // club's other lists kept their regions, which hold.)
+    let forged = lists[at].clone();
+    let mut alone = output.clone();
+    alone["scenarios"] = json!([forged]);
+    let found = check_regions(&season, &alone, &opts).unwrap();
+    assert!(found.replayed > 0 && found.wrong == found.replayed && found.points == found.replayed && found.suspects == 0 && found.failed(), "{} of {}", found.wrong, found.replayed);
+    assert!(found.findings[0].contains("with later results that decide the question"), "{}", found.findings[0]);
+    // Later results have to fit the season: a letter for each game the season counts, a result for every game after
+    // the week and for no other. This input has a cancelled game, which the season does not count. A region is
+    // written as its conditions and what it holds with, and as nothing else.
+    let good = later.as_str().unwrap().to_string();
+    assert_eq!(good.len(), season.idx.game_ids.len());
+    assert_eq!(input.games.len(), season.idx.game_ids.len() + 1, "the cancelled game is in the input");
+    for (bad, why) in [
+        (good[1..].to_string(), "later results for"),
+        (good.replacen(['H', 'A', 'T'], "-", 1), "open"),
+        (good.replacen('-', "H", 1), "of the week or was played before it"),
+        (good.replacen(['H', 'A', 'T'], "x", 1), "the letter"),
+    ] {
+        let mut changed = output.clone();
+        changed["scenarios"][at]["regions"][0]["later"] = json!(bad);
+        let refused = check_regions(&season, &changed, &one_team).unwrap_err();
+        assert!(refused.contains(why), "{refused}");
+    }
+    let mut changed = output.clone();
+    changed["scenarios"][at]["regions"][0]["later"] = json!(7);
+    assert!(check_regions(&season, &changed, &one_team).unwrap_err().contains("not text"));
+    changed["scenarios"][at]["regions"][0]["games"] = json!([]);
+    assert!(check_regions(&season, &changed, &one_team).unwrap_err().contains("a field `games`"));
+    changed["scenarios"][at]["regions"] = json!([[]]);
+    assert!(check_regions(&season, &changed, &one_team).unwrap_err().contains("not written as one"));
+    // A region that lost its later results is not taken for one that was found by points, which would get the
+    // weaker test and pass it. It has one of the two, written as the engine writes them.
+    let mut changed = output.clone();
+    changed["scenarios"][at]["regions"][0].as_object_mut().unwrap().remove("later");
+    assert!(check_regions(&season, &changed, &one_team).unwrap_err().contains("does neither"));
+    changed["scenarios"][at]["regions"][0]["by_points"] = json!(false);
+    assert!(check_regions(&season, &changed, &one_team).unwrap_err().contains("written as false"));
+    let mut changed = output.clone();
+    changed["scenarios"][at]["regions"][0]["by_points"] = json!(true);
+    assert!(check_regions(&season, &changed, &one_team).unwrap_err().contains("does both"));
+    // The conditions of a region are read as strictly as those of a way.
+    let mut changed = output.clone();
+    changed["scenarios"][at]["regions"][0]["conditions"][0]["games"] = json!(null);
+    assert!(check_regions(&season, &changed, &one_team).unwrap_err().contains("not a plain one"));
+    let mut changed = output.clone();
+    let condition = &mut changed["scenarios"][at]["regions"][0]["conditions"][0];
+    condition["result"] = json!(if condition["result"] == "win" { "loss" } else { "win" });
+    assert!(check_regions(&season, &changed, &one_team).unwrap_err().contains("wording"));
+
+    // The later results are those of every game after the week, the team's own among them. The regions of Miami's
+    // clinch lists hold with the later results they were written with. With Miami's own later games turned into
+    // wins, combinations inside them are decided, and the replay says so.
+    let mut output = serde_json::to_value(&out).unwrap();
+    let miami = RegionOptions { points: 10, seed: 1, team: Some("nfl-mia".to_string()) };
+    let as_written = check_regions(&season, &output, &miami).unwrap();
+    assert!(as_written.replayed > 0 && !as_written.failed(), "{:?}", as_written.findings);
+    let club = season.idx.team_index["nfl-mia"];
+    for list in output["scenarios"].as_array_mut().unwrap() {
+        if list["team"] != "nfl-mia" || list["outcome"] != "clinch" {
+            continue;
+        }
+        for region in list["regions"].as_array_mut().unwrap() {
+            let Some(later) = region.get("later").and_then(Value::as_str) else { continue };
+            let turned: String = later
+                .chars()
+                .enumerate()
+                .map(|(g, letter)| match letter {
+                    '-' => '-',
+                    _ if season.idx.home[g] == club => 'H',
+                    _ if season.idx.away[g] == club => 'A',
+                    other => other,
+                })
+                .collect();
+            region["later"] = json!(turned);
+        }
+    }
+    let turned = check_regions(&season, &output, &miami).unwrap();
+    assert!(turned.wrong > 0 && turned.suspects == 0 && turned.failed(), "{} wrong of {} replayed", turned.wrong, turned.replayed);
+
+    // The sample of regions is for the gate alone. An output is read back whatever its sample looks like, without
+    // the sample, and the next run starts from its ways.
+    let mut another_shape = serde_json::to_value(&out).unwrap();
+    for list in another_shape["scenarios"].as_array_mut().unwrap() {
+        list["regions"] = json!([[], "anything", 7]);
+    }
+    let read: ScenariosOutput = serde_json::from_value(another_shape).unwrap();
+    assert!(read.scenarios.len() == out.scenarios.len() && read.scenarios.iter().all(|list| list.regions.is_none()));
+    let with_ways = out.scenarios.iter().find(|list| !list.alternatives.is_empty()).unwrap().team.clone();
+    let next = compute_scenarios(
+        &input,
+        &ScenarioOptions {
+            teams: Some(vec![with_ways]),
+            total_time_limit: Some(Duration::from_secs(120)),
+            started_at: Some(Instant::now()),
+            workers: 1,
+            earlier: Some(vec![EarlierScenarios { id: Some("with a sample".to_string()), input: input.clone(), output: read }]),
+            ..ScenarioOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(next.earlier.as_ref().is_some_and(|reports| reports[0].used), "{:?}", next.earlier);
+    assert!(next.scenarios.iter().any(|list| list.earlier_ways.is_some_and(|n| n > 0)), "a list that has ways starts from the carried ones");
 }
 
 /// A complete list is the same bytes whatever the order of work: with one worker and with three, and by a run that

@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use standings_core::{
     ClinchTarget, ClubSet, DecisionKind, InputError, MAX_TEAMS, Outcome, RulesModule,
-    STANDINGS_VERSION, SeasonIndex, SeasonState, StandingsInput, StepDecision, StepId,
+    STANDINGS_VERSION, SeasonIndex, SeasonState, StandingsInput, StepId,
     prepare_season, select_rules, verify_completion,
 };
 
@@ -157,6 +157,31 @@ pub(crate) fn plain_only(has_another_kind: bool) -> Result<(), String> {
     }
 }
 
+/// A region of results that a list found possible, as the gate's region test reads it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PossibleRegion {
+    /// The region: a result of the week is inside it when it meets every condition.
+    pub conditions: Vec<GameCondition>,
+    /// The results of the games after the week with which every combination of results inside the region leaves the
+    /// list's question open: one letter for each game the season counts, which are the regular-season games of the
+    /// input that were not cancelled, in the input's order (`H` home win, `A` away win, `T` tie, `-` for a game of
+    /// the week and for one that was played before it). The list accepted the region by a search over the week's
+    /// games with exactly these later results.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub later: Option<String>,
+    /// Set for a region that was found by counting points alone, which may need other later results for each
+    /// combination and so has none to name. A region has later results or this, never neither: a reader that
+    /// finds neither has lost what the region holds with.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_points: bool,
+}
+
+/// The sample of regions is for the gate, which reads the output as text. Nothing the engine does with an output
+/// depends on it, so it is not read: an earlier output is carried whatever its sample looks like.
+fn regions_are_not_read<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Vec<PossibleRegion>>, D::Error> {
+    IgnoredAny::deserialize(deserializer).map(|_| None)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Scenario {
     pub team: String,
@@ -193,8 +218,8 @@ pub struct Scenario {
     /// completion of the season leaves the question open. A sample, written only by a run that is asked for it
     /// (`ScenarioOptions::regions`), and then for every list, also one that found none: the gate's region test
     /// looks at them, and has to tell a list without regions from a run that was not asked.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub regions: Option<Vec<Vec<GameCondition>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "regions_are_not_read")]
+    pub regions: Option<Vec<PossibleRegion>>,
     /// Why the list was stopped, if the engine contradicted itself on it. Such a list is not written: it is named
     /// under `faults` of the output.
     #[serde(skip)]
@@ -1343,7 +1368,7 @@ fn solve_scenario_list(
                 solver_kept: Vec::new(),
                 search_kept: Vec::new(),
                 // Every result of the week is one region: a way without conditions.
-                regions: (regions_wanted > 0).then(|| vec![Vec::new()]),
+                regions: (regions_wanted > 0).then(|| vec![PossibleRegion { conditions: Vec::new(), later: None, by_points: true }]),
                 fault: None,
             },
             kept: Proven::default(),
@@ -1411,7 +1436,7 @@ fn solve_scenario_list(
     let mut learned_regions: Vec<Cube> = Vec::new();
     // Every region of results the list found possible, as it was found (`note_region`). The map leaves them out
     // of the questions; here they are held against the ways.
-    let mut possible_regions: Vec<Cube> = Vec::new();
+    let mut possible_regions = Regions { ways: Vec::new(), later: (regions_wanted > 0).then(Vec::new) };
     let mut saved_witnesses: Vec<SavedWitness> = Vec::new();
     let mut cubes_examined = 0usize;
     let mut complete = true;
@@ -1457,7 +1482,7 @@ fn solve_scenario_list(
                 &mut search_proven,
                 &mut asker,
                 &mut seen_sat_points,
-                &possible_regions,
+                &possible_regions.ways,
                 &mut saved_witnesses,
                 idx,
                 baseline,
@@ -1476,7 +1501,7 @@ fn solve_scenario_list(
                     &kept_by_search,
                     [&kept_cubes, inherited_kept],
                     &seen_sat_points,
-                    &possible_regions,
+                    &possible_regions.ways,
                 )?;
                 Ok((way, by_solver))
             });
@@ -1845,7 +1870,7 @@ fn solve_scenario_list(
                     &cube,
                     list_deadline,
                 ) {
-                    if let Err(why) = note_region(&mut possible_regions, &oor_reg, &known_unsat_cubes, &kept_cubes, &asker) {
+                    if let Err(why) = note_region(&mut possible_regions, &oor_reg, HeldWith::Points, &known_unsat_cubes, &kept_cubes, &asker) {
                         fault = Some(why);
                         complete = false;
                         break 'topdown;
@@ -1889,7 +1914,9 @@ fn solve_scenario_list(
                             saved_witnesses.push(hit_sw);
                         }
                         let wide_reg = widen_ruled_out(&cube, &later_scratch, list_deadline);
-                        if let Err(why) = note_region(&mut possible_regions, &wide_reg, &known_unsat_cubes, &kept_cubes, &asker) {
+                        // The witness whose later games hold is the newest one now.
+                        let held_with = HeldWith::Later(&saved_witnesses.last().expect("the witness that was just tried").results);
+                        if let Err(why) = note_region(&mut possible_regions, &wide_reg, held_with, &known_unsat_cubes, &kept_cubes, &asker) {
                             fault = Some(why);
                             complete = false;
                             break 'topdown;
@@ -1908,6 +1935,7 @@ fn solve_scenario_list(
                 let inside_known_sat = seen_sat_points.iter().any(|pt| covers(&cube, pt));
 
                 let mut found_witness: Option<Vec<Outcome>> = None;
+                let mut found_by = SAVED_LATER_SEARCH;
                 if !inside_known_sat {
                     // `transfer` (`scenarios.ts:824-835`): fix post-week games to saved witness and search ONLY `week_games`!
                     for sw_idx in (0..saved_witnesses.len()).rev().take(4) {
@@ -1933,6 +1961,7 @@ fn solve_scenario_list(
                         }
                     }
                     if found_witness.is_none() {
+                        found_by = MOVED_COMPLETION;
                         if open_in_cube == 0 {
                             found_witness = try_adapt_saved_witnesses(
                                 idx,
@@ -1967,12 +1996,22 @@ fn solve_scenario_list(
                             );
                         }
                     }
+                    // A completion that comes from a search with the later games fixed, or from another completion
+                    // by moving later games, is replayed like the answer to a question, and one that fails is the
+                    // same fault.
+                    if let Some(results) = &found_witness
+                        && let Err(why) = asker.replayed(&cube, results, found_by)
+                    {
+                        fault = Some(why);
+                        complete = false;
+                        break 'topdown;
+                    }
                 }
 
                 if !inside_known_sat && found_witness.is_none() {
                     match asker.ask(&cube) {
                         Ok(Answer::Impossible { way: core_cube, by }) => {
-                            if let Err(why) = note_impossible(&mut known_unsat_cubes, &mut search_proven, &core_cube, by, &possible_regions, &asker) {
+                            if let Err(why) = note_impossible(&mut known_unsat_cubes, &mut search_proven, &core_cube, by, &possible_regions.ways, &asker) {
                                 fault = Some(why);
                                 complete = false;
                                 break 'topdown;
@@ -1992,7 +2031,7 @@ fn solve_scenario_list(
                                 &mut search_proven,
                                 &mut asker,
                                 &mut seen_sat_points,
-                                &possible_regions,
+                                &possible_regions.ways,
                                 &mut saved_witnesses,
                                 idx,
                                 baseline,
@@ -2025,7 +2064,7 @@ fn solve_scenario_list(
                                             Outcome::Unplayed => MASK_HOME,
                                         })
                                         .collect();
-                                    let reg = generalize_witness_region(
+                                    let (reg, held_with) = generalize_witness_region(
                                         idx,
                                         baseline,
                                         rules,
@@ -2037,10 +2076,9 @@ fn solve_scenario_list(
                                         &w_pt,
                                         &sw.results,
                                         None,
-                                        243,
                                         &mut scratch_generalize,
                                     );
-                                    if let Err(why) = note_region(&mut possible_regions, &reg, &known_unsat_cubes, &kept_cubes, &asker) {
+                                    if let Err(why) = note_region(&mut possible_regions, &reg, HeldWith::Later(&held_with), &known_unsat_cubes, &kept_cubes, &asker) {
                                         fault = Some(why);
                                         complete = false;
                                         break 'topdown;
@@ -2057,7 +2095,7 @@ fn solve_scenario_list(
                                 &kept_by_search,
                                 [&kept_cubes, inherited_kept],
                                 &seen_sat_points,
-                                &possible_regions,
+                                &possible_regions.ways,
                             );
                             list_deadline = clock.questions_stop();
                             match proven {
@@ -2123,7 +2161,7 @@ fn solve_scenario_list(
                         &mut scratch_adapt,
                     );
                     record_saved_witness(&mut saved_witnesses, idx, baseline, &relaxed_w);
-                    let alive_region = generalize_witness_region(
+                    let (alive_region, held_with) = generalize_witness_region(
                         idx,
                         baseline,
                         rules,
@@ -2135,12 +2173,11 @@ fn solve_scenario_list(
                         &w_pt,
                         &witness_results,
                         Some(&relaxed_w),
-                        2_187,
                         &mut scratch_generalize,
                     );
                     let is_new_region =
                         !learned_regions.iter().any(|m| covers(m, &alive_region));
-                    if let Err(why) = note_region(&mut possible_regions, &alive_region, &known_unsat_cubes, &kept_cubes, &asker) {
+                    if let Err(why) = note_region(&mut possible_regions, &alive_region, HeldWith::Later(&held_with), &known_unsat_cubes, &kept_cubes, &asker) {
                         fault = Some(why);
                         complete = false;
                         break 'topdown;
@@ -2167,7 +2204,7 @@ fn solve_scenario_list(
                             ro_dl,
                         ) {
                             let wide_reg = widen_ruled_out(&cube, &later_scratch, list_deadline);
-                            if let Err(why) = note_region(&mut possible_regions, &wide_reg, &known_unsat_cubes, &kept_cubes, &asker) {
+                            if let Err(why) = note_region(&mut possible_regions, &wide_reg, HeldWith::Later(&relaxed_w), &known_unsat_cubes, &kept_cubes, &asker) {
                                 fault = Some(why);
                                 complete = false;
                                 break 'topdown;
@@ -2293,7 +2330,7 @@ fn solve_scenario_list(
                 complete = false;
                 break 'marco;
             }
-            if let Err(why) = note_region(&mut possible_regions, &oor_region, &known_unsat_cubes, &kept_cubes, &asker) {
+            if let Err(why) = note_region(&mut possible_regions, &oor_region, HeldWith::Points, &known_unsat_cubes, &kept_cubes, &asker) {
                 fault = Some(why);
                 complete = false;
                 break 'marco;
@@ -2319,12 +2356,18 @@ fn solve_scenario_list(
             12,
             &mut scratch_adapt,
         ) {
+            // Replayed like the answer to a question, and one that fails is the same fault.
+            if let Err(why) = asker.replayed(&point_cube, &adapted_witness, MOVED_COMPLETION) {
+                fault = Some(why);
+                complete = false;
+                break 'marco;
+            }
             if let Err(why) = note_possible(&mut seen_sat_points, &point_cube, &known_unsat_cubes, &kept_cubes, &asker) {
                 fault = Some(why);
                 complete = false;
                 break 'marco;
             }
-            let alive_region = generalize_witness_region(
+            let (alive_region, held_with) = generalize_witness_region(
                 idx,
                 baseline,
                 rules,
@@ -2336,10 +2379,9 @@ fn solve_scenario_list(
                 &point_cube,
                 &adapted_witness,
                 None,
-                2_187,
                 &mut scratch_generalize,
             );
-            if let Err(why) = note_region(&mut possible_regions, &alive_region, &known_unsat_cubes, &kept_cubes, &asker) {
+            if let Err(why) = note_region(&mut possible_regions, &alive_region, HeldWith::Later(&held_with), &known_unsat_cubes, &kept_cubes, &asker) {
                 fault = Some(why);
                 complete = false;
                 break 'marco;
@@ -2360,7 +2402,7 @@ fn solve_scenario_list(
                 break 'marco;
             }
             Ok(Answer::Impossible { way: core_cube, by }) => {
-                if let Err(why) = note_impossible(&mut known_unsat_cubes, &mut search_proven, &core_cube, by, &possible_regions, &asker) {
+                if let Err(why) = note_impossible(&mut known_unsat_cubes, &mut search_proven, &core_cube, by, &possible_regions.ways, &asker) {
                     fault = Some(why);
                     complete = false;
                     break 'marco;
@@ -2373,7 +2415,7 @@ fn solve_scenario_list(
                     &mut search_proven,
                     &mut asker,
                     &mut seen_sat_points,
-                    &possible_regions,
+                    &possible_regions.ways,
                     &mut saved_witnesses,
                     idx,
                     baseline,
@@ -2403,7 +2445,7 @@ fn solve_scenario_list(
                     &kept_by_search,
                     [&kept_cubes, inherited_kept],
                     &seen_sat_points,
-                    &possible_regions,
+                    &possible_regions.ways,
                 );
                 list_deadline = clock.questions_stop();
                 match proven {
@@ -2446,7 +2488,7 @@ fn solve_scenario_list(
                     &mut scratch_adapt,
                 );
                 record_saved_witness(&mut saved_witnesses, idx, baseline, &relaxed_w);
-                let alive_region = generalize_witness_region(
+                let (alive_region, held_with) = generalize_witness_region(
                     idx,
                     baseline,
                     rules,
@@ -2458,10 +2500,9 @@ fn solve_scenario_list(
                     &point_cube,
                     &witness_results,
                     Some(&relaxed_w),
-                    2_187,
                     &mut scratch_generalize,
                 );
-                if let Err(why) = note_region(&mut possible_regions, &alive_region, &known_unsat_cubes, &kept_cubes, &asker) {
+                if let Err(why) = note_region(&mut possible_regions, &alive_region, HeldWith::Later(&held_with), &known_unsat_cubes, &kept_cubes, &asker) {
                     fault = Some(why);
                     complete = false;
                     break 'marco;
@@ -2488,10 +2529,28 @@ fn solve_scenario_list(
         }
     };
 
-    // A sample of the regions, spread over the run of the list.
-    let regions: Vec<Vec<GameCondition>> = (0..regions_wanted.min(possible_regions.len()))
-        .map(|i| &possible_regions[i * possible_regions.len() / regions_wanted.min(possible_regions.len())])
-        .map(|region| render_cube_conditions(idx, baseline, week_games, region, team, target, own_game_pos))
+    // A sample of the regions, spread over the run of the list, each with the later results it holds with.
+    let found = possible_regions.ways.len();
+    let regions: Vec<PossibleRegion> = (0..regions_wanted.min(found))
+        .map(|i| i * found / regions_wanted.min(found))
+        .map(|at| {
+            let later: Option<String> = possible_regions.later.as_ref().and_then(|later| later[at].as_ref()).map(|results| {
+                (0..idx.game_ids.len())
+                    .map(|g| match results[g] {
+                        _ if baseline.result[g] != Outcome::Unplayed || in_week[g] => '-',
+                        Outcome::HomeWin => 'H',
+                        Outcome::AwayWin => 'A',
+                        Outcome::Tie => 'T',
+                        Outcome::Unplayed => '?',
+                    })
+                    .collect()
+            });
+            PossibleRegion {
+                conditions: render_cube_conditions(idx, baseline, week_games, &possible_regions.ways[at], team, target, own_game_pos),
+                by_points: later.is_none(),
+                later,
+            }
+        })
         .collect();
 
     ListSolveResult {
@@ -3349,6 +3408,11 @@ fn mask_to_predicate(p_var: DomainId, mask: u8) -> Predicate {
     }
 }
 
+/// The two sources of a completion that does not come from a question, as a fault names them
+/// (`Asker::replayed`).
+const SAVED_LATER_SEARCH: &str = "the search with the later games of a saved completion";
+const MOVED_COMPLETION: &str = "the move of a saved completion to other results of the week";
+
 /// Notes a way that was answered impossible: it is known from now on, and when a search answered it, it is proven as
 /// it stands (and so is every way inside it).
 ///
@@ -3478,12 +3542,44 @@ fn region_contradiction(asker: &Asker<'_>, region: &[u8], way: &[u8]) -> String 
 /// costs the list the ways inside it, and nothing asks there again. What can be seen is a way that counts as
 /// impossible and shares a combination with the region: that is a fault (`region_contradiction`), here where the way
 /// came first and in `prove_to_keep` where the region did.
-fn note_region(regions: &mut Vec<Cube>, region: &[u8], known: &[Cube], kept: &[Cube], asker: &Asker<'_>) -> Result<(), String> {
+///
+/// What the region holds with is kept beside it for the sample of regions that a run writes when it is asked to.
+fn note_region(
+    regions: &mut Regions,
+    region: &[u8],
+    held_with: HeldWith<'_>,
+    known: &[Cube],
+    kept: &[Cube],
+    asker: &Asker<'_>,
+) -> Result<(), String> {
     if let Some(way) = known.iter().chain(kept).find(|way| meets(way, region)) {
         return Err(region_contradiction(asker, region, way));
     }
-    regions.push(region.to_vec());
+    regions.ways.push(region.to_vec());
+    if let Some(all_later) = regions.later.as_mut() {
+        all_later.push(match held_with {
+            HeldWith::Later(results) => Some(results.to_vec()),
+            HeldWith::Points => None,
+        });
+    }
     Ok(())
+}
+
+/// What a region of results that a list found possible holds with.
+enum HeldWith<'a> {
+    /// One set of results of the games after the week (given as the results of every game of the season): a search
+    /// over the week's games found that with them no combination inside the region decides the question.
+    Later(&'a [Outcome]),
+    /// Counting points alone, where each combination may need other later results.
+    Points,
+}
+
+/// The regions of results a list found possible, in the order in which it found them.
+struct Regions {
+    ways: Vec<Cube>,
+    /// Beside each region, in a run that writes a sample of them: the later results it holds with, or none for a
+    /// region that holds by counting points (`note_region`).
+    later: Option<Vec<Option<Vec<Outcome>>>>,
 }
 
 /// Widens a way that was answered impossible, one condition at a time, the least relevant game first. A condition
@@ -3565,8 +3661,8 @@ fn widen(
                 }
                 if let Some((true, Some(results))) = exact_combinatorial_search_with_ties(
                     idx, &later, rules, team, target, want_make, false, false, week_games, &cand, 4_096, None,
-                ) && asker.holds(&cand, &results)
-                {
+                ) {
+                    asker.replayed(&cand, &results, SAVED_LATER_SEARCH).map_err(Stop::Fault)?;
                     note_possible(seen_sat_points, &to_point(&results), known_unsat_cubes, kept_cubes, asker).map_err(Stop::Fault)?;
                     continue 'masks;
                 }
@@ -4345,6 +4441,20 @@ fn drain_non_essential_ties(
     }
 }
 
+/// Grows a region of results around a point that was found possible, and says which results of the later games the
+/// region holds with.
+///
+/// The point has a counterexample: the witness, a completion of the season that leaves the list's question open and
+/// that has been replayed through the seeding code. A wider region is taken only when an exact search over the
+/// week's games, with every later game fixed as one completion has it, finds no combination of results inside the
+/// region that decides the question (`later_state_holds_for_region`). Two sets of later games are tried: the
+/// witness's own, and the witness with its later games moved so that the clubs near the team stand further from it
+/// (`relax_post_week_witness`), which tends to hold for more. The region is tried whole first, then without the
+/// games that weigh least, then one condition at a time: dropped, or failing that widened by one result.
+///
+/// So every region that is returned holds with one set of later games, the set of the step that was taken last, and
+/// that set is returned beside it. The gate's region test puts combinations inside the region through the seeding
+/// code with exactly those later games.
 #[allow(clippy::too_many_arguments)]
 fn generalize_witness_region(
     idx: &SeasonIndex,
@@ -4358,23 +4468,14 @@ fn generalize_witness_region(
     point_cube: &[u8],
     raw_witness_results: &[Outcome],
     pre_relaxed_witness: Option<&[Outcome]>,
-    max_portfolio_combos: usize,
     scratch: &mut SeasonState,
-) -> Cube {
+) -> (Cube, Vec<Outcome>) {
     let w = week_games.len();
     let mut in_week = vec![false; idx.game_ids.len()];
     for &wg in week_games {
         in_week[wg] = true;
     }
 
-    let post_non_team_open: Vec<usize> = (0..idx.game_ids.len())
-        .filter(|&g| {
-            baseline.result[g] == Outcome::Unplayed
-                && !in_week[g]
-                && idx.home[g] != team
-                && idx.away[g] != team
-        })
-        .collect();
     let mut raw_later = baseline.clone();
     for g in 0..idx.game_ids.len() {
         if raw_later.result[g] == Outcome::Unplayed && !in_week[g] {
@@ -4386,6 +4487,14 @@ fn generalize_witness_region(
     let witness_results: &[Outcome] = if let Some(rel) = pre_relaxed_witness {
         rel
     } else {
+        let post_non_team_open: Vec<usize> = (0..idx.game_ids.len())
+            .filter(|&g| {
+                baseline.result[g] == Outcome::Unplayed
+                    && !in_week[g]
+                    && idx.home[g] != team
+                    && idx.away[g] != team
+            })
+            .collect();
         let mut tmp = raw_witness_results.to_vec();
         relax_post_week_witness(
             idx,
@@ -4408,55 +4517,47 @@ fn generalize_witness_region(
             scratch.apply(idx, g, witness_results[g], None);
         }
     }
+    let relaxed_later: &SeasonState = scratch;
+
+    // Whether every combination of results inside the region leaves the question open with these later games.
+    let holds = |later: &SeasonState, region: &[u8], nodes: usize, ms: u64| {
+        later_state_holds_for_region(
+            idx,
+            later,
+            rules,
+            team,
+            target,
+            want_make,
+            week_games,
+            region,
+            nodes,
+            Some(Instant::now() + Duration::from_millis(ms)),
+        )
+    };
 
     let all_any = vec![MASK_ANY; w];
-    if later_state_holds_for_region(
-        idx,
-        scratch,
-        rules,
-        team,
-        target,
-        want_make,
-        week_games,
-        &all_any,
-        4_096,
-        Some(Instant::now() + Duration::from_millis(12)),
-    ) || later_state_holds_for_region(
-        idx,
-        &raw_later,
-        rules,
-        team,
-        target,
-        want_make,
-        week_games,
-        &all_any,
-        4_096,
-        Some(Instant::now() + Duration::from_millis(12)),
-    ) {
-        return all_any;
+    if holds(relaxed_later, &all_any, 4_096, 12) {
+        return (all_any, witness_results.to_vec());
+    }
+    if holds(&raw_later, &all_any, 4_096, 12) {
+        return (all_any, raw_witness_results.to_vec());
     }
 
-    let mut full_witness = scratch.clone();
+    // The relaxed later games have to leave the question open at the point itself. Where they do not, the point
+    // stays as it is, with the witness it came with.
+    let mut at_the_point = relaxed_later.clone();
     for &wg in week_games {
-        full_witness.apply(idx, wg, witness_results[wg], None);
+        at_the_point.apply(idx, wg, raw_witness_results[wg], None);
     }
-    if !verify_completion(
-        idx,
-        &full_witness,
-        rules,
-        team,
-        target,
-        want_make,
-        false,
-        None,
-    ) {
-        return point_cube.to_vec();
+    if !verify_completion(idx, &at_the_point, rules, team, target, want_make, false, None) {
+        return (point_cube.to_vec(), raw_witness_results.to_vec());
     }
 
-    let mut portfolio: Vec<SeasonState> = vec![scratch.clone()];
     let mut region = point_cube.to_vec();
+    // Which later games the region holds with: the relaxed ones, until a step is taken with the witness's own.
+    let mut with_raw = false;
 
-    // Bulk-drop out-of-conference (`weights == 0`) and non-level conference (`weights <= 1`) games first (`scenarios.ts:556-562`)!
+    // The games that weigh least go first and together: those that weigh nothing, then those that weigh one.
     for max_w in [0i32, 1i32] {
         let mut fewer = region.clone();
         let mut changed = false;
@@ -4466,32 +4567,15 @@ fn generalize_witness_region(
                 changed = true;
             }
         }
-        if changed
-            && (later_state_holds_for_region(
-                idx,
-                &portfolio[0],
-                rules,
-                team,
-                target,
-                want_make,
-                week_games,
-                &fewer,
-                8_192,
-                Some(Instant::now() + Duration::from_millis(15)),
-            ) || later_state_holds_for_region(
-                idx,
-                &raw_later,
-                rules,
-                team,
-                target,
-                want_make,
-                week_games,
-                &fewer,
-                8_192,
-                Some(Instant::now() + Duration::from_millis(15)),
-            ))
-        {
+        if !changed {
+            continue;
+        }
+        if holds(relaxed_later, &fewer, 8_192, 15) {
             region = fewer;
+            with_raw = false;
+        } else if holds(&raw_later, &fewer, 8_192, 15) {
+            region = fewer;
+            with_raw = true;
         }
     }
 
@@ -4501,1001 +4585,30 @@ fn generalize_witness_region(
     for v in order {
         let prev = region[v];
         region[v] = MASK_ANY;
-        let w_ok = region_holds_in_witness(
-            idx,
-            &portfolio[0],
-            &post_non_team_open,
-            rules,
-            team,
-            target,
-            want_make,
-            week_games,
-            witness_results,
-            &region,
-        ) || later_state_holds_for_region(
-            idx,
-            &raw_later,
-            rules,
-            team,
-            target,
-            want_make,
-            week_games,
-            &region,
-            4_096,
-            Some(Instant::now() + Duration::from_millis(10)),
-        );
-        let p_ok = !w_ok
-            && !post_non_team_open.is_empty()
-            && region_holds_in_portfolio(
-                idx,
-                baseline,
-                &mut portfolio,
-                &raw_later,
-                &post_non_team_open,
-                rules,
-                team,
-                target,
-                want_make,
-                week_games,
-                witness_results,
-                &region,
-                max_portfolio_combos,
-            );
-        if w_ok || p_ok {
+        if holds(relaxed_later, &region, 8_192, 15) {
+            with_raw = false;
+            continue;
+        }
+        if holds(&raw_later, &region, 4_096, 10) {
+            with_raw = true;
             continue;
         }
         region[v] = prev;
-
+        // The condition stays. It may still take one more result.
         for bit in [MASK_TIE, MASK_HOME, MASK_AWAY] {
-            if (region[v] & bit) != 0 {
+            if (prev & bit) != 0 {
                 continue;
             }
             region[v] = prev | bit;
-            if region_holds_in_witness(
-                idx,
-                &portfolio[0],
-                &post_non_team_open,
-                rules,
-                team,
-                target,
-                want_make,
-                week_games,
-                witness_results,
-                &region,
-            ) || (!post_non_team_open.is_empty()
-                && region_holds_in_portfolio(
-                    idx,
-                    baseline,
-                    &mut portfolio,
-                    &raw_later,
-                    &post_non_team_open,
-                    rules,
-                    team,
-                    target,
-                    want_make,
-                    week_games,
-                    witness_results,
-                    &region,
-                    max_portfolio_combos,
-                ))
-            {
+            if holds(relaxed_later, &region, 8_192, 15) {
+                with_raw = false;
                 break;
             }
             region[v] = prev;
         }
     }
 
-    region
-}
-
-const MAX_PORTFOLIO_STATES: usize = 32;
-
-#[allow(clippy::too_many_arguments)]
-fn region_holds_in_portfolio(
-    idx: &SeasonIndex,
-    baseline: &SeasonState,
-    portfolio: &mut Vec<SeasonState>,
-    alt_later: &SeasonState,
-    post_non_team_open: &[usize],
-    rules: &RulesModule,
-    team: usize,
-    target: ClinchTarget,
-    want_make: bool,
-    week_games: &[usize],
-    witness_results: &[Outcome],
-    region: &[u8],
-    max_direct_combos: usize,
-) -> bool {
-    let g_t = i64::from(idx.scheduled_games_count[team]);
-    if g_t == 0 || portfolio.is_empty() {
-        return false;
-    }
-
-    let mut min_add = [0i64; MAX_TEAMS];
-    let mut max_add = [0i64; MAX_TEAMS];
-    for (v, &wg) in week_games.iter().enumerate() {
-        let m = region[v];
-        let h = idx.home[wg];
-        let a = idx.away[wg];
-        let mut h_lo = 2i64;
-        let mut h_hi = 0i64;
-        let mut a_lo = 2i64;
-        let mut a_hi = 0i64;
-        if (m & MASK_HOME) != 0 {
-            h_lo = h_lo.min(2);
-            h_hi = h_hi.max(2);
-            a_lo = a_lo.min(0);
-            a_hi = a_hi.max(0);
-        }
-        if (m & MASK_AWAY) != 0 {
-            h_lo = h_lo.min(0);
-            h_hi = h_hi.max(0);
-            a_lo = a_lo.min(2);
-            a_hi = a_hi.max(2);
-        }
-        if (m & MASK_TIE) != 0 {
-            h_lo = h_lo.min(1);
-            h_hi = h_hi.max(1);
-            a_lo = a_lo.min(1);
-            a_hi = a_hi.max(1);
-        }
-        min_add[h] += h_lo;
-        max_add[h] += h_hi;
-        min_add[a] += a_lo;
-        max_add[a] += a_hi;
-    }
-
-    let conf = idx.conf_of[team];
-    let own_div = idx.div_of[team];
-    let t_lo = portfolio[0].pct_num(team) + min_add[team];
-    let t_hi = portfolio[0].pct_num(team) + max_add[team];
-    let w = week_games.len();
-    let mut in_week = vec![false; idx.game_ids.len()];
-    for &wg in week_games {
-        in_week[wg] = true;
-    }
-    let mut ref_full = portfolio[0].clone();
-    for &wg in week_games {
-        ref_full.apply(idx, wg, witness_results[wg], None);
-    }
-    let mut target_pts = [0i64; MAX_TEAMS];
-    let mut target_cpts = [0i64; MAX_TEAMS];
-    for c in 0..idx.n {
-        target_pts[c] = ref_full.pct_num(c);
-        target_cpts[c] = 2 * i64::from(ref_full.cw[c]) + i64::from(ref_full.ct[c]);
-    }
-    let mut alt_pts = [0i64; MAX_TEAMS];
-    let mut alt_cpts = [0i64; MAX_TEAMS];
-    {
-        let mut alt_full = alt_later.clone();
-        for &wg in week_games {
-            alt_full.apply(idx, wg, witness_results[wg], None);
-        }
-        for c in 0..idx.n {
-            alt_pts[c] = alt_full.pct_num(c);
-            alt_cpts[c] = 2 * i64::from(alt_full.cw[c]) + i64::from(alt_full.ct[c]);
-        }
-    }
-    let mut forced_vary = vec![false; w];
-
-    'restart: loop {
-        let mut crossing = ClubSet::singleton(team);
-        for st in portfolio.iter() {
-            for i in idx.conf_teams[conf].iter() {
-                if i == team || (target == ClinchTarget::Division && idx.div_of[i] != own_div) {
-                    continue;
-                }
-                let g_i = i64::from(idx.scheduled_games_count[i]);
-                let i_lo = st.pct_num(i) + min_add[i];
-                let i_hi = st.pct_num(i) + max_add[i];
-                if i_lo * g_t <= t_hi * g_i && i_hi * g_t >= t_lo * g_i {
-                    crossing.insert(i);
-                }
-            }
-        }
-
-        let mut vary_direct = vec![false; w];
-        let mut sweep_masks = region.to_vec();
-        let mut full_sov_vary = vec![false; w];
-        let mut direct_combos = 1usize;
-        for (v, &wg) in week_games.iter().enumerate() {
-            let sm = if forced_vary[v] {
-                region[v]
-            } else {
-                collapse_below_tie_mask(
-                    idx,
-                    portfolio,
-                    team,
-                    g_t,
-                    conf,
-                    own_div,
-                    target,
-                    t_lo,
-                    &max_add,
-                    wg,
-                    region[v],
-                )
-            };
-            sweep_masks[v] = sm;
-            let cnt = allowed_count(sm) as usize;
-            if cnt > 1
-                && (forced_vary[v]
-                    || crossing.contains(idx.home[wg])
-                    || crossing.contains(idx.away[wg]))
-            {
-                vary_direct[v] = true;
-                full_sov_vary[v] = sm == region[v];
-                direct_combos = direct_combos.saturating_mul(cnt);
-            } else if allowed_count(region[v]) > 1
-                && (crossing.contains(idx.home[wg]) || crossing.contains(idx.away[wg]))
-            {
-                // Collapsed down to 1 outcome (e.g. `{AwayWin, Tie}` -> `AwayWin`); check SOV over full `region[v]`!
-                full_sov_vary[v] = false;
-            }
-        }
-        if direct_combos > max_direct_combos
-            || direct_combos.saturating_mul(portfolio.len().max(1)) > max_direct_combos * 4
-        {
-            return false;
-        }
-
-        let mut cur_week: Vec<Outcome> = (0..w)
-            .map(|v| representative_outcome(sweep_masks[v], witness_results[week_games[v]]))
-            .collect();
-        let mut work_states: Vec<SeasonState> = portfolio
-            .iter()
-            .map(|st| {
-                let mut ws = st.clone();
-                for (v, &wg) in week_games.iter().enumerate() {
-                    if !vary_direct[v] {
-                        ws.apply(idx, wg, cur_week[v], None);
-                    }
-                }
-                ws
-            })
-            .collect();
-        let mut ws_absorbed: Vec<Vec<bool>> = work_states
-            .iter()
-            .map(|ws| {
-                compute_edge_disjoint_out_of_conf_absorbers(
-                    idx,
-                    ws,
-                    post_non_team_open,
-                    conf,
-                    week_games,
-                    region,
-                    &full_sov_vary,
-                )
-            })
-            .collect();
-
-        enum SweepOutcome {
-            Ok,
-            Fail,
-            RestartCrossing,
-            PromoteSovVar(usize),
-        }
-
-        struct PortCtx<'a> {
-            idx: &'a SeasonIndex,
-            baseline: &'a SeasonState,
-            in_week: &'a [bool],
-            post_non_team_open: &'a [usize],
-            rules: &'a RulesModule,
-            team: usize,
-            g_t: i64,
-            conf: usize,
-            own_div: usize,
-            t_lo: i64,
-            t_hi: i64,
-            min_add: &'a [i64; MAX_TEAMS],
-            max_add: &'a [i64; MAX_TEAMS],
-            target_pts: &'a [i64; MAX_TEAMS],
-            target_cpts: &'a [i64; MAX_TEAMS],
-            alt_later: &'a SeasonState,
-            alt_pts: &'a [i64; MAX_TEAMS],
-            alt_cpts: &'a [i64; MAX_TEAMS],
-            crossing: ClubSet,
-            target: ClinchTarget,
-            want_make: bool,
-            week_games: &'a [usize],
-            region: &'a [u8],
-            sweep_masks: &'a [u8],
-            vary_direct: &'a [bool],
-            full_sov_vary: &'a [bool],
-            direct_combos: usize,
-            trace_buf: Vec<StepDecision>,
-            relax_scratch: SeasonState,
-        }
-
-        fn sweep_rec(
-            ctx: &mut PortCtx<'_>,
-            portfolio: &mut Vec<SeasonState>,
-            work_states: &mut Vec<SeasonState>,
-            ws_absorbed: &mut Vec<Vec<bool>>,
-            cur_week: &mut [Outcome],
-            pos: usize,
-        ) -> SweepOutcome {
-            if pos == ctx.week_games.len() {
-                let mut verified_sov_split: Option<usize> = None;
-                let mut worst_non_varied: Option<SeasonState> = None;
-                for (ws_idx, ws) in work_states.iter().enumerate() {
-                    ctx.trace_buf.clear();
-                    if verify_completion(
-                        ctx.idx,
-                        ws,
-                        ctx.rules,
-                        ctx.team,
-                        ctx.target,
-                        ctx.want_make,
-                        false,
-                        Some(&mut ctx.trace_buf),
-                    ) {
-                        if sov_sos_invariant_across_non_varied(
-                            ctx.idx,
-                            ws,
-                            ctx.week_games,
-                            ctx.region,
-                            ctx.full_sov_vary,
-                            &ws_absorbed[ws_idx],
-                            &ctx.trace_buf,
-                        ) {
-                            return SweepOutcome::Ok;
-                        }
-                        if worst_non_varied.is_none() {
-                            worst_non_varied = build_worst_non_varied_state(
-                                ctx.idx,
-                                ws,
-                                ctx.post_non_team_open,
-                                ctx.conf,
-                                ctx.week_games,
-                                ctx.region,
-                                ctx.vary_direct,
-                                &ctx.trace_buf,
-                            );
-                        }
-                        if verified_sov_split.is_none() {
-                            verified_sov_split = pick_critical_non_varied_sov_game(
-                                ctx.idx,
-                                ws,
-                                ctx.post_non_team_open,
-                                ctx.conf,
-                                ctx.week_games,
-                                ctx.region,
-                                ctx.vary_direct,
-                                &ctx.trace_buf,
-                            );
-                        }
-                    }
-                }
-
-                if let Some(v_sov) = verified_sov_split {
-                    let mult = allowed_count(ctx.region[v_sov]) as usize;
-                    if ctx.direct_combos.saturating_mul(mult) <= 243 {
-                        return SweepOutcome::PromoteSovVar(v_sov);
-                    }
-                }
-
-                let promote_fallback = |v_opt: Option<usize>, dc: usize, reg: &[u8]| -> SweepOutcome {
-                    if let Some(v_sov) = v_opt {
-                        let mult = allowed_count(reg[v_sov]) as usize;
-                        if dc.saturating_mul(mult) <= 2_187 {
-                            return SweepOutcome::PromoteSovVar(v_sov);
-                        }
-                    }
-                    SweepOutcome::Fail
-                };
-
-                if ctx.post_non_team_open.is_empty() {
-                    return promote_fallback(verified_sov_split, ctx.direct_combos, ctx.region);
-                }
-
-                let repair_seed = worst_non_varied.as_ref().unwrap_or(&work_states[0]);
-                let mut repaired = repair_later_state_for_leaf(
-                    ctx.idx,
-                    repair_seed,
-                    ctx.post_non_team_open,
-                    ctx.rules,
-                    ctx.team,
-                    ctx.g_t,
-                    ctx.conf,
-                    ctx.own_div,
-                    ctx.target,
-                    ctx.want_make,
-                    ctx.target_pts,
-                    Some(ctx.target_cpts),
-                );
-                if repaired.is_none() {
-                    let mut alt_seed = ctx.alt_later.clone();
-                    if let Some(ref wnv) = worst_non_varied {
-                        for &wg in ctx.week_games {
-                            alt_seed.apply(ctx.idx, wg, wnv.result[wg], None);
-                        }
-                    } else {
-                        for (v, &wg) in ctx.week_games.iter().enumerate() {
-                            alt_seed.apply(ctx.idx, wg, cur_week[v], None);
-                        }
-                    }
-                    repaired = repair_later_state_for_leaf(
-                        ctx.idx,
-                        &alt_seed,
-                        ctx.post_non_team_open,
-                        ctx.rules,
-                        ctx.team,
-                        ctx.g_t,
-                        ctx.conf,
-                        ctx.own_div,
-                        ctx.target,
-                        ctx.want_make,
-                        ctx.alt_pts,
-                        Some(ctx.alt_cpts),
-                    );
-                }
-                let Some(mut full_res) = repaired else {
-                    return promote_fallback(verified_sov_split, ctx.direct_combos, ctx.region);
-                };
-                if portfolio.len() < 4 {
-                    relax_post_week_witness(
-                        ctx.idx,
-                        ctx.baseline,
-                        ctx.rules,
-                        ctx.team,
-                        ctx.target,
-                        ctx.want_make,
-                        ctx.post_non_team_open,
-                        &mut full_res,
-                        &mut ctx.relax_scratch,
-                    );
-                }
-
-                let mut new_later = ctx.baseline.clone();
-                for g in 0..ctx.idx.game_ids.len() {
-                    if new_later.result[g] == Outcome::Unplayed && !ctx.in_week[g] {
-                        new_later.apply(ctx.idx, g, full_res[g], None);
-                    }
-                }
-                let mut new_ws = new_later.clone();
-                for (v, &wg) in ctx.week_games.iter().enumerate() {
-                    new_ws.apply(ctx.idx, wg, cur_week[v], None);
-                }
-                ctx.trace_buf.clear();
-                if !verify_completion(
-                    ctx.idx,
-                    &new_ws,
-                    ctx.rules,
-                    ctx.team,
-                    ctx.target,
-                    ctx.want_make,
-                    false,
-                    Some(&mut ctx.trace_buf),
-                ) {
-                    return promote_fallback(verified_sov_split, ctx.direct_combos, ctx.region);
-                }
-
-                // Did `new_later` introduce any new club into `crossing` or invalidate a collapsed Tie?
-                let mut expanded = false;
-                for i in ctx.idx.conf_teams[ctx.conf].iter() {
-                    if i == ctx.team
-                        || ctx.crossing.contains(i)
-                        || (ctx.target == ClinchTarget::Division
-                            && ctx.idx.div_of[i] != ctx.own_div)
-                    {
-                        continue;
-                    }
-                    let g_i = i64::from(ctx.idx.scheduled_games_count[i]);
-                    let i_lo = new_later.pct_num(i) + ctx.min_add[i];
-                    let i_hi = new_later.pct_num(i) + ctx.max_add[i];
-                    if i_lo * ctx.g_t <= ctx.t_hi * g_i && i_hi * ctx.g_t >= ctx.t_lo * g_i {
-                        expanded = true;
-                        break;
-                    }
-                }
-                if !expanded {
-                    let single_slice = std::slice::from_ref(&new_later);
-                    for (v, &wg) in ctx.week_games.iter().enumerate() {
-                        if ctx.sweep_masks[v] != ctx.region[v] {
-                            let sm_new = collapse_below_tie_mask(
-                                ctx.idx,
-                                single_slice,
-                                ctx.team,
-                                ctx.g_t,
-                                ctx.conf,
-                                ctx.own_div,
-                                ctx.target,
-                                ctx.t_lo,
-                                ctx.max_add,
-                                wg,
-                                ctx.region[v],
-                            );
-                            if (ctx.sweep_masks[v] & sm_new) != sm_new {
-                                expanded = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-                if expanded {
-                    if portfolio.len() >= MAX_PORTFOLIO_STATES {
-                        return promote_fallback(verified_sov_split, ctx.direct_combos, ctx.region);
-                    }
-                    portfolio.push(new_later);
-                    return SweepOutcome::RestartCrossing;
-                }
-                let new_abs = compute_edge_disjoint_out_of_conf_absorbers(
-                    ctx.idx,
-                    &new_ws,
-                    ctx.post_non_team_open,
-                    ctx.conf,
-                    ctx.week_games,
-                    ctx.region,
-                    ctx.full_sov_vary,
-                );
-                if !sov_sos_invariant_across_non_varied(
-                    ctx.idx,
-                    &new_ws,
-                    ctx.week_games,
-                    ctx.region,
-                    ctx.full_sov_vary,
-                    &new_abs,
-                    &ctx.trace_buf,
-                ) {
-                    if let Some(v_sov) = pick_critical_non_varied_sov_game(
-                        ctx.idx,
-                        &new_ws,
-                        ctx.post_non_team_open,
-                        ctx.conf,
-                        ctx.week_games,
-                        ctx.region,
-                        ctx.vary_direct,
-                        &ctx.trace_buf,
-                    ) {
-                        let mult = allowed_count(ctx.region[v_sov]) as usize;
-                        if ctx.direct_combos.saturating_mul(mult) <= 2_187 {
-                            if portfolio.len() < MAX_PORTFOLIO_STATES {
-                                portfolio.push(new_later);
-                            }
-                            return SweepOutcome::PromoteSovVar(v_sov);
-                        }
-                    }
-                    return SweepOutcome::Fail;
-                }
-                if portfolio.len() < MAX_PORTFOLIO_STATES {
-                    portfolio.push(new_later);
-                    work_states.push(new_ws);
-                    ws_absorbed.push(new_abs);
-                } else {
-                    let last = MAX_PORTFOLIO_STATES - 1;
-                    portfolio[last] = new_later;
-                    work_states[last] = new_ws;
-                    ws_absorbed[last] = new_abs;
-                }
-                return SweepOutcome::Ok;
-            }
-
-            if !ctx.vary_direct[pos] {
-                return sweep_rec(ctx, portfolio, work_states, ws_absorbed, cur_week, pos + 1);
-            }
-            let wg = ctx.week_games[pos];
-            let mask = ctx.sweep_masks[pos];
-            let prev_cw = cur_week[pos];
-            for (bit, out) in [
-                (MASK_HOME, Outcome::HomeWin),
-                (MASK_AWAY, Outcome::AwayWin),
-                (MASK_TIE, Outcome::Tie),
-            ] {
-                if (mask & bit) == 0 {
-                    continue;
-                }
-                cur_week[pos] = out;
-                for ws in work_states.iter_mut() {
-                    ws.apply(ctx.idx, wg, out, None);
-                }
-                let res = sweep_rec(ctx, portfolio, work_states, ws_absorbed, cur_week, pos + 1);
-                for ws in work_states.iter_mut() {
-                    ws.unapply(ctx.idx, wg);
-                }
-                match res {
-                    SweepOutcome::Ok => {}
-                    other => {
-                        cur_week[pos] = prev_cw;
-                        return other;
-                    }
-                }
-            }
-            cur_week[pos] = prev_cw;
-            SweepOutcome::Ok
-        }
-
-        let prev_len = portfolio.len();
-        let mut ctx = PortCtx {
-            idx,
-            baseline,
-            in_week: &in_week,
-            post_non_team_open,
-            rules,
-            team,
-            g_t,
-            conf,
-            own_div,
-            t_lo,
-            t_hi,
-            min_add: &min_add,
-            max_add: &max_add,
-            target_pts: &target_pts,
-            target_cpts: &target_cpts,
-            alt_later,
-            alt_pts: &alt_pts,
-            alt_cpts: &alt_cpts,
-            crossing,
-            target,
-            want_make,
-            week_games,
-            region,
-            sweep_masks: &sweep_masks,
-            vary_direct: &vary_direct,
-            full_sov_vary: &full_sov_vary,
-            direct_combos,
-            trace_buf: Vec::new(),
-            relax_scratch: SeasonState::new(idx),
-        };
-
-        match sweep_rec(&mut ctx, portfolio, &mut work_states, &mut ws_absorbed, &mut cur_week, 0) {
-            SweepOutcome::Ok => return true,
-            SweepOutcome::RestartCrossing => continue 'restart,
-            SweepOutcome::PromoteSovVar(v_sov) => {
-                forced_vary[v_sov] = true;
-                continue 'restart;
-            }
-            SweepOutcome::Fail => {
-                portfolio.truncate(prev_len);
-                return false;
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn compute_edge_disjoint_out_of_conf_absorbers(
-    idx: &SeasonIndex,
-    state: &SeasonState,
-    post_non_team_open: &[usize],
-    conf: usize,
-    week_games: &[usize],
-    region: &[u8],
-    vary: &[bool],
-) -> Vec<bool> {
-    let w = week_games.len();
-    let mut absorbed = vec![false; w];
-    if post_non_team_open.is_empty() {
-        return absorbed;
-    }
-    let num_games = idx.game_ids.len();
-    let mut in_post_other = vec![false; num_games];
-    let mut cap_h_to_a = vec![0u8; num_games];
-    let mut cap_a_to_h = vec![0u8; num_games];
-    let mut is_tie_edge = vec![false; num_games];
-    for &g in post_non_team_open {
-        if idx.conf_of[idx.home[g]] != conf && idx.conf_of[idx.away[g]] != conf {
-            in_post_other[g] = true;
-            match state.result[g] {
-                Outcome::HomeWin => cap_h_to_a[g] = 2,
-                Outcome::AwayWin => cap_a_to_h[g] = 2,
-                Outcome::Tie => {
-                    cap_h_to_a[g] = 1;
-                    cap_a_to_h[g] = 1;
-                    is_tie_edge[g] = true;
-                }
-                Outcome::Unplayed => {}
-            }
-        }
-    }
-
-    let reserve_unit_path =
-        |src: usize, dst: usize, cap_ha: &mut [u8], cap_ah: &mut [u8]| -> bool {
-            let mut visited: u64 = 1u64 << src;
-            let mut queue = [0usize; MAX_TEAMS];
-            let (mut qh, mut qt) = (0usize, 1usize);
-            queue[0] = src;
-            let mut parent_u = [0usize; MAX_TEAMS];
-            let mut parent_g = [0usize; MAX_TEAMS];
-            let mut reached = false;
-            'bfs: while qh < qt {
-                let u = queue[qh];
-                qh += 1;
-                for &g in &idx.team_games[u] {
-                    if !in_post_other[g] {
-                        continue;
-                    }
-                    let u_cap = if idx.home[g] == u {
-                        cap_ha[g]
-                    } else {
-                        cap_ah[g]
-                    };
-                    if u_cap == 0 {
-                        continue;
-                    }
-                    let v = idx.opponent(g, u);
-                    if (visited & (1u64 << v)) != 0 {
-                        continue;
-                    }
-                    visited |= 1u64 << v;
-                    parent_u[v] = u;
-                    parent_g[v] = g;
-                    if v == dst {
-                        reached = true;
-                        break 'bfs;
-                    }
-                    queue[qt] = v;
-                    qt += 1;
-                }
-            }
-            if !reached {
-                return false;
-            }
-            let mut cur = dst;
-            while cur != src {
-                let g = parent_g[cur];
-                let u = parent_u[cur];
-                if is_tie_edge[g] {
-                    cap_ha[g] = 0;
-                    cap_ah[g] = 0;
-                } else if idx.home[g] == u {
-                    cap_ha[g] -= 1;
-                } else {
-                    cap_ah[g] -= 1;
-                }
-                cur = u;
-            }
-            true
-        };
-
-    // Process week games needing fewer total 1-point paths first, breaking ties in favor of
-    // `Outcome::Tie` (which splits 1 unit in `h -> a` and 1 unit in `a -> h` across opposite directions).
-    let mut candidates: Vec<(u8, u8, usize)> = Vec::with_capacity(w);
-    for (v, &wg) in week_games.iter().enumerate() {
-        if vary[v] || allowed_count(region[v]) <= 1 {
-            continue;
-        }
-        let h = idx.home[wg];
-        let a = idx.away[wg];
-        if idx.conf_of[h] == conf || idx.conf_of[a] == conf {
-            continue;
-        }
-        let (units, tie_prio) = match state.result[wg] {
-            Outcome::HomeWin => (if (region[v] & MASK_AWAY) != 0 { 2 } else { 1 }, 1),
-            Outcome::AwayWin => (if (region[v] & MASK_HOME) != 0 { 2 } else { 1 }, 1),
-            Outcome::Tie => {
-                let u_h = u8::from((region[v] & MASK_HOME) != 0);
-                let u_a = u8::from((region[v] & MASK_AWAY) != 0);
-                (u_h + u_a, 0)
-            }
-            Outcome::Unplayed => continue,
-        };
-        candidates.push((units, tie_prio, v));
-    }
-    candidates.sort_unstable();
-
-    for &(units, _, v) in &candidates {
-        let wg = week_games[v];
-        let h = idx.home[wg];
-        let a = idx.away[wg];
-        let snap_ha = cap_h_to_a.clone();
-        let snap_ah = cap_a_to_h.clone();
-        let ok = match state.result[wg] {
-            Outcome::HomeWin => (0..units)
-                .all(|_| reserve_unit_path(a, h, &mut cap_h_to_a, &mut cap_a_to_h)),
-            Outcome::AwayWin => (0..units)
-                .all(|_| reserve_unit_path(h, a, &mut cap_h_to_a, &mut cap_a_to_h)),
-            Outcome::Tie => {
-                let ok_h = (region[v] & MASK_HOME) == 0
-                    || reserve_unit_path(h, a, &mut cap_h_to_a, &mut cap_a_to_h);
-                ok_h && ((region[v] & MASK_AWAY) == 0
-                    || reserve_unit_path(a, h, &mut cap_h_to_a, &mut cap_a_to_h))
-            }
-            Outcome::Unplayed => false,
-        };
-        if ok {
-            absorbed[v] = true;
-        } else {
-            cap_h_to_a = snap_ha;
-            cap_a_to_h = snap_ah;
-        }
-    }
-    absorbed
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_worst_non_varied_state(
-    idx: &SeasonIndex,
-    state: &SeasonState,
-    post_non_team_open: &[usize],
-    conf: usize,
-    week_games: &[usize],
-    region: &[u8],
-    vary_direct: &[bool],
-    trace_buf: &[StepDecision],
-) -> Option<SeasonState> {
-    let absorbed = compute_edge_disjoint_out_of_conf_absorbers(
-        idx,
-        state,
-        post_non_team_open,
-        conf,
-        week_games,
-        region,
-        vary_direct,
-    );
-    for dec in trace_buf {
-        let is_sov = match dec.step {
-            DecisionKind::Step(StepId::StrengthOfVictory) => true,
-            DecisionKind::Step(StepId::StrengthOfSchedule) => false,
-            _ => continue,
-        };
-        let Some(rep) = dec.survivors.first() else {
-            continue;
-        };
-        let weight_opp = |c: usize, o: usize| -> i64 {
-            if is_sov {
-                if (state.beaten_mask[c] & (1u64 << o)) != 0 {
-                    i64::from(state.h2h_w[c * MAX_TEAMS + o])
-                } else {
-                    0
-                }
-            } else if (state.played_opp_mask[c] & (1u64 << o)) != 0 {
-                i64::from(state.played_opp_count[c * MAX_TEAMS + o])
-            } else {
-                0
-            }
-        };
-        let ratio_of = |c: usize| -> (i64, i64) {
-            let mask = if is_sov {
-                state.beaten_mask[c]
-            } else {
-                state.played_opp_mask[c]
-            };
-            let mut a = 0i64;
-            let mut b = 0i64;
-            for o in ClubSet(mask).iter() {
-                let w = weight_opp(c, o);
-                a += w * state.pct_num(o);
-                b += w * state.pct_den(o);
-            }
-            if is_sov && b == 0 {
-                b = 1;
-            }
-            (a, b)
-        };
-        let (num_r, den_r) = ratio_of(rep);
-        if den_r == 0 {
-            continue;
-        }
-        for c in dec.clubs.iter() {
-            if c == rep {
-                continue;
-            }
-            let (num_c, den_c) = ratio_of(c);
-            if den_c == 0 {
-                continue;
-            }
-            let cur_d = num_r * den_c - num_c * den_r;
-            let mut min_shift = 0i64;
-            let mut worst_outs: Vec<(usize, Outcome)> = Vec::new();
-            for (v, &wg) in week_games.iter().enumerate() {
-                if vary_direct[v] || absorbed[v] || allowed_count(region[v]) <= 1 {
-                    continue;
-                }
-                let h = idx.home[wg];
-                let a = idx.away[wg];
-                let coef = (weight_opp(rep, h) - weight_opp(rep, a)) * den_c
-                    - (weight_opp(c, h) - weight_opp(c, a)) * den_r;
-                if coef == 0 {
-                    continue;
-                }
-                let p0 = i64::from(state.result[wg].home_points());
-                let mut best_val = i64::MAX;
-                let mut best_out = state.result[wg];
-                for (bit, p, out) in [
-                    (MASK_HOME, 2i64, Outcome::HomeWin),
-                    (MASK_AWAY, 0i64, Outcome::AwayWin),
-                    (MASK_TIE, 1i64, Outcome::Tie),
-                ] {
-                    if (region[v] & bit) != 0 {
-                        let val = if dec.survivors.contains(c) {
-                            -(coef * (p - p0)).abs()
-                        } else {
-                            coef * (p - p0)
-                        };
-                        if val < best_val {
-                            best_val = val;
-                            best_out = out;
-                        }
-                    }
-                }
-                min_shift += best_val;
-                if best_out != state.result[wg] {
-                    worst_outs.push((wg, best_out));
-                }
-            }
-            let violated = if dec.survivors.contains(c) {
-                cur_d != 0 || min_shift < 0
-            } else {
-                cur_d + min_shift < 1
-            };
-            if violated && !worst_outs.is_empty() {
-                let mut worst_st = state.clone();
-                for (wg, out) in worst_outs {
-                    worst_st.unapply(idx, wg);
-                    worst_st.apply(idx, wg, out, None);
-                }
-                return Some(worst_st);
-            }
-        }
-    }
-    None
-}
-
-#[allow(clippy::too_many_arguments)]
-fn pick_critical_non_varied_sov_game(
-    idx: &SeasonIndex,
-    state: &SeasonState,
-    post_non_team_open: &[usize],
-    conf: usize,
-    week_games: &[usize],
-    region: &[u8],
-    vary_direct: &[bool],
-    trace_buf: &[StepDecision],
-) -> Option<usize> {
-    let absorbed = compute_edge_disjoint_out_of_conf_absorbers(
-        idx,
-        state,
-        post_non_team_open,
-        conf,
-        week_games,
-        region,
-        vary_direct,
-    );
-    let mut best_v: Option<usize> = None;
-    let mut best_impact = 0i64;
-    for dec in trace_buf {
-        let is_sov = match dec.step {
-            DecisionKind::Step(StepId::StrengthOfVictory) => true,
-            DecisionKind::Step(StepId::StrengthOfSchedule) => false,
-            _ => continue,
-        };
-        let Some(rep) = dec.survivors.first() else {
-            continue;
-        };
-        let w_opp = |c: usize, o: usize| -> i64 {
-            if is_sov {
-                if (state.beaten_mask[c] & (1u64 << o)) != 0 {
-                    i64::from(state.h2h_w[c * MAX_TEAMS + o])
-                } else {
-                    0
-                }
-            } else if (state.played_opp_mask[c] & (1u64 << o)) != 0 {
-                i64::from(state.played_opp_count[c * MAX_TEAMS + o])
-            } else {
-                0
-            }
-        };
-        for (v, &wg) in week_games.iter().enumerate() {
-            if vary_direct[v] || absorbed[v] || allowed_count(region[v]) <= 1 {
-                continue;
-            }
-            let h = idx.home[wg];
-            let a = idx.away[wg];
-            let mut imp = (w_opp(rep, h) - w_opp(rep, a)).abs();
-            for c in dec.clubs.iter() {
-                if c != rep {
-                    imp += (w_opp(c, h) - w_opp(c, a)).abs();
-                }
-            }
-            if imp > best_impact {
-                best_impact = imp;
-                best_v = Some(v);
-            }
-        }
-    }
-    best_v
+    (region, if with_raw { raw_witness_results.to_vec() } else { witness_results.to_vec() })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5796,138 +4909,6 @@ fn augment_match_target_pts(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn repair_later_state_for_leaf(
-    idx: &SeasonIndex,
-    leaf_state: &SeasonState,
-    post_non_team_open: &[usize],
-    rules: &RulesModule,
-    team: usize,
-    g_t: i64,
-    conf: usize,
-    own_div: usize,
-    target: ClinchTarget,
-    want_make: bool,
-    target_pts: &[i64; MAX_TEAMS],
-    target_cpts: Option<&[i64; MAX_TEAMS]>,
-) -> Option<Vec<Outcome>> {
-    let mut cand = leaf_state.clone();
-    if augment_match_target_pts(
-        idx,
-        &mut cand,
-        post_non_team_open,
-        team,
-        g_t,
-        conf,
-        own_div,
-        target,
-        want_make,
-        target_pts,
-        target_cpts,
-    ) {
-        if verify_completion(idx, &cand, rules, team, target, want_make, false, None) {
-            return Some(cand.result.clone());
-        }
-        if polish_post_week_sov_in_place(
-            idx,
-            &mut cand,
-            post_non_team_open,
-            rules,
-            team,
-            g_t,
-            conf,
-            own_div,
-            target,
-            want_make,
-        ) {
-            return Some(cand.result.clone());
-        }
-    }
-    let t_pts = cand.pct_num(team);
-
-    let violation = |st: &SeasonState| -> i64 {
-        let mut pen = 0i64;
-        for r in idx.conf_teams[conf].iter() {
-            if r == team || (target == ClinchTarget::Division && idx.div_of[r] != own_div) {
-                continue;
-            }
-            let g_r = i64::from(idx.scheduled_games_count[r]);
-            let d = st.pct_num(r) * g_t - t_pts * g_r;
-            if want_make {
-                if d > 0 {
-                    pen += 10_000 + 500 * d;
-                } else if d == 0 {
-                    pen += 2_000;
-                }
-            } else if d <= 0 {
-                pen += 2_000 + 200 * (-d);
-            }
-        }
-        pen
-    };
-
-    let mut cur_pen = violation(&cand);
-    for _step in 0..12 {
-        let mut active_rivals = 0u64;
-        for r in idx.conf_teams[conf].iter() {
-            if r == team || (target == ClinchTarget::Division && idx.div_of[r] != own_div) {
-                continue;
-            }
-            let g_r = i64::from(idx.scheduled_games_count[r]);
-            let d = cand.pct_num(r) * g_t - t_pts * g_r;
-            if (want_make && d >= 0) || (!want_make && d <= 0) {
-                active_rivals |= 1u64 << r;
-            }
-        }
-        let mut best_flip: Option<(usize, Outcome, i64)> = None;
-        for &g in post_non_team_open {
-            let h = idx.home[g];
-            let a = idx.away[g];
-            if (active_rivals & ((1u64 << h) | (1u64 << a))) == 0 {
-                continue;
-            }
-            let prev = cand.result[g];
-            cand.unapply(idx, g);
-            for try_out in [Outcome::HomeWin, Outcome::AwayWin, Outcome::Tie] {
-                if try_out == prev {
-                    continue;
-                }
-                cand.apply(idx, g, try_out, None);
-                if verify_completion(idx, &cand, rules, team, target, want_make, false, None) {
-                    return Some(cand.result.clone());
-                }
-                let p = violation(&cand);
-                cand.unapply(idx, g);
-                if p < cur_pen && best_flip.is_none_or(|(_, _, bp)| p < bp) {
-                    best_flip = Some((g, try_out, p));
-                }
-            }
-            cand.apply(idx, g, prev, None);
-        }
-        let Some((bg, bout, bpen)) = best_flip else {
-            break;
-        };
-        cand.unapply(idx, bg);
-        cand.apply(idx, bg, bout, None);
-        cur_pen = bpen;
-    }
-    if polish_post_week_sov_in_place(
-        idx,
-        &mut cand,
-        post_non_team_open,
-        rules,
-        team,
-        g_t,
-        conf,
-        own_div,
-        target,
-        want_make,
-    ) {
-        return Some(cand.result.clone());
-    }
-    None
-}
-
-#[allow(clippy::too_many_arguments)]
 fn later_state_holds_for_region(
     idx: &SeasonIndex,
     later_state: &SeasonState,
@@ -5971,372 +4952,6 @@ fn later_state_holds_for_region(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn region_holds_in_witness(
-    idx: &SeasonIndex,
-    later_state: &SeasonState,
-    post_non_team_open: &[usize],
-    rules: &RulesModule,
-    team: usize,
-    target: ClinchTarget,
-    want_make: bool,
-    week_games: &[usize],
-    witness_results: &[Outcome],
-    region: &[u8],
-) -> bool {
-    if region_holds_by_strict_points(
-        idx,
-        later_state,
-        rules,
-        team,
-        target,
-        want_make,
-        week_games,
-        region,
-    ) {
-        return true;
-    }
-
-    let g_t = i64::from(idx.scheduled_games_count[team]);
-    if g_t == 0 {
-        return false;
-    }
-
-    let mut min_add = [0i64; MAX_TEAMS];
-    let mut max_add = [0i64; MAX_TEAMS];
-    for (v, &wg) in week_games.iter().enumerate() {
-        let m = region[v];
-        let h = idx.home[wg];
-        let a = idx.away[wg];
-        let mut h_lo = 2i64;
-        let mut h_hi = 0i64;
-        let mut a_lo = 2i64;
-        let mut a_hi = 0i64;
-        if (m & MASK_HOME) != 0 {
-            h_lo = h_lo.min(2);
-            h_hi = h_hi.max(2);
-            a_lo = a_lo.min(0);
-            a_hi = a_hi.max(0);
-        }
-        if (m & MASK_AWAY) != 0 {
-            h_lo = h_lo.min(0);
-            h_hi = h_hi.max(0);
-            a_lo = a_lo.min(2);
-            a_hi = a_hi.max(2);
-        }
-        if (m & MASK_TIE) != 0 {
-            h_lo = h_lo.min(1);
-            h_hi = h_hi.max(1);
-            a_lo = a_lo.min(1);
-            a_hi = a_hi.max(1);
-        }
-        min_add[h] += h_lo;
-        max_add[h] += h_hi;
-        min_add[a] += a_lo;
-        max_add[a] += a_hi;
-    }
-
-    let conf = idx.conf_of[team];
-    let own_div = idx.div_of[team];
-    let t_lo = later_state.pct_num(team) + min_add[team];
-    let t_hi = later_state.pct_num(team) + max_add[team];
-
-    let mut crossing = ClubSet::singleton(team);
-    for i in idx.conf_teams[conf].iter() {
-        if i == team || (target == ClinchTarget::Division && idx.div_of[i] != own_div) {
-            continue;
-        }
-        let g_i = i64::from(idx.scheduled_games_count[i]);
-        let i_lo = later_state.pct_num(i) + min_add[i];
-        let i_hi = later_state.pct_num(i) + max_add[i];
-        if i_lo * g_t <= t_hi * g_i && i_hi * g_t >= t_lo * g_i {
-            crossing.insert(i);
-        }
-    }
-
-    let w = week_games.len();
-    let single_state = std::slice::from_ref(later_state);
-    let mut vary_direct = vec![false; w];
-    let mut sweep_masks = region.to_vec();
-    let mut full_sov_vary = vec![false; w];
-    let mut direct_combos = 1usize;
-    for (v, &wg) in week_games.iter().enumerate() {
-        let sm = collapse_below_tie_mask(
-            idx,
-            single_state,
-            team,
-            g_t,
-            conf,
-            own_div,
-            target,
-            t_lo,
-            &max_add,
-            wg,
-            region[v],
-        );
-        sweep_masks[v] = sm;
-        let cnt = allowed_count(sm) as usize;
-        if cnt > 1 && (crossing.contains(idx.home[wg]) || crossing.contains(idx.away[wg])) {
-            vary_direct[v] = true;
-            full_sov_vary[v] = sm == region[v];
-            direct_combos = direct_combos.saturating_mul(cnt);
-        }
-    }
-
-    const MAX_SWEEP_COMBOS: usize = 6_561;
-    if direct_combos > MAX_SWEEP_COMBOS {
-        return later_state_holds_for_region(
-            idx,
-            later_state,
-            rules,
-            team,
-            target,
-            want_make,
-            week_games,
-            region,
-            8_192,
-            Some(Instant::now() + Duration::from_millis(15)),
-        );
-    }
-
-    let mut base_direct = later_state.clone();
-    for (v, &wg) in week_games.iter().enumerate() {
-        if !vary_direct[v] {
-            base_direct.apply(
-                idx,
-                wg,
-                representative_outcome(sweep_masks[v], witness_results[wg]),
-                None,
-            );
-        }
-    }
-
-    let absorbed = compute_edge_disjoint_out_of_conf_absorbers(
-        idx,
-        &base_direct,
-        post_non_team_open,
-        conf,
-        week_games,
-        region,
-        &full_sov_vary,
-    );
-
-    let mut saw_sov_or_sos = false;
-    let mut sov_active_clubs = 0u64;
-    let mut trace_buf = Vec::new();
-    let direct_ok = sweep_varied_games(
-        idx,
-        &mut base_direct,
-        rules,
-        team,
-        target,
-        want_make,
-        week_games,
-        region,
-        &sweep_masks,
-        &vary_direct,
-        &full_sov_vary,
-        &absorbed,
-        0,
-        &mut saw_sov_or_sos,
-        &mut sov_active_clubs,
-        &mut trace_buf,
-    );
-    if !direct_ok {
-        return false;
-    }
-    if !saw_sov_or_sos {
-        return true;
-    }
-
-    let sov_clubs_set = if sov_active_clubs != 0 {
-        ClubSet(sov_active_clubs)
-    } else {
-        crossing
-    };
-    let direct_touches_sov_clubs = (0..w).any(|v| {
-        vary_direct[v]
-            && (sov_clubs_set.0 & ((1u64 << idx.home[week_games[v]]) | (1u64 << idx.away[week_games[v]])))
-                != 0
-    });
-    let mut sov_opp_mask = 0u64;
-    for c in sov_clubs_set.iter() {
-        sov_opp_mask |= idx.scheduled_opp_mask[c];
-    }
-    let mut sov_den = [0i64; MAX_TEAMS];
-    let mut sos_den = [0i64; MAX_TEAMS];
-    if !direct_touches_sov_clubs {
-        for c in sov_clubs_set.iter() {
-            let mut bd = 0i64;
-            for o in ClubSet(base_direct.beaten_mask[c]).iter() {
-                bd += i64::from(base_direct.h2h_w[c * MAX_TEAMS + o]) * base_direct.pct_den(o);
-            }
-            sov_den[c] = if bd == 0 { 1 } else { bd };
-            let mut sd = 0i64;
-            for o in ClubSet(base_direct.played_opp_mask[c]).iter() {
-                sd += i64::from(base_direct.played_opp_count[c * MAX_TEAMS + o])
-                    * base_direct.pct_den(o);
-            }
-            sos_den[c] = if sd == 0 { 1 } else { sd };
-        }
-    }
-    let has_diff_impact = |h: usize, a: usize| -> bool {
-        if (sov_clubs_set.0 & ((1u64 << h) | (1u64 << a))) != 0 {
-            return true;
-        }
-        if direct_touches_sov_clubs {
-            return (sov_opp_mask & ((1u64 << h) | (1u64 << a))) != 0;
-        }
-        let Some(c0) = sov_clubs_set.first() else {
-            return false;
-        };
-        let sov_d0 = i64::from(base_direct.h2h_w[c0 * MAX_TEAMS + h])
-            - i64::from(base_direct.h2h_w[c0 * MAX_TEAMS + a]);
-        let sos_d0 = i64::from(base_direct.played_opp_count[c0 * MAX_TEAMS + h])
-            - i64::from(base_direct.played_opp_count[c0 * MAX_TEAMS + a]);
-        for c in sov_clubs_set.iter() {
-            if c == c0 {
-                continue;
-            }
-            let sov_dc = i64::from(base_direct.h2h_w[c * MAX_TEAMS + h])
-                - i64::from(base_direct.h2h_w[c * MAX_TEAMS + a]);
-            if sov_d0 * sov_den[c] != sov_dc * sov_den[c0] {
-                return true;
-            }
-            let sos_dc = i64::from(base_direct.played_opp_count[c * MAX_TEAMS + h])
-                - i64::from(base_direct.played_opp_count[c * MAX_TEAMS + a]);
-            if sos_d0 * sos_den[c] != sos_dc * sos_den[c0] {
-                return true;
-            }
-        }
-        false
-    };
-    let mut vary_sov = vec![false; w];
-    let mut full_all_vary = vec![false; w];
-    let mut sov_combos = 1usize;
-    for (v, &wg) in week_games.iter().enumerate() {
-        let cnt = allowed_count(region[v]) as usize;
-        let touches_opp = has_diff_impact(idx.home[wg], idx.away[wg]);
-        if cnt > 1 && (vary_direct[v] || (!absorbed[v] && touches_opp) || sweep_masks[v] != region[v]) {
-            vary_sov[v] = true;
-            full_all_vary[v] = true;
-            sov_combos = sov_combos.saturating_mul(cnt);
-        } else if absorbed[v] {
-            // Absorbed NFC game does not need to vary in `sweep_varied_games` nor in `sov_sos_invariant_across_non_varied`!
-            full_all_vary[v] = true;
-        }
-    }
-    if sov_combos > MAX_SWEEP_COMBOS {
-        return later_state_holds_for_region(
-            idx,
-            later_state,
-            rules,
-            team,
-            target,
-            want_make,
-            week_games,
-            region,
-            8_192,
-            Some(Instant::now() + Duration::from_millis(15)),
-        );
-    }
-
-    let mut base_sov = later_state.clone();
-    for (v, &wg) in week_games.iter().enumerate() {
-        if !vary_sov[v] {
-            base_sov.apply(
-                idx,
-                wg,
-                representative_outcome(region[v], witness_results[wg]),
-                None,
-            );
-        }
-    }
-    let absorbed_sov = compute_edge_disjoint_out_of_conf_absorbers(
-        idx,
-        &base_sov,
-        post_non_team_open,
-        conf,
-        week_games,
-        region,
-        &full_all_vary,
-    );
-    let mut second_saw_sov = false;
-    let mut dummy_clubs = 0u64;
-    let sov_ok = sweep_varied_games(
-        idx,
-        &mut base_sov,
-        rules,
-        team,
-        target,
-        want_make,
-        week_games,
-        region,
-        region,
-        &vary_sov,
-        &full_all_vary,
-        &absorbed_sov,
-        0,
-        &mut second_saw_sov,
-        &mut dummy_clubs,
-        &mut trace_buf,
-    );
-    sov_ok && !second_saw_sov
-}
-
-#[allow(clippy::too_many_arguments)]
-fn collapse_below_tie_mask(
-    idx: &SeasonIndex,
-    states: &[SeasonState],
-    team: usize,
-    g_t: i64,
-    conf: usize,
-    own_div: usize,
-    target: ClinchTarget,
-    t_lo: i64,
-    max_add: &[i64; MAX_TEAMS],
-    wg: usize,
-    m: u8,
-) -> u8 {
-    if (m & MASK_TIE) == 0 || allowed_count(m) <= 1 {
-        return m;
-    }
-    let h = idx.home[wg];
-    let a = idx.away[wg];
-    if h == team || a == team {
-        return m;
-    }
-    let h_wg_hi = if (m & MASK_HOME) != 0 { 2 } else { 1 };
-    let a_wg_hi = if (m & MASK_AWAY) != 0 { 2 } else { 1 };
-    let other_max_h = max_add[h] - h_wg_hi;
-    let other_max_a = max_add[a] - a_wg_hi;
-
-    let strictly_below = |c: usize, other_max: i64, pts_add: i64| -> bool {
-        if idx.conf_of[c] != conf
-            || (target == ClinchTarget::Division && idx.div_of[c] != own_div)
-        {
-            return true;
-        }
-        let g_c = i64::from(idx.scheduled_games_count[c]);
-        states
-            .iter()
-            .all(|st| (st.pct_num(c) + other_max + pts_add) * g_t < t_lo * g_c)
-    };
-
-    if !strictly_below(h, other_max_h, 1) || !strictly_below(a, other_max_a, 1) {
-        return m;
-    }
-    if (m & MASK_HOME) != 0 && strictly_below(h, other_max_h, 2) && strictly_below(a, other_max_a, 0)
-    {
-        return m & !MASK_TIE;
-    }
-    if (m & MASK_AWAY) != 0 && strictly_below(h, other_max_h, 0) && strictly_below(a, other_max_a, 2)
-    {
-        return m & !MASK_TIE;
-    }
-    m
-}
-
 #[inline]
 fn representative_outcome(mask: u8, preferred: Outcome) -> Outcome {
     let pref_bit = match preferred {
@@ -6354,264 +4969,6 @@ fn representative_outcome(mask: u8, preferred: Outcome) -> Outcome {
     } else {
         Outcome::Tie
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn sweep_varied_games(
-    idx: &SeasonIndex,
-    state: &mut SeasonState,
-    rules: &RulesModule,
-    team: usize,
-    target: ClinchTarget,
-    want_make: bool,
-    week_games: &[usize],
-    region: &[u8],
-    sweep_masks: &[u8],
-    vary: &[bool],
-    full_sov_vary: &[bool],
-    absorbed: &[bool],
-    pos: usize,
-    saw_sov_or_sos: &mut bool,
-    sov_active_clubs: &mut u64,
-    trace_buf: &mut Vec<StepDecision>,
-) -> bool {
-    if pos == week_games.len() {
-        trace_buf.clear();
-        let ok = verify_completion(
-            idx,
-            state,
-            rules,
-            team,
-            target,
-            want_make,
-            false,
-            Some(trace_buf),
-        );
-        if ok && !*saw_sov_or_sos {
-            for d in trace_buf.iter() {
-                if matches!(
-                    d.step,
-                    DecisionKind::Step(StepId::StrengthOfVictory | StepId::StrengthOfSchedule)
-                ) {
-                    *sov_active_clubs |= d.clubs.0;
-                }
-            }
-            if !sov_sos_invariant_across_non_varied(
-                idx,
-                state,
-                week_games,
-                region,
-                full_sov_vary,
-                absorbed,
-                trace_buf,
-            ) {
-                *saw_sov_or_sos = true;
-            }
-        }
-        return ok;
-    }
-    if !vary[pos] {
-        return sweep_varied_games(
-            idx,
-            state,
-            rules,
-            team,
-            target,
-            want_make,
-            week_games,
-            region,
-            sweep_masks,
-            vary,
-            full_sov_vary,
-            absorbed,
-            pos + 1,
-            saw_sov_or_sos,
-            sov_active_clubs,
-            trace_buf,
-        );
-    }
-    let wg = week_games[pos];
-    let mask = sweep_masks[pos];
-    for (bit, out) in [
-        (MASK_HOME, Outcome::HomeWin),
-        (MASK_AWAY, Outcome::AwayWin),
-        (MASK_TIE, Outcome::Tie),
-    ] {
-        if (mask & bit) == 0 {
-            continue;
-        }
-        state.apply(idx, wg, out, None);
-        let ok = sweep_varied_games(
-            idx,
-            state,
-            rules,
-            team,
-            target,
-            want_make,
-            week_games,
-            region,
-            sweep_masks,
-            vary,
-            full_sov_vary,
-            absorbed,
-            pos + 1,
-            saw_sov_or_sos,
-            sov_active_clubs,
-            trace_buf,
-        );
-        state.unapply(idx, wg);
-        if !ok {
-            return false;
-        }
-    }
-    true
-}
-
-#[allow(clippy::too_many_arguments)]
-fn sov_sos_invariant_across_non_varied(
-    idx: &SeasonIndex,
-    state: &SeasonState,
-    week_games: &[usize],
-    region: &[u8],
-    vary: &[bool],
-    absorbed: &[bool],
-    trace_buf: &[StepDecision],
-) -> bool {
-    let has_sov_or_sos = trace_buf.iter().any(|d| {
-        matches!(
-            d.step,
-            DecisionKind::Step(StepId::StrengthOfVictory | StepId::StrengthOfSchedule)
-        )
-    });
-    if !has_sov_or_sos {
-        return true;
-    }
-    if state.scores_complete()
-        && trace_buf
-            .iter()
-            .any(|d| matches!(d.step, DecisionKind::Unknowable(..)))
-    {
-        return false;
-    }
-
-    for dec in trace_buf {
-        if matches!(dec.step, DecisionKind::Unknowable(..)) {
-            for (v, &wg) in week_games.iter().enumerate() {
-                if vary[v] || absorbed[v] || allowed_count(region[v]) <= 1 {
-                    continue;
-                }
-                if (dec.clubs.0 & ((1u64 << idx.home[wg]) | (1u64 << idx.away[wg]))) != 0 {
-                    return false;
-                }
-            }
-            continue;
-        }
-        let is_sov = match dec.step {
-            DecisionKind::Step(StepId::StrengthOfVictory) => true,
-            DecisionKind::Step(StepId::StrengthOfSchedule) => false,
-            _ => continue,
-        };
-
-        let weight_opp = |c: usize, o: usize| -> i64 {
-            if is_sov {
-                if (state.beaten_mask[c] & (1u64 << o)) != 0 {
-                    i64::from(state.h2h_w[c * MAX_TEAMS + o])
-                } else {
-                    0
-                }
-            } else if (state.played_opp_mask[c] & (1u64 << o)) != 0 {
-                i64::from(state.played_opp_count[c * MAX_TEAMS + o])
-            } else {
-                0
-            }
-        };
-
-        let ratio_of = |c: usize| -> (i64, i64) {
-            let mask = if is_sov {
-                state.beaten_mask[c]
-            } else {
-                state.played_opp_mask[c]
-            };
-            let mut a = 0i64;
-            let mut b = 0i64;
-            for o in ClubSet(mask).iter() {
-                let w = weight_opp(c, o);
-                a += w * state.pct_num(o);
-                b += w * state.pct_den(o);
-            }
-            if is_sov && b == 0 {
-                b = 1;
-            }
-            (a, b)
-        };
-
-        let mut num = [0i64; MAX_TEAMS];
-        let mut den = [0i64; MAX_TEAMS];
-        let mut any_zero_den = false;
-        for c in dec.clubs.iter() {
-            let (a, b) = ratio_of(c);
-            num[c] = a;
-            den[c] = b;
-            if b == 0 {
-                any_zero_den = true;
-            }
-        }
-        if any_zero_den {
-            continue;
-        }
-
-        let rep = dec.survivors.first().unwrap();
-        for c in dec.clubs.iter() {
-            if c == rep {
-                continue;
-            }
-            let cur_d = num[rep] * den[c] - num[c] * den[rep];
-            let mut min_shift = 0i64;
-            let mut max_shift = 0i64;
-
-            for (v, &wg) in week_games.iter().enumerate() {
-                if vary[v] || absorbed[v] {
-                    continue;
-                }
-                let m = region[v];
-                if allowed_count(m) <= 1 {
-                    continue;
-                }
-                let h = idx.home[wg];
-                let a = idx.away[wg];
-                if (dec.clubs.0 & ((1u64 << h) | (1u64 << a))) != 0 {
-                    return false;
-                }
-                let coef = (weight_opp(rep, h) - weight_opp(rep, a)) * den[c]
-                    - (weight_opp(c, h) - weight_opp(c, a)) * den[rep];
-                if coef == 0 {
-                    continue;
-                }
-                let p0 = i64::from(state.result[wg].home_points());
-                let mut lo = i64::MAX;
-                let mut hi = i64::MIN;
-                for (bit, p) in [(MASK_HOME, 2i64), (MASK_AWAY, 0i64), (MASK_TIE, 1i64)] {
-                    if (m & bit) != 0 {
-                        let val = coef * (p - p0);
-                        lo = lo.min(val);
-                        hi = hi.max(val);
-                    }
-                }
-                min_shift += lo;
-                max_shift += hi;
-            }
-
-            if dec.survivors.contains(c) {
-                if cur_d + min_shift != 0 || cur_d + max_shift != 0 {
-                    return false;
-                }
-            } else if cur_d + min_shift < 1 {
-                return false;
-            }
-        }
-    }
-
-    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7292,16 +5649,20 @@ mod tests {
         region[1] = MASK_HOME;
         let mut apart = every_result.clone();
         apart[1] = MASK_AWAY;
-        let mut regions: Vec<Cube> = Vec::new();
-        assert!(note_region(&mut regions, &region, &[], &[], &asker).is_ok());
-        let proven = prove_to_keep(&mut asker, &mut clock, &way, &mut search_proven, &kept, [&kept, &[]], &[], &regions);
+        // The later results a region holds with are kept beside it, for a run that writes a sample of its regions.
+        let held_with = vec![Outcome::HomeWin; idx.game_ids.len()];
+        let mut regions = Regions { ways: Vec::new(), later: Some(Vec::new()) };
+        assert!(note_region(&mut regions, &region, HeldWith::Later(&held_with), &[], &[], &asker).is_ok());
+        let proven = prove_to_keep(&mut asker, &mut clock, &way, &mut search_proven, &kept, [&kept, &[]], &[], &regions.ways);
         assert!(matches!(proven, Err(Stop::Fault(_))), "{proven:?}");
-        let proven = prove_to_keep(&mut asker, &mut clock, &apart, &mut search_proven, &kept, [&kept, &[]], &[], &regions);
+        let proven = prove_to_keep(&mut asker, &mut clock, &apart, &mut search_proven, &kept, [&kept, &[]], &[], &regions.ways);
         assert!(matches!(proven, Ok(false)), "{proven:?}");
-        assert!(note_region(&mut regions, &region, std::slice::from_ref(&way), &[], &asker).is_err());
-        assert!(note_region(&mut regions, &region, &[], std::slice::from_ref(&way), &asker).is_err());
-        assert!(note_region(&mut regions, &region, &[], std::slice::from_ref(&apart), &asker).is_ok());
-        assert_eq!(regions.len(), 2, "a region is noted only where nothing stands against it");
+        assert!(note_region(&mut regions, &region, HeldWith::Points, std::slice::from_ref(&way), &[], &asker).is_err());
+        assert!(note_region(&mut regions, &region, HeldWith::Points, &[], std::slice::from_ref(&way), &asker).is_err());
+        assert!(note_region(&mut regions, &region, HeldWith::Points, &[], std::slice::from_ref(&apart), &asker).is_ok());
+        assert_eq!(regions.ways.len(), 2, "a region is noted only where nothing stands against it");
+        assert_eq!(regions.later, Some(vec![Some(held_with), None]), "each with what it holds with, or with nothing");
+        let regions = regions.ways;
         // An impossible answer is held against the regions before it is noted, whatever is done with it later.
         let (mut known, mut by_search): (Vec<Cube>, Vec<Cube>) = (Vec::new(), Vec::new());
         assert!(note_impossible(&mut known, &mut by_search, &way, Method::Solver, &regions, &asker).is_err());
@@ -7309,5 +5670,30 @@ mod tests {
         assert!(note_impossible(&mut known, &mut by_search, &apart, Method::Search, &regions, &asker).is_ok());
         assert_eq!((&known, &by_search), (&vec![apart.clone()], &vec![apart.clone()]));
         assert_eq!(asker.stats.questions, 0, "no question was needed for any of this");
+
+        // A completion that is handed in as a counterexample goes through the replay, and one that is none is a
+        // fault: here the answer to a question, which is one; the same completion with a result taken out; and the
+        // same completion for a way it lies outside of.
+        let results = match asker.ask(&every_result) {
+            Ok(Answer::Possible { results, .. }) => results,
+            _ => panic!("some completion of this season has the club in the playoffs"),
+        };
+        assert!(asker.replayed(&every_result, &results, SAVED_LATER_SEARCH).is_ok());
+        let mut with_a_gap = results.clone();
+        let open = (0..idx.game_ids.len()).find(|&g| baseline.result[g] == Outcome::Unplayed).unwrap();
+        with_a_gap[open] = Outcome::Unplayed;
+        let refused = asker.replayed(&every_result, &with_a_gap, SAVED_LATER_SEARCH).unwrap_err();
+        assert!(
+            refused.starts_with("the search with the later games of a saved completion returned a completion that the seeding code does not accept"),
+            "{refused}"
+        );
+        let mut elsewhere = every_result.clone();
+        elsewhere[0] = MASK_ANY
+            & !match results[week_games[0]] {
+                Outcome::HomeWin => MASK_HOME,
+                Outcome::AwayWin => MASK_AWAY,
+                _ => MASK_TIE,
+            };
+        assert!(asker.replayed(&elsewhere, &results, MOVED_COMPLETION).unwrap_err().starts_with("the move of a saved completion"));
     }
 }
