@@ -1,14 +1,13 @@
 //! Persistent warm-started 64-bit HiGHS MIP + Exact Trace-Inequality CEGAR backend.
 
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use standings_core::{
     ClinchTarget, ClubSet, DecisionKind, MAX_TEAMS, Outcome, RulesModule, SeasonIndex, SeasonState,
     StepDecision, StepId, TieKind, verify_completion,
 };
 
-use crate::cegar::CegarAnswer;
 use crate::model::{IntModel, MipExpr, SolveLimits, SolveResult, gcd_i64};
 use crate::implicants::{MASK_ANY, MASK_AWAY, MASK_HOME, MASK_TIE};
 
@@ -164,7 +163,6 @@ pub struct HighsCegarBackend<'a> {
     exact_corrections: bool,
     /// The effort of every turn so far: CP-SAT's deterministic time and `SOLVE_CHARGE` for each solve.
     effort: f64,
-    pub used_sov: bool,
     sol_buf: Vec<i64>,
     pub total_cuts_added: usize,
 }
@@ -286,7 +284,6 @@ impl<'a> HighsCegarBackend<'a> {
             reduced: options.reduced,
             exact_corrections: options.exact_corrections,
             effort: 0.0,
-            used_sov: false,
             sol_buf: Vec::new(),
             total_cuts_added: 0,
         };
@@ -2036,7 +2033,6 @@ impl<'a> HighsCegarBackend<'a> {
         if to_flush.is_empty() {
             return;
         }
-        self.used_sov = true;
 
         for spec in to_flush {
             for p2 in self.post_one_sov_spec(spec, true) {
@@ -2079,7 +2075,6 @@ impl<'a> HighsCegarBackend<'a> {
         spec: DeferredMccormickSov,
         gated: bool,
     ) -> Vec<(Vec<(i32, bool)>, i32, i32, Vec<(usize, i32)>)> {
-        self.used_sov = true;
         let i = spec.club;
         let mut fixed_i_expr = MipExpr::constant(0);
         let mut fixed_i_den = 0i64;
@@ -2421,14 +2416,11 @@ impl<'a> HighsCegarBackend<'a> {
                     if at_strength && self.try_polish_sov_candidate(way, &trace) {
                         break Turn::Possible(self.scratch.result.clone());
                     }
-                    if at_strength {
-                        self.used_sov = true;
-                    }
                     // Progress: this assignment of the open games is not a counterexample and cannot come back.
                     let rejected = self.assignment_lits(&vals);
                     self.model.add_clause(&rejected);
                     if !self.exact_corrections {
-                        self.learn_rejection_cut(&vals, &trace, 0);
+                        self.learn_rejection_cut(&vals, &trace);
                     }
                     self.total_cuts_added += 1;
                 }
@@ -2470,276 +2462,6 @@ impl<'a> HighsCegarBackend<'a> {
             }
         }
         asked
-    }
-
-    pub fn set_verify_presolve_off(&mut self, verify: bool) {
-        self.model.verify_presolve_off = verify;
-        if verify && self.model.verify_grace_secs < 2.0 {
-            self.model.verify_grace_secs = 2.0;
-        }
-    }
-
-    pub fn verifies_presolve_off(&self) -> bool {
-        self.model.verify_presolve_off
-    }
-
-    pub fn solve_cube(&mut self, cube: &[u8], timeout: Option<Duration>) -> CegarAnswer {
-        self.solve_cube_internal(cube, None, None, timeout)
-    }
-
-    pub fn solve_cube_capped(
-        &mut self,
-        cube: &[u8],
-        max_cuts: Option<usize>,
-        timeout: Option<Duration>,
-    ) -> CegarAnswer {
-        self.solve_cube_internal(cube, None, max_cuts, timeout)
-    }
-
-    /// Solves `cube` together with an optional gated SOV half-win constraint:
-    /// `sov_constraint = Some((&[(open_col_k, favor_home)], min_half_wins, max_half_wins))`.
-    pub fn solve_cube_with_sov_bounds(
-        &mut self,
-        cube: &[u8],
-        sov_games: &[(usize, bool)],
-        min_half_wins: Option<i64>,
-        max_half_wins: Option<i64>,
-        timeout: Option<Duration>,
-    ) -> CegarAnswer {
-        if sov_games.is_empty() || (min_half_wins.is_none() && max_half_wins.is_none()) {
-            return self.solve_cube_internal(cube, None, None, timeout);
-        }
-        let mut expr = MipExpr::constant(0);
-        for &(k, favor_home) in sov_games {
-            if favor_home {
-                expr.add_term(self.wh_cols[k], 2);
-                expr.add_term(self.wt_cols[k], 1);
-            } else {
-                expr.add_constant(2);
-                expr.add_term(self.wh_cols[k], -2);
-                expr.add_term(self.wt_cols[k], -1);
-            }
-        }
-        let max_poss = 2 * (sov_games.len() as i64) + 4;
-        let gate = self.model.add_binary_var();
-        self.model.set_temp_col_bounds(gate, 0, 0); // active!
-        if let Some(lb) = min_half_wins {
-            let mut r = expr.clone();
-            r.add_term(gate, max_poss);
-            self.model.add_ge(&r, lb);
-        }
-        if let Some(ub) = max_half_wins {
-            let mut r = expr;
-            r.add_term(gate, -max_poss);
-            self.model.add_le(&r, ub);
-        }
-        let ans = self.solve_cube_internal(cube, Some(gate), None, timeout);
-        self.model.set_temp_col_bounds(gate, 1, 1); // permanently relax!
-        ans
-    }
-
-    fn solve_cube_internal(
-        &mut self,
-        cube: &[u8],
-        extra_gate: Option<i32>,
-        max_cuts: Option<usize>,
-        timeout: Option<Duration>,
-    ) -> CegarAnswer {
-        for (v, &m) in cube.iter().enumerate() {
-            if (m & MASK_ANY) == 0 {
-                let mut core_cube = vec![MASK_ANY; self.week_games.len()];
-                core_cube[v] = 0;
-                return CegarAnswer::Unsat {
-                    core_cube,
-                    cegar_cuts: 0,
-                };
-            }
-            if self.week_col[v].is_none() {
-                let played_bit = match self.base.result[self.week_games[v]] {
-                    Outcome::HomeWin => MASK_HOME,
-                    Outcome::AwayWin => MASK_AWAY,
-                    Outcome::Tie => MASK_TIE,
-                    Outcome::Unplayed => MASK_ANY,
-                };
-                if (m & played_bit) == 0 {
-                    let mut core_cube = vec![MASK_ANY; self.week_games.len()];
-                    core_cube[v] = m;
-                    return CegarAnswer::Unsat {
-                        core_cube,
-                        cegar_cuts: 0,
-                    };
-                }
-            }
-        }
-
-        self.apply_cube_bounds(cube);
-
-        let started = Instant::now();
-        let prev_grace = self.model.verify_grace_secs;
-        if self.model.verify_presolve_off
-            && let Some(lim) = timeout
-        {
-            self.model.verify_grace_secs = lim.as_secs_f64().min(prev_grace);
-        }
-        let mut cuts_here = 0usize;
-        let mut sov_cuts_here = 0usize;
-        let mut vals = vec![0i32; self.open_games.len()];
-        let mut trace_buf: Vec<StepDecision> = Vec::new();
-
-        let answer = loop {
-            if max_cuts.is_some_and(|cap| cuts_here >= cap) {
-                break CegarAnswer::Unknown;
-            }
-            let rem_secs = match timeout {
-                Some(lim) => {
-                    let el = started.elapsed();
-                    if el >= lim {
-                        break CegarAnswer::Unknown;
-                    }
-                    (lim - el).as_secs_f64()
-                }
-                None => 60.0,
-            };
-            let mut pinned_k: Vec<(usize, (i64, i64), (i64, i64), (i64, i64))> = Vec::new();
-            if self.model.verify_presolve_off {
-                for k in 0..self.open_games.len() {
-                    let wh = self.wh_cols[k];
-                    let wt = self.wt_cols[k];
-                    let wha = self.wha_cols[k];
-                    if self.model.col_in_rows[wh as usize] <= 1
-                        && self.model.col_in_rows[wt as usize] <= 1
-                        && self.model.col_in_rows[wha as usize] <= 1
-                    {
-                        let bh = self.model.solve_bounds(wh);
-                        let bt = self.model.solve_bounds(wt);
-                        let bha = self.model.solve_bounds(wha);
-                        if bh.0 != bh.1 || bt.0 != bt.1 || bha.0 != bha.1 {
-                            // Put back after the solve: the bounds that were asked for.
-                            pinned_k.push((
-                                k,
-                                self.model.temp_col_bounds(wh),
-                                self.model.temp_col_bounds(wt),
-                                self.model.temp_col_bounds(wha),
-                            ));
-                            let (vh, vt, vha) = if bh.1 >= 1 && bt.0 <= 0 && bha.1 >= 1 {
-                                (1, 0, 1)
-                            } else if bh.0 <= 0 && bt.0 <= 0 && bha.0 <= 0 {
-                                (0, 0, 0)
-                            } else {
-                                (0, 1, 1)
-                            };
-                            self.model.set_temp_col_bounds(wh, vh, vh);
-                            self.model.set_temp_col_bounds(wt, vt, vt);
-                            self.model.set_temp_col_bounds(wha, vha, vha);
-                        }
-                    }
-                }
-            }
-            let res = self.model.solve_timed(rem_secs, &mut self.sol_buf);
-            for (k, bh, bt, bha) in pinned_k {
-                self.model
-                    .set_temp_col_bounds(self.wh_cols[k], bh.0, bh.1);
-                self.model
-                    .set_temp_col_bounds(self.wt_cols[k], bt.0, bt.1);
-                self.model
-                    .set_temp_col_bounds(self.wha_cols[k], bha.0, bha.1);
-            }
-            match res {
-                SolveResult::Infeasible => {
-                    let mut core_cube = cube.to_vec();
-                    for (v, &opt_k) in self.week_col.iter().enumerate() {
-                        match opt_k {
-                            None => {
-                                if self.base.result[self.week_games[v]] == Outcome::Unplayed {
-                                    core_cube[v] = MASK_ANY;
-                                }
-                            }
-                            Some(k) => {
-                                if self.model.col_in_rows[self.wh_cols[k] as usize] <= 1
-                                    && self.model.col_in_rows[self.wt_cols[k] as usize] <= 1
-                                    && self.model.col_in_rows[self.wha_cols[k] as usize] <= 1
-                                {
-                                    core_cube[v] = MASK_ANY;
-                                }
-                            }
-                        }
-                    }
-                    break CegarAnswer::Unsat {
-                        core_cube,
-                        cegar_cuts: cuts_here,
-                    };
-                }
-                SolveResult::Unknown => break CegarAnswer::Unknown,
-                SolveResult::Feasible => {
-                    self.scratch.copy_from(&self.base);
-                    for (k, &g) in self.open_games.iter().enumerate() {
-                        let wh = self.sol_buf[self.wh_cols[k] as usize] as i32;
-                        let wt = self.sol_buf[self.wt_cols[k] as usize] as i32;
-                        let hp = (2 * wh + wt).clamp(0, 2);
-                        vals[k] = hp;
-                        self.scratch
-                            .apply(self.idx, g, Outcome::from_home_points(hp as u8), None);
-                    }
-                    trace_buf.clear();
-                    let ok = verify_completion(
-                        self.idx,
-                        &self.scratch,
-                        self.rules,
-                        self.team,
-                        self.target,
-                        self.want_make,
-                        false,
-                        Some(&mut trace_buf),
-                    );
-                    if ok {
-                        break CegarAnswer::Sat {
-                            witness_results: self.scratch.result.clone(),
-                            cegar_cuts: cuts_here,
-                        };
-                    }
-
-                    // Before activating McCormick SOV or adding a cut: if `self.scratch` reached `StrengthOfVictory`
-                    // or `StrengthOfSchedule`, polish free non-tied open games in microseconds to maximize SOV/SOS!
-                    let hit_sov = trace_buf
-                        .iter()
-                        .any(|d| d.step == DecisionKind::Step(StepId::StrengthOfVictory));
-                    let hit_sov_or_sos = hit_sov
-                        || trace_buf
-                            .iter()
-                            .any(|d| d.step == DecisionKind::Step(StepId::StrengthOfSchedule));
-                    if extra_gate.is_none()
-                        && hit_sov_or_sos
-                        && self.try_polish_sov_candidate(cube, &trace_buf)
-                    {
-                        break CegarAnswer::Sat {
-                            witness_results: self.scratch.result.clone(),
-                            cegar_cuts: cuts_here,
-                        };
-                    }
-                    if hit_sov_or_sos {
-                        self.used_sov = true;
-                    }
-                    // Progress: whatever the correction row covers, this assignment of the open games is not a
-                    // counterexample and cannot be proposed again, at once or after others.
-                    let rejected = self.assignment_lits(&vals);
-                    self.model.add_clause(&rejected);
-                    if !self.enable_mccormick && self.want_make && hit_sov {
-                        sov_cuts_here += 1;
-                        if sov_cuts_here >= 8 && max_cuts.is_some() {
-                            break CegarAnswer::Unknown;
-                        }
-                    }
-
-                    self.learn_rejection_cut(&vals, &trace_buf, cuts_here);
-                    cuts_here += 1;
-                    self.total_cuts_added += 1;
-                }
-            }
-        };
-
-        self.model.verify_grace_secs = prev_grace;
-        self.reset_cube_bounds();
-        answer
     }
 
     /// Fast in-memory SOV/SOS polisher: tilts open games whose endpoints stay strictly away from `team`'s
@@ -3184,7 +2906,7 @@ impl<'a> HighsCegarBackend<'a> {
     }
 
     /// Exact CEGAR rejection cut matching `SeasonCegarSolver::learn_rejection_cut`.
-    fn learn_rejection_cut(&mut self, vals: &[i32], trace: &[StepDecision], _cuts_here: usize) {
+    fn learn_rejection_cut(&mut self, vals: &[i32], trace: &[StepDecision]) {
         // Negated premises (`!p_1 || !p_2 || ...`): each entry `(col, positive_in_clause)`.
         let mut neg_clause: Vec<(i32, bool)> = Vec::new();
 

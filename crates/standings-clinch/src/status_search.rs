@@ -18,8 +18,6 @@ use standings_core::{
     StepNeeds, verify_completion,
 };
 
-use crate::cpsat::solver_available;
-use crate::model::{IntModel, MipExpr, SolveResult};
 use crate::implicants::{MASK_ANY, MASK_AWAY, MASK_HOME, MASK_TIE, allowed_count};
 use crate::points_bnb::{ExactSearchOutcome, points_branch_and_bound_with_status};
 
@@ -145,11 +143,6 @@ struct StatusCtx<'a> {
     deadline: Option<Instant>,
     hit_limit: bool,
     hit_refine_limit: bool,
-    allow_leaf_solver: bool,
-    leaf_solver_calls: usize,
-    leaf_solver_misses: usize,
-    leaf_by_solver: bool,
-    unverified_witness: Option<Vec<Outcome>>,
     search_depth: usize,
     refined: usize,
     refine_depth: usize,
@@ -157,27 +150,6 @@ struct StatusCtx<'a> {
 }
 
 impl<'a> StatusCtx<'a> {
-    fn capture_flow(&mut self, s: &SeasonState) -> Option<Vec<Outcome>> {
-        if !self.filter(s) || !self.feasible(s) {
-            return None;
-        }
-        let mut res = s.result.clone();
-        for k in 0..self.f_count {
-            let g = self.f_open[k];
-            res[g] = match self.f_to_home[k] {
-                2 => Outcome::HomeWin,
-                1 => Outcome::Tie,
-                _ => Outcome::AwayWin,
-            };
-        }
-        for out in &mut res {
-            if *out == Outcome::Unplayed {
-                *out = Outcome::HomeWin;
-            }
-        }
-        Some(res)
-    }
-
     #[inline]
     fn check_budget(&mut self) -> bool {
         if self.hit_limit {
@@ -1480,163 +1452,6 @@ impl<'a> StatusCtx<'a> {
         RealiseResult::Unknown
     }
 
-    /// Leaf ternary integer program (`D82`, `exact.ts:1719-1773` + `milp.ts:40-75`):
-    /// settles open SOV/SOS linear comparisons over the flow network's `{0, 1, 2}` game variables
-    /// with BOTH `presolve = "on"` and `presolve = "off"` (`verify_presolve_off = true`).
-    fn solve_comparisons(
-        &mut self,
-        s: &SeasonState,
-        comparisons: &[LinearComparison],
-        judge_it: bool,
-    ) -> RealiseResult {
-        if !self.allow_leaf_solver
-            || self.leaf_solver_calls >= 128
-            || self.leaf_solver_misses >= 16
-            || !solver_available()
-        {
-            return RealiseResult::Unknown;
-        }
-        if !self.filter(s) || !self.feasible(s) {
-            return RealiseResult::Impossible;
-        }
-        if self.f_count == 0 {
-            return RealiseResult::Unknown;
-        }
-        let rem_secs = match self.deadline {
-            Some(dl) => {
-                let now = Instant::now();
-                if now >= dl {
-                    return RealiseResult::Unknown;
-                }
-                (dl - now).as_secs_f64()
-            }
-            None => 0.5,
-        };
-        if rem_secs < 0.01 {
-            return RealiseResult::Unknown;
-        }
-        self.leaf_solver_calls += 1;
-        let solve_secs = rem_secs.clamp(0.02, 0.5).min(rem_secs);
-
-        let mut model = IntModel::new();
-        model.verify_presolve_off = true;
-        model.verify_grace_secs = (rem_secs - 0.02).clamp(0.0, 0.5);
-
-        let cols: Vec<i32> = (0..self.f_count).map(|_| model.add_int_var(0, 2)).collect();
-        let mut check_rows: Vec<(Vec<(usize, i64)>, i64)> = Vec::new();
-
-        let n2 = 2 * self.idx.n;
-        for c in 0..n2 {
-            let gs = &self.f_games[c];
-            if gs.is_empty() || (self.need_lo[c] <= 0 && self.need_hi[c] >= 2 * gs.len() as i32) {
-                continue;
-            }
-            let mut expr = MipExpr::constant(0);
-            let mut terms_vec: Vec<(usize, i64)> = Vec::with_capacity(gs.len());
-            let mut away = 0i64;
-            for &k in gs {
-                if self.f_home_node[k] == c {
-                    expr.add_term(cols[k], 1);
-                    terms_vec.push((k, 1));
-                } else {
-                    expr.add_term(cols[k], -1);
-                    terms_vec.push((k, -1));
-                    away += 2;
-                }
-            }
-            if self.need_lo[c] > 0 {
-                let min_rhs = i64::from(self.need_lo[c]) - away;
-                model.add_ge(&expr, min_rhs);
-                check_rows.push((terms_vec.clone(), min_rhs));
-            }
-            if self.need_hi[c] < 2 * gs.len() as i32 {
-                let max_rhs = i64::from(self.need_hi[c]) - away;
-                model.add_le(&expr, max_rhs);
-                let neg_terms: Vec<(usize, i64)> = terms_vec.into_iter().map(|(k, v)| (k, -v)).collect();
-                check_rows.push((neg_terms, -max_rhs));
-            }
-        }
-
-        for cmp in comparisons {
-            let mut expr = MipExpr::constant(0);
-            let mut terms_vec: Vec<(usize, i64)> = Vec::new();
-            let mut constant = cmp.start;
-            for k in 0..self.f_count {
-                let g = self.f_open[k];
-                let hw = cmp.weight[self.idx.home[g]];
-                let aw = cmp.weight[self.idx.away[g]];
-                constant += 2 * aw;
-                if hw != aw {
-                    expr.add_term(cols[k], hw - aw);
-                    terms_vec.push((k, hw - aw));
-                }
-            }
-            let min_rhs = -constant;
-            model.add_ge(&expr, min_rhs);
-            check_rows.push((terms_vec, min_rhs));
-        }
-
-        let mut sol_buf = Vec::new();
-        match model.solve_timed(solve_secs, &mut sol_buf) {
-            SolveResult::Infeasible => {
-                self.leaf_by_solver = true;
-                RealiseResult::Impossible
-            }
-            SolveResult::Feasible => {
-                if !judge_it {
-                    return RealiseResult::Unknown;
-                }
-                let mut x = Vec::with_capacity(self.f_count);
-                for &col in &cols {
-                    let v = sol_buf[col as usize];
-                    if !(0..=2).contains(&v) {
-                        return RealiseResult::Unknown;
-                    }
-                    x.push(v);
-                }
-                let exact_ok = check_rows.iter().all(|(terms, min_rhs)| {
-                    let total: i128 = terms
-                        .iter()
-                        .map(|&(k, c)| i128::from(c) * i128::from(x[k]))
-                        .sum();
-                    total >= i128::from(*min_rhs)
-                });
-                if !exact_ok {
-                    return RealiseResult::Unknown;
-                }
-                let mut concrete = s.clone();
-                for k in 0..self.f_count {
-                    let g = self.f_open[k];
-                    let out = match x[k] {
-                        2 => Outcome::HomeWin,
-                        1 => Outcome::Tie,
-                        _ => Outcome::AwayWin,
-                    };
-                    concrete.apply(self.idx, g, out, None);
-                }
-                if verify_completion(
-                    self.idx,
-                    &concrete,
-                    self.rules,
-                    self.team,
-                    self.target,
-                    self.want_make,
-                    self.all_ties,
-                    None,
-                ) {
-                    RealiseResult::Witness(concrete.result)
-                } else {
-                    self.leaf_solver_misses += 1;
-                    RealiseResult::Unknown
-                }
-            }
-            SolveResult::Unknown => {
-                self.leaf_solver_misses += 1;
-                RealiseResult::Unknown
-            }
-        }
-    }
-
     fn order_clubs_for_choice(&self, clubs: &[usize]) -> Vec<usize> {
         let mut ordered = clubs.to_vec();
         ordered.sort_by_key(|&c| usize::from(c == self.team));
@@ -2551,9 +2366,6 @@ impl<'a> StatusCtx<'a> {
             {
                 let judge_it = !self.all_ties && hit;
                 rests = self.realise_exact(s, &run_aim, judge_it);
-                if matches!(rests, RealiseResult::Unknown) && self.allow_leaf_solver {
-                    rests = self.solve_comparisons(s, &run_aim, judge_it);
-                }
             }
 
             match rests {
@@ -2621,9 +2433,6 @@ impl<'a> StatusCtx<'a> {
         if need_games.is_none() && need_conf.is_none() {
             if !self.all_ties {
                 if saw_unconfirmed_hit {
-                    if self.unverified_witness.is_none() {
-                        self.unverified_witness = self.capture_flow(s);
-                    }
                     self.hit_refine_limit = true;
                     self.hit_limit = true;
                     return None;
@@ -2661,9 +2470,6 @@ impl<'a> StatusCtx<'a> {
         }
 
         if self.refined >= self.refine_depth {
-            if self.unverified_witness.is_none() {
-                self.unverified_witness = self.capture_flow(s);
-            }
             self.hit_refine_limit = true;
             self.hit_limit = true;
             return None;
@@ -3173,7 +2979,7 @@ pub fn status_first_search(
     node_limit: usize,
     deadline: Option<Instant>,
 ) -> ExactSearchOutcome {
-    status_first_search_ext(
+    status_first_search_run(
         idx,
         s,
         rules,
@@ -3188,7 +2994,6 @@ pub fn status_first_search(
         node_limit,
         deadline,
         DEFAULT_REFINE_DEPTH,
-        false,
     )
     .0
 }
@@ -3216,36 +3021,11 @@ pub fn status_first_search_counted(
     node_limit: usize,
     cut_at: Option<Instant>,
 ) -> (ExactSearchOutcome, SearchWork) {
-    let (out, gave_up, _, _, nodes) = status_first_search_run(
+    let (out, gave_up, nodes) = status_first_search_run(
         idx, s, rules, team, target, want_make, false, false, use_conditional, week_games, cube, node_limit, cut_at,
-        DEFAULT_REFINE_DEPTH, false,
+        DEFAULT_REFINE_DEPTH,
     );
     (out, SearchWork { nodes, gave_up })
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn status_first_search_ext(
-    idx: &SeasonIndex,
-    s: &SeasonState,
-    rules: &RulesModule,
-    team: usize,
-    target: ClinchTarget,
-    want_make: bool,
-    wins_out: bool,
-    all_ties: bool,
-    use_conditional: bool,
-    week_games: &[usize],
-    cube: &[u8],
-    node_limit: usize,
-    deadline: Option<Instant>,
-    refine_depth: usize,
-    allow_leaf_solver: bool,
-) -> (ExactSearchOutcome, bool, Option<Vec<Outcome>>, bool) {
-    let (out, gave_up, unverified, by_leaf_solver, _) = status_first_search_run(
-        idx, s, rules, team, target, want_make, wins_out, all_ties, use_conditional, week_games, cube, node_limit,
-        deadline, refine_depth, allow_leaf_solver,
-    );
-    (out, gave_up, unverified, by_leaf_solver)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3264,14 +3044,13 @@ fn status_first_search_run(
     node_limit: usize,
     deadline: Option<Instant>,
     refine_depth: usize,
-    allow_leaf_solver: bool,
-) -> (ExactSearchOutcome, bool, Option<Vec<Outcome>>, bool, usize) {
+) -> (ExactSearchOutcome, bool, usize) {
     let mut state = s.clone();
     let mut allowed_mask = vec![MASK_ANY; idx.game_ids.len()];
     for (v, &wg) in week_games.iter().enumerate() {
         let m = cube[v] & MASK_ANY;
         if m == 0 {
-            return (Some((false, None)), false, None, false, 0);
+            return (Some((false, None)), false, 0);
         }
         if state.result[wg] != Outcome::Unplayed {
             let bit = match state.result[wg] {
@@ -3281,7 +3060,7 @@ fn status_first_search_run(
                 Outcome::Unplayed => 0,
             };
             if (m & bit) == 0 {
-                return (Some((false, None)), false, None, false, 0);
+                return (Some((false, None)), false, 0);
             }
             continue;
         }
@@ -3301,7 +3080,7 @@ fn status_first_search_run(
                     MASK_AWAY
                 };
                 if (allowed_mask[g] & win_bit) == 0 {
-                    return (Some((false, None)), false, None, false, 0);
+                    return (Some((false, None)), false, 0);
                 }
             }
             let out = best_outcome_for_club(idx, g, team, allowed_mask[g], want_make || wins_out);
@@ -3318,7 +3097,7 @@ fn status_first_search_run(
         .collect();
     // The two cases in which the search declines are also what `status_first_search_takes` tells its callers.
     if t_games == 0 || rivals.iter().any(|&i| idx.scheduled_games_count[i] == 0) {
-        return (None, false, None, false, 0);
+        return (None, false, 0);
     }
 
     // Branch out any non-`MASK_ANY` 2-bit restricted games upfront so every unplayed game in the
@@ -3328,7 +3107,7 @@ fn status_first_search_run(
         .map(|g| (g, allowed_mask[g]))
         .collect();
     if restricted.len() > MOST_RESTRICTED {
-        return (None, false, None, false, 0);
+        return (None, false, 0);
     }
 
     let mut is_rival = [false; MAX_TEAMS];
@@ -3453,11 +3232,6 @@ fn status_first_search_run(
         deadline,
         hit_limit: false,
         hit_refine_limit: false,
-        allow_leaf_solver: allow_leaf_solver && !all_ties && !wins_out,
-        leaf_solver_calls: 0,
-        leaf_solver_misses: 0,
-        leaf_by_solver: false,
-        unverified_witness: None,
         search_depth: 0,
         refined: 0,
         refine_depth,
@@ -3508,5 +3282,5 @@ fn status_first_search_run(
     }
 
     let out = run_restricted(&mut ctx, &mut state, &restricted, 0, &init_allowed);
-    (out, ctx.hit_refine_limit, ctx.unverified_witness, ctx.leaf_by_solver, ctx.nodes)
+    (out, ctx.hit_refine_limit, ctx.nodes)
 }

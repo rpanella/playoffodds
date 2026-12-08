@@ -25,7 +25,6 @@ use standings_core::{
 };
 
 use crate::ask::{Answer, AskOptions, Asker, Method, Mode, Proof, Stop};
-use crate::cegar::mask_to_predicate;
 use crate::earlier::{CarriedWay, EarlierReport, EarlierScenarios, earlier_ways};
 use crate::cpsat::solver_available;
 use crate::implicants::{
@@ -3326,6 +3325,20 @@ fn compute_pure_sov_pool(
         .collect();
 
     (direct_contenders, pure_sov_pool)
+}
+
+/// The map's condition for a game that a way leaves with one or two of its three results (the map counts the home
+/// side's points: 2, 1 or 0).
+fn mask_to_predicate(p_var: DomainId, mask: u8) -> Predicate {
+    match mask & MASK_ANY {
+        1 => predicate![p_var >= 2],
+        2 => predicate![p_var <= 0],
+        4 => predicate![p_var == 1],
+        5 => predicate![p_var >= 1],
+        6 => predicate![p_var <= 1],
+        3 => predicate![p_var != 1],
+        m => panic!("a way's condition allows every result or none: {m}"),
+    }
 }
 
 /// Notes a way that was answered impossible: it is known from now on, and when a search answered it, it is proven as

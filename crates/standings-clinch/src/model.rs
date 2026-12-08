@@ -4,9 +4,6 @@
 //! Every number is an `i64`. Sums and products are formed in `i128` and checked when they are narrowed, so a model
 //! too large for the solver stops the run instead of wrapping around.
 
-use std::cell::Cell;
-use std::time::Instant;
-
 use crate::cpsat;
 
 /// A sum or product that left the range of the model's numbers. The models here stay far below it (their largest
@@ -176,12 +173,6 @@ pub struct IntModel {
     pub effort_used: f64,
     /// Why the last solve could not be made, if it could not.
     failure: Option<String>,
-    /// `solve_timed` only: an "infeasible" counts when a second solve without presolve says the same.
-    pub verify_presolve_off: bool,
-    /// `solve_timed` only: seconds the second solve gets at least.
-    pub verify_grace_secs: f64,
-    /// `solve_timed` only.
-    pub hard_deadline: Option<Instant>,
 }
 
 impl Default for IntModel {
@@ -203,9 +194,6 @@ impl IntModel {
             remote: cpsat::Remote::default(),
             effort_used: 0.0,
             failure: None,
-            verify_presolve_off: false,
-            verify_grace_secs: 0.0,
-            hard_deadline: None,
         }
     }
 
@@ -413,67 +401,12 @@ impl IntModel {
             }
         }
     }
-
-    /// A solve under a clock, as the paths that still run on clocks ask for it. With `verify_presolve_off`, an
-    /// "infeasible" is returned only when a second solve without presolve says the same.
-    pub fn solve_timed(&mut self, time_limit_secs: f64, out: &mut Vec<i64>) -> SolveResult {
-        // A thread's first solve starts its helper; that is kept out of the solve's own limit.
-        cpsat::start_helper();
-        let started = Instant::now();
-        let hard = match (self.hard_deadline, thread_hard_deadline()) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        // What is left of `want` seconds before the deadline, if it is worth a solve.
-        let left = |want: f64, least: f64| -> Option<f64> {
-            let secs = hard.map_or(want, |h| want.min(h.saturating_duration_since(Instant::now()).as_secs_f64()));
-            (secs >= least).then_some(secs)
-        };
-        let Some(first) = left(time_limit_secs.max(0.005), 0.005) else {
-            return SolveResult::Unknown;
-        };
-        let limits = |seconds: f64| SolveLimits { effort: None, seconds: Some(seconds) };
-        let result = self.solve(limits(first), true, out);
-        if result != SolveResult::Infeasible || !self.verify_presolve_off {
-            return result;
-        }
-        let grace = if first >= 0.45 { self.verify_grace_secs } else { self.verify_grace_secs.min(first) };
-        let Some(second) = left((first - started.elapsed().as_secs_f64()).max(grace), 0.01) else {
-            return SolveResult::Unknown;
-        };
-        self.solve(limits(second), false, out)
-    }
 }
 
 impl Drop for IntModel {
     fn drop(&mut self) {
         cpsat::forget(&self.remote);
     }
-}
-
-thread_local! {
-    static THREAD_HARD_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
-}
-
-/// A clock deadline for every `solve_timed` on this thread while the guard lives.
-pub struct HardDeadlineGuard {
-    prev: Option<Instant>,
-}
-
-impl HardDeadlineGuard {
-    pub fn set(dl: Option<Instant>) -> Self {
-        Self { prev: THREAD_HARD_DEADLINE.with(|c| c.replace(dl)) }
-    }
-}
-
-impl Drop for HardDeadlineGuard {
-    fn drop(&mut self) {
-        THREAD_HARD_DEADLINE.with(|c| c.set(self.prev));
-    }
-}
-
-pub fn thread_hard_deadline() -> Option<Instant> {
-    THREAD_HARD_DEADLINE.with(|c| c.get())
 }
 
 #[cfg(test)]

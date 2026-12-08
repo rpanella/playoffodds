@@ -219,15 +219,6 @@ fn ensure(slot: &mut Option<Helper>) -> Option<&mut Helper> {
     slot.as_mut()
 }
 
-/// Starts this thread's helper if it has none.
-pub(crate) fn start_helper() {
-    if solver_available() {
-        HELPER.with(|cell| {
-            ensure(&mut cell.borrow_mut());
-        });
-    }
-}
-
 /// Why a helper did not answer a solve.
 enum Failure {
     /// The helper stopped or answered nonsense. A new helper may do better.

@@ -5,13 +5,16 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use standings_clinch::ask::{Answer, AskOptions, Asker, Balance, Mode};
 use standings_clinch::implicants::{MASK_ANY, MASK_AWAY, MASK_HOME, MASK_TIE};
-use standings_clinch::{ClinchOptions, ScenarioOptions, compute_clinch, compute_scenarios};
+use standings_clinch::{
+    ClinchOptions, ClinchQuestion, EarlierScenarios, ReproveAnswer, ReproveClaim, ReproveOptions, Scenario, ScenarioOptions,
+    compute_clinch, compute_scenarios, reprove_claims,
+};
 use standings_gate::asks::{AskCheckOptions, ask_check};
-use standings_core::{ClinchTarget, Outcome, verify_completion};
+use standings_core::{ClinchTarget, GameStatus, Outcome, StandingsInput, verify_completion};
 use standings_gate::check::{CheckOptions, check_output};
-use standings_gate::lists::{ListReport, compare_lists, compare_statuses, load_expected};
+use standings_gate::lists::{ListReport, all_inside, compare_lists, compare_statuses, load_expected};
 use standings_gate::rows::{RowOptions, replay, row_test};
-use standings_gate::{data_dir, data_names, input_path, load_season, mask_of, parse_results, read_input, read_text};
+use standings_gate::{Season, data_dir, data_names, input_path, load_season, mask_of, parse_results, read_input, read_text};
 
 fn false_lists() -> Vec<Value> {
     let names = data_names("false-lists", ".json");
@@ -293,6 +296,7 @@ fn the_engine_matches_the_reference_on_two_late_weeks() {
             },
         )
         .unwrap();
+        assert!(clinch.faults.is_empty() && scenarios.faults.is_empty(), "{name}: {:?} {:?}", clinch.faults, scenarios.faults);
         let mut report = ListReport::default();
         compare_statuses(&season, &expected, &serde_json::to_value(&clinch).unwrap(), &mut report).unwrap();
         compare_lists(&season, &expected, &serde_json::to_value(&scenarios).unwrap(), &mut report).unwrap();
@@ -300,4 +304,102 @@ fn the_engine_matches_the_reference_on_two_late_weeks() {
         assert!(report.lists > 0 && report.equal == report.lists, "{name}: every list complete and equal");
         assert_eq!(report.statuses, 96);
     }
+}
+
+/// The re-proof that a solver-backed claim waits for, which only searches. At the start of 2021 week 18 the Giants
+/// are out of the playoffs and the Chargers are not: the first claim is confirmed, the second contradicted. With no
+/// time to search, a claim is left undecided; it is never confirmed for want of an answer.
+#[test]
+fn the_re_proof_confirms_a_true_claim_and_contradicts_a_false_one() {
+    let input = read_input(&input_path("2021w18").unwrap()).unwrap();
+    let eliminated = |team: &str| ReproveClaim {
+        team: team.to_string(),
+        target: ClinchTarget::Playoffs,
+        question: Some(ClinchQuestion::Eliminated),
+        conditions: None,
+    };
+    let claims = [eliminated("nfl-nyg"), eliminated("nfl-lac")];
+    let out = reprove_claims(&input, &claims, &ReproveOptions::default()).unwrap();
+    assert_eq!(out.results.len(), claims.len());
+    assert_eq!(out.results[0].answer, ReproveAnswer::Confirmed);
+    assert_eq!(out.results[1].answer, ReproveAnswer::Contradicted);
+
+    let no_time = ReproveOptions { search_time_limit: Some(Duration::ZERO), total_time_limit: Some(Duration::ZERO) };
+    let out = reprove_claims(&input, &claims, &no_time).unwrap();
+    assert_eq!(out.results.len(), claims.len());
+    assert!(out.results.iter().all(|r| r.answer == ReproveAnswer::Undecided), "{:?}", out.results);
+}
+
+/// Ways are carried from a run before a game was played into a run after it. The lists that start from carried
+/// ways are the lists of a run that carried nothing, and the checker finds nothing against them.
+#[test]
+fn ways_carried_past_a_played_game_give_the_same_lists() {
+    let before = read_input(&input_path("2021w18").unwrap()).unwrap();
+    let run = |input: &StandingsInput, earlier: Option<Vec<EarlierScenarios>>| {
+        let out = compute_scenarios(
+            input,
+            &ScenarioOptions {
+                teams: Some(vec!["nfl-pit".to_string(), "nfl-lac".to_string(), "nfl-no".to_string()]),
+                earlier,
+                question_time_limit: Some(Duration::from_secs(120)),
+                total_time_limit: Some(Duration::from_secs(120)),
+                started_at: Some(Instant::now()),
+                workers: 2,
+                ..ScenarioOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(out.faults.is_empty(), "{:?}", out.faults);
+        assert!(out.scenarios.iter().all(|list| list.complete), "every list is complete");
+        out
+    };
+    let first = run(&before, None);
+
+    // Jacksonville beats Indianapolis.
+    let mut after = before.clone();
+    let game = after.games.iter_mut().find(|g| g.week == Some(18) && g.home == "nfl-jax").unwrap();
+    game.status = GameStatus::Final;
+    game.home_score = Some(26);
+    game.away_score = Some(11);
+    let earlier = EarlierScenarios { id: Some("before".to_string()), input: before.clone(), output: first.clone() };
+    let carried = run(&after, Some(vec![earlier]));
+    let fresh = run(&after, None);
+
+    let report = &carried.earlier.as_ref().unwrap()[0];
+    assert!(report.used && report.ways > 0, "{report:?}");
+    // Pittsburgh's ways into the playoffs all need this result, so its list is one that starts from carried ways.
+    let pit = carried
+        .scenarios
+        .iter()
+        .find(|l| l.team == "nfl-pit" && l.target == ClinchTarget::Playoffs && l.outcome == standings_clinch::ScenarioOutcome::Clinch)
+        .unwrap();
+    assert!(pit.earlier_ways.is_some_and(|n| n > 0), "Pittsburgh's list started from carried ways: {:?}", pit.earlier_ways);
+
+    // The same lists, as sets of results.
+    let season = Season::from_input("2021w18 after one game", &after).unwrap();
+    let cubes = |list: &Scenario| -> Vec<Vec<u8>> {
+        let ways = serde_json::to_value(&list.alternatives).unwrap();
+        ways.as_array()
+            .unwrap()
+            .iter()
+            .map(|way| {
+                let mut cube = vec![MASK_ANY; season.week.len()];
+                for condition in way.as_array().unwrap() {
+                    let game = condition["game"].as_str().unwrap();
+                    let v = season.week.iter().position(|&g| season.idx.game_ids[g] == game).unwrap();
+                    cube[v] = mask(&condition["results"]);
+                }
+                cube
+            })
+            .collect()
+    };
+    assert_eq!(carried.scenarios.len(), fresh.scenarios.len());
+    for (a, b) in carried.scenarios.iter().zip(&fresh.scenarios) {
+        assert_eq!((&a.team, a.target, a.outcome), (&b.team, b.target, b.outcome));
+        let (ways_a, ways_b) = (cubes(a), cubes(b));
+        assert!(all_inside(&ways_a, &ways_b) && all_inside(&ways_b, &ways_a), "{} {:?} {:?}", a.team, a.target, a.outcome);
+    }
+    let checked = check_output(&season, &serde_json::to_value(&carried).unwrap(), &CheckOptions { max_ways: 0, max_probes: 0, seed: 1, team: None })
+        .unwrap();
+    assert!(checked.lists > 0 && !checked.failed(), "{:?}", checked.findings);
 }
