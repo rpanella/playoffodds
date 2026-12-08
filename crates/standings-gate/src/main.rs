@@ -1,7 +1,9 @@
 //! gate rows [--samples N] [--seed N] [--learned] [--team ID] [--jobs N] [--fails FILE] [--keep-per-list N --counterexamples FILE] <what>...
 //! gate ask [--samples N] [--seed N] [--team ID] [--rounds N] [--less-used-first] [--jobs N] [--fails FILE] <what>...
 //! gate check [--ways N] [--probes N] [--full] [--every-pair] [--seed N] [--team ID] [--findings FILE] <season> <scenarios-output.json>
-//! gate weeks [--total-ms N] [--workers N] [--jobs N] [--from DIR] [--keep DIR] [--check] [--every-pair] [--ways N] [--probes N] <week>...
+//! gate weeks [--total-ms N] [--workers N] [--jobs N] [--from DIR] [--keep DIR] [--check] [--every-pair] [--ways N] [--probes N]
+//!     [--regions N] [--points N] <week>...
+//! gate regions [--regions N] [--points N] [--seed N] [--team ID] [--total-ms N] [--workers N] [--jobs N] <what>...
 //! gate repeat [--total-ms N] [--workers N] [--jobs N] <week>...
 //!
 //! gate quick | full [--jobs N] [--workers N] [--total-ms N] [--keep DIR]
@@ -22,6 +24,11 @@
 //! compares its statuses and lists with the expected data; `--check` also puts each output through the checker.
 //! `--from DIR` reads `<week>.clinch.json` and `<week>.scenarios.json` from an earlier run kept with `--keep DIR`.
 //!
+//! `regions` is the region test: it runs the engine on a season or a week, asks it for a sample of the regions that
+//! each list found possible (twelve a list unless told otherwise), and looks at combinations of results inside
+//! each (ten unless told otherwise) for a completion that leaves the list's question open. A combination that the
+//! searches find decided is a region that is wrong. `weeks --regions N` does the same on the run it compares.
+//!
 //! `repeat` runs the engine twice on each week, with one worker and with several (`--workers`, four unless told
 //! otherwise, never fewer than two), and compares the lists as the engine printed them: a list that is complete in
 //! both runs has to be the same bytes. A list that one run did not finish is counted; its ways have to lie inside
@@ -38,8 +45,9 @@
 //!
 //! The two tiers of the gate: `quick` is the row test on the quick weeks, the row test with learned rows and the
 //! question check on the small seasons and seventy random ones (of the three kinds), the question check on the
-//! quick weeks, then `weeks --check` and `repeat` on the quick weeks; `full` is the same with learned rows on all 39
-//! weeks, two thousand random seasons, and `weeks --check` and `repeat` on all 39 weeks.
+//! quick weeks, then `weeks --check --regions 12` and `repeat` on the quick weeks, and `regions` on the small and
+//! the random seasons; `full` is the same with learned rows on all 39 weeks, two thousand random seasons, and
+//! `weeks --check --regions 12` and `repeat` on all 39 weeks.
 
 use std::process::ExitCode;
 use std::sync::Mutex;
@@ -57,6 +65,7 @@ use standings_gate::check::{CheckOptions, check_output};
 use std::collections::HashMap;
 
 use standings_gate::lists::{ListReport, RepeatReport, compare_lists, compare_runs, compare_statuses, faults_of, load_expected, strict_output};
+use standings_gate::regions::{RegionOptions, RegionReport, check_regions};
 use standings_gate::rows::{RowOptions, RowReport, replay, row_test};
 use standings_gate::{data_dir, data_names, input_path, load_input, load_season, read_text};
 
@@ -79,9 +88,9 @@ impl Args {
     }
 }
 
-const VALUE_FLAGS: [&str; 15] = [
+const VALUE_FLAGS: [&str; 17] = [
     "--samples", "--seed", "--team", "--jobs", "--fails", "--ways", "--probes", "--findings", "--total-ms", "--workers", "--from", "--keep",
-    "--keep-per-list", "--counterexamples", "--rounds",
+    "--keep-per-list", "--counterexamples", "--rounds", "--regions", "--points",
 ];
 const PLAIN_FLAGS: [&str; 5] = ["--learned", "--full", "--check", "--less-used-first", "--every-pair"];
 
@@ -408,8 +417,41 @@ fn for_each_name<T: Send>(names: &[String], jobs: usize, work: impl Fn(&str) -> 
     done.into_iter().map(|(_, result)| result).collect()
 }
 
+fn region_options(args: &Args) -> RegionOptions {
+    RegionOptions { points: args.number("--points", 10) as usize, seed: args.number("--seed", 1), team: args.value("--team").map(str::to_string) }
+}
+
+/// What the region test found, as the end of a line.
+fn region_words(r: &RegionReport) -> String {
+    format!(
+        "regions {} results looked at {} possible {} undecided {} wrong {} suspects {} lists without a region {}{}",
+        r.regions,
+        r.points,
+        r.possible,
+        r.undecided,
+        r.wrong,
+        r.suspects,
+        r.without,
+        if r.nothing_looked_at > 0 { " NOTHING LOOKED AT" } else { "" }
+    )
+}
+
+fn add_regions(total: &mut RegionReport, r: &RegionReport) {
+    total.lists += r.lists;
+    total.regions += r.regions;
+    total.points += r.points;
+    total.possible += r.possible;
+    total.undecided += r.undecided;
+    total.wrong += r.wrong;
+    total.suspects += r.suspects;
+    total.without += r.without;
+    total.nothing_looked_at += r.nothing_looked_at;
+}
+
 struct WeekResult {
     report: ListReport,
+    /// The region test, where the week was run with `--regions`.
+    regions: Option<RegionReport>,
     /// The scenarios output as the engine printed it, where this run made it.
     scenarios_text: Option<String>,
     false_ways: usize,
@@ -433,8 +475,11 @@ fn one_week(name: &str, args: &Args) -> Result<WeekResult, String> {
     let (scenarios_text, made_here) = match from("scenarios")? {
         Some(text) => (text, false),
         None => {
-            let flags =
-                ["--workers".to_string(), args.number("--workers", 4).to_string(), "--total-ms".to_string(), args.number("--total-ms", 240_000).to_string()];
+            let mut flags =
+                vec!["--workers".to_string(), args.number("--workers", 4).to_string(), "--total-ms".to_string(), args.number("--total-ms", 240_000).to_string()];
+            if let Some(count) = args.value("--regions") {
+                flags.extend(["--regions".to_string(), count.to_string()]);
+            }
             (engine_text("scenarios", &input, &flags)?, true)
         }
     };
@@ -468,9 +513,16 @@ fn one_week(name: &str, args: &Args) -> Result<WeekResult, String> {
         let r = check_output(&season, &scenarios, &opts)?;
         (false_ways, suspects, badly_written, findings) = (r.false_ways, r.suspects, r.badly_written, r.findings);
     }
+    let regions = match args.value("--regions") {
+        Some(_) => Some(check_regions(&season, &scenarios, &region_options(args))?),
+        None => None,
+    };
+    if let Some(r) = &regions {
+        findings.extend(r.findings.iter().cloned());
+    }
     let incomplete = scenarios["scenarios"].as_array().map_or(0, |l| l.iter().filter(|s| s["complete"] == false).count());
     let scenarios_ms = scenarios["runtime_ms"].as_u64().unwrap_or(0);
-    Ok(WeekResult { report, scenarios_text: made_here.then_some(scenarios_text), false_ways, suspects, badly_written, findings, scenarios_ms, incomplete })
+    Ok(WeekResult { report, regions, scenarios_text: made_here.then_some(scenarios_text), false_ways, suspects, badly_written, findings, scenarios_ms, incomplete })
 }
 
 fn weeks(args: &Args) -> Result<bool, String> {
@@ -485,14 +537,19 @@ fn weeks_keeping(args: &Args, mut made: Option<&mut HashMap<String, String>>) ->
     }
     let done = for_each_name(&names, args.number("--jobs", 2) as usize, |name| one_week(name, args));
     let (mut total, mut false_ways, mut suspects, mut badly_written, mut incomplete) = (ListReport::default(), 0, 0, 0, 0);
+    let mut regions: Option<RegionReport> = None;
     for (i, result) in done.into_iter().enumerate() {
         let mut w = result?;
         if let (Some(made), Some(text)) = (made.as_deref_mut(), w.scenarios_text.take()) {
             made.insert(names[i].clone(), text);
         }
         let r = &w.report;
+        let region_part = w.regions.as_ref().map_or_else(String::new, |r| format!(" | {}", region_words(r)));
+        if let Some(r) = &w.regions {
+            add_regions(regions.get_or_insert_with(RegionReport::default), r);
+        }
         println!(
-            "weeks {}: lists {} equal {} engine-unfinished {} reference-unfinished {} both-unfinished {} | statuses {} destiny-unanswered {} | mismatches {} | false ways {} suspects {} badly written {} | {:.0} s",
+            "weeks {}: lists {} equal {} engine-unfinished {} reference-unfinished {} both-unfinished {} | statuses {} destiny-unanswered {} | mismatches {} | false ways {} suspects {} badly written {}{region_part} | {:.0} s",
             names[i],
             r.lists,
             r.equal,
@@ -523,8 +580,9 @@ fn weeks_keeping(args: &Args, mut made: Option<&mut HashMap<String, String>>) ->
         badly_written += w.badly_written;
         incomplete += w.incomplete;
     }
+    let region_part = regions.as_ref().map_or_else(String::new, |r| format!(" | {}", region_words(r)));
     println!(
-        "weeks TOTAL: lists {} equal {} engine-unfinished {} reference-unfinished {} both-unfinished {} (engine lists not complete: {}) | statuses {} destiny-unanswered {} | mismatches {} | false ways {} suspects {} badly written {}",
+        "weeks TOTAL: lists {} equal {} engine-unfinished {} reference-unfinished {} both-unfinished {} (engine lists not complete: {}) | statuses {} destiny-unanswered {} | mismatches {} | false ways {} suspects {} badly written {}{region_part}",
         total.lists,
         total.equal,
         total.engine_partial,
@@ -538,7 +596,59 @@ fn weeks_keeping(args: &Args, mut made: Option<&mut HashMap<String, String>>) ->
         suspects,
         badly_written
     );
-    Ok(!total.failed() && false_ways + suspects + badly_written == 0)
+    Ok(!total.failed() && false_ways + suspects + badly_written == 0 && !regions.is_some_and(|r| r.failed()))
+}
+
+/// The region test on seasons and weeks: the engine is run on each, asked for a sample of its regions, and the
+/// sample is looked at.
+fn regions(args: &Args) -> Result<bool, String> {
+    let names = expand(&args.rest);
+    if names.is_empty() {
+        return Err("regions: name seasons or weeks".to_string());
+    }
+    let one = |name: &str| -> Result<RegionReport, String> {
+        let season = load_season(name)?;
+        let input = serde_json::to_string(&load_input(name)?).map_err(|e| e.to_string())?;
+        let flags = [
+            "--workers".to_string(),
+            args.number("--workers", 4).to_string(),
+            "--total-ms".to_string(),
+            args.number("--total-ms", 240_000).to_string(),
+            "--regions".to_string(),
+            args.number("--regions", 12).to_string(),
+        ];
+        let scenarios: Value = strict_output(&engine_text("scenarios", &input, &flags)?).map_err(|e| format!("{name}: {e}"))?;
+        if let Some(fault) = faults_of(&scenarios).map_err(|why| format!("{name}: {why}"))?.first() {
+            return Err(format!("{name}: the engine reports a fault: {fault}"));
+        }
+        check_regions(&season, &scenarios, &region_options(args))
+    };
+    let done = for_each_name(&names, args.number("--jobs", 2) as usize, one);
+    let mut total = RegionReport::default();
+    let quiet = names.len() > 40;
+    let mut without_lists = 0;
+    for (i, result) in done.into_iter().enumerate() {
+        let r = result?;
+        if r.lists == 0 {
+            // Nothing is open in it, or nothing for the team that was named: there is nothing to look at.
+            without_lists += 1;
+            if !quiet {
+                println!("regions {}: no list, left out", names[i]);
+            }
+        } else if !quiet || r.failed() {
+            println!("regions {}: lists {} {}", names[i], r.lists, region_words(&r));
+        }
+        for line in r.findings.iter().take(12) {
+            println!("  {}", line.chars().take(260).collect::<String>());
+        }
+        add_regions(&mut total, &r);
+    }
+    println!("regions TOTAL: lists {} {} | left out for having no list: {without_lists} of {}", total.lists, region_words(&total), names.len());
+    if total.points == 0 {
+        println!("regions: no combination of results was looked at in anything that was named, so nothing was tested");
+        return Ok(false);
+    }
+    Ok(!total.failed())
 }
 
 /// The engine twice on one week, with one worker and with several, and what the two runs say of the lists. The run
@@ -611,8 +721,9 @@ fn repeat_with(args: &Args, several: Option<&HashMap<String, String>>) -> Result
     Ok(!total.failed())
 }
 
-/// A tier of the gate: the row test, the question check, then the weeks with the checker and the weeks run again
-/// with one worker. Each runs even when one before it finds something.
+/// A tier of the gate: the row test, the question check, then the weeks with the checker and the region test, the
+/// weeks run again with one worker, and the region test on the small seasons. Each runs even when one before it
+/// finds something.
 fn tier(full: bool, args: &Args) -> Result<bool, String> {
     let pass = |names: &[&str]| -> Vec<String> {
         names.iter().filter_map(|n| args.value(n).map(|v| [n.to_string(), v.to_string()])).flatten().collect()
@@ -644,7 +755,7 @@ fn tier(full: bool, args: &Args) -> Result<bool, String> {
     let weeks_asks = asks(&Args { flags: ask_flags(if full { "6" } else { "2" }), rest: what(if full { &["weeks"] } else { &["quick"] }) })?;
     let rows_ok = weeks_rows && small_rows && small_asks && weeks_asks;
     let mut week_flags = pass(&["--jobs", "--workers", "--total-ms", "--keep"]);
-    week_flags.push("--check".to_string());
+    week_flags.extend(["--check".to_string(), "--regions".to_string(), "12".to_string()]);
     if full {
         week_flags.push("--every-pair".to_string());
     }
@@ -654,13 +765,14 @@ fn tier(full: bool, args: &Args) -> Result<bool, String> {
     let several = (args.number("--workers", 4) >= 2).then_some(&made);
     let repeat_flags = pass(&["--jobs", "--workers", "--total-ms"]);
     let repeat_ok = repeat_with(&Args { flags: repeat_flags, rest: what(if full { &["weeks"] } else { &["quick"] }) }, several)?;
-    Ok(rows_ok && weeks_ok && repeat_ok)
+    let regions_ok = regions(&Args { flags: pass(&["--jobs", "--workers", "--total-ms"]), rest: what(&small) })?;
+    Ok(rows_ok && weeks_ok && repeat_ok && regions_ok)
 }
 
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let Some(command) = argv.first() else {
-        eprintln!("usage: gate rows|ask|check|weeks|repeat|quick|full|input ... (see the head of crates/standings-gate/src/main.rs)");
+        eprintln!("usage: gate rows|ask|check|weeks|repeat|regions|quick|full|input ... (see the head of crates/standings-gate/src/main.rs)");
         return ExitCode::from(2);
     };
     let result = parse(&argv[1..]).and_then(|args| match command.as_str() {
@@ -669,6 +781,7 @@ fn main() -> ExitCode {
         "check" => check(&args),
         "weeks" => weeks(&args),
         "repeat" => repeat(&args),
+        "regions" => regions(&args),
         "quick" => tier(false, &args),
         "full" => tier(true, &args),
         "input" => match args.rest.as_slice() {

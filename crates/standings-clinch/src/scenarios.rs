@@ -30,7 +30,7 @@ use crate::earlier::{EarlierReport, EarlierScenarios, earlier_ways, results_to_m
 use crate::fullset::{PAIRS_IN_A_RUN, check_proof_records, check_written, inside_union};
 use crate::cpsat::solver_available;
 use crate::implicants::{
-    Cube, MASK_ANY, MASK_AWAY, MASK_HOME, MASK_TIE, absorb, allowed_count, covers, games_set, prime_implicants,
+    Cube, MASK_ANY, MASK_AWAY, MASK_HOME, MASK_TIE, absorb, allowed_count, covers, games_set, meets, prime_implicants,
 };
 use crate::points_bnb::{
     cube_out_of_reach_on_points, exact_combinatorial_search_with_ties,
@@ -189,6 +189,12 @@ pub struct Scenario {
     /// from them again. A list that does not rest on the solver has no need of them: a search proved all of it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub search_kept: Vec<Vec<GameCondition>>,
+    /// Regions of results that the list found possible: for every combination of results inside one, some
+    /// completion of the season leaves the question open. A sample, written only by a run that is asked for it
+    /// (`ScenarioOptions::regions`), and then for every list, also one that found none: the gate's region test
+    /// looks at them, and has to tell a list without regions from a run that was not asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regions: Option<Vec<Vec<GameCondition>>>,
     /// Why the list was stopped, if the engine contradicted itself on it. Such a list is not written: it is named
     /// under `faults` of the output.
     #[serde(skip)]
@@ -744,6 +750,9 @@ pub struct ScenarioOptions {
     pub started_at: Option<Instant>,
     pub workers: usize,
     pub uncapped: bool,
+    /// How many of the regions that a list found possible go into the output, spread over the run of the list.
+    /// None unless a test run asks for them.
+    pub regions: usize,
 }
 
 /// The week the lists are about: its number, its games in order, and the games of the week before that are still
@@ -999,6 +1008,7 @@ pub fn compute_scenarios(
                 &carried,
                 q_lim,
                 deadline,
+                opts.regions,
             );
             // A list lends its ways only once it is final: complete, or not to be tried again. A list that is tried
             // again can end in a fault, and what it lent before would stay in the lists that finished with it.
@@ -1044,6 +1054,7 @@ pub fn compute_scenarios(
                 &carried,
                 q_lim,
                 deadline,
+                opts.regions,
             );
             // A list lends its ways only once it is final: complete, or not to be tried again. A list that is tried
             // again can end in a fault, and what it lent before would stay in the lists that finished with it.
@@ -1085,6 +1096,7 @@ pub fn compute_scenarios(
             &carried,
             q_lim,
             deadline,
+            opts.regions,
         );
         tw.top_elim_scenario = Some(sc.scenario);
     };
@@ -1227,6 +1239,7 @@ fn solve_scenario_list(
     carried: &Proven,
     question_limit: Option<Duration>,
     run_deadline: Option<Instant>,
+    regions_wanted: usize,
 ) -> ListSolveResult {
     let (inherited_kept, earlier_carried) = (borrowed.ways.as_slice(), carried.ways.as_slice());
     let started = Instant::now();
@@ -1291,6 +1304,7 @@ fn solve_scenario_list(
                 ways_by_solver: written.ways_by_solver,
                 solver_kept: written.solver_kept,
                 search_kept: written.search_kept,
+                regions: (regions_wanted > 0).then(Vec::new),
                 fault,
             },
             kept: written.kept,
@@ -1328,6 +1342,8 @@ fn solve_scenario_list(
                 ways_by_solver: Vec::new(),
                 solver_kept: Vec::new(),
                 search_kept: Vec::new(),
+                // Every result of the week is one region: a way without conditions.
+                regions: (regions_wanted > 0).then(|| vec![Vec::new()]),
                 fault: None,
             },
             kept: Proven::default(),
@@ -1393,6 +1409,9 @@ fn solve_scenario_list(
     let mut known_unsat_cubes: Vec<Cube> = Vec::new();
     let mut seen_sat_points: Vec<Cube> = Vec::new();
     let mut learned_regions: Vec<Cube> = Vec::new();
+    // Every region of results the list found possible, as it was found (`note_region`). The map leaves them out
+    // of the questions; here they are held against the ways.
+    let mut possible_regions: Vec<Cube> = Vec::new();
     let mut saved_witnesses: Vec<SavedWitness> = Vec::new();
     let mut cubes_examined = 0usize;
     let mut complete = true;
@@ -1438,6 +1457,7 @@ fn solve_scenario_list(
                 &mut search_proven,
                 &mut asker,
                 &mut seen_sat_points,
+                &possible_regions,
                 &mut saved_witnesses,
                 idx,
                 baseline,
@@ -1456,6 +1476,7 @@ fn solve_scenario_list(
                     &kept_by_search,
                     [&kept_cubes, inherited_kept],
                     &seen_sat_points,
+                    &possible_regions,
                 )?;
                 Ok((way, by_solver))
             });
@@ -1824,6 +1845,11 @@ fn solve_scenario_list(
                     &cube,
                     list_deadline,
                 ) {
+                    if let Err(why) = note_region(&mut possible_regions, &oor_reg, &known_unsat_cubes, &kept_cubes, &asker) {
+                        fault = Some(why);
+                        complete = false;
+                        break 'topdown;
+                    }
                     block_cube_in_map(&mut map_solver, &m_vars, &mut map_exhausted, &oor_reg);
                     learn_region(&mut learned_regions, oor_reg);
                     break 'examine;
@@ -1863,6 +1889,11 @@ fn solve_scenario_list(
                             saved_witnesses.push(hit_sw);
                         }
                         let wide_reg = widen_ruled_out(&cube, &later_scratch, list_deadline);
+                        if let Err(why) = note_region(&mut possible_regions, &wide_reg, &known_unsat_cubes, &kept_cubes, &asker) {
+                            fault = Some(why);
+                            complete = false;
+                            break 'topdown;
+                        }
                         block_cube_in_map(&mut map_solver, &m_vars, &mut map_exhausted, &wide_reg);
                         learn_region(&mut learned_regions, wide_reg);
                         ruled_out_hit = true;
@@ -1941,7 +1972,11 @@ fn solve_scenario_list(
                 if !inside_known_sat && found_witness.is_none() {
                     match asker.ask(&cube) {
                         Ok(Answer::Impossible { way: core_cube, by }) => {
-                            note_impossible(&mut known_unsat_cubes, &mut search_proven, &core_cube, by);
+                            if let Err(why) = note_impossible(&mut known_unsat_cubes, &mut search_proven, &core_cube, by, &possible_regions, &asker) {
+                                fault = Some(why);
+                                complete = false;
+                                break 'topdown;
+                            }
                             let mut start_core = cube.clone();
                             for u in 0..w {
                                 if core_cube[u] == MASK_ANY {
@@ -1957,6 +1992,7 @@ fn solve_scenario_list(
                                 &mut search_proven,
                                 &mut asker,
                                 &mut seen_sat_points,
+                                &possible_regions,
                                 &mut saved_witnesses,
                                 idx,
                                 baseline,
@@ -2004,6 +2040,11 @@ fn solve_scenario_list(
                                         243,
                                         &mut scratch_generalize,
                                     );
+                                    if let Err(why) = note_region(&mut possible_regions, &reg, &known_unsat_cubes, &kept_cubes, &asker) {
+                                        fault = Some(why);
+                                        complete = false;
+                                        break 'topdown;
+                                    }
                                     block_cube_in_map(&mut map_solver, &m_vars, &mut map_exhausted, &reg);
                                     learn_region(&mut learned_regions, reg);
                                 }
@@ -2016,6 +2057,7 @@ fn solve_scenario_list(
                                 &kept_by_search,
                                 [&kept_cubes, inherited_kept],
                                 &seen_sat_points,
+                                &possible_regions,
                             );
                             list_deadline = clock.questions_stop();
                             match proven {
@@ -2098,6 +2140,11 @@ fn solve_scenario_list(
                     );
                     let is_new_region =
                         !learned_regions.iter().any(|m| covers(m, &alive_region));
+                    if let Err(why) = note_region(&mut possible_regions, &alive_region, &known_unsat_cubes, &kept_cubes, &asker) {
+                        fault = Some(why);
+                        complete = false;
+                        break 'topdown;
+                    }
                     block_cube_in_map(&mut map_solver, &m_vars, &mut map_exhausted, &alive_region);
                     learn_region(&mut learned_regions, alive_region);
                     if open_in_cube > 0 && is_new_region {
@@ -2120,6 +2167,11 @@ fn solve_scenario_list(
                             ro_dl,
                         ) {
                             let wide_reg = widen_ruled_out(&cube, &later_scratch, list_deadline);
+                            if let Err(why) = note_region(&mut possible_regions, &wide_reg, &known_unsat_cubes, &kept_cubes, &asker) {
+                                fault = Some(why);
+                                complete = false;
+                                break 'topdown;
+                            }
                             block_cube_in_map(&mut map_solver, &m_vars, &mut map_exhausted, &wide_reg);
                             learn_region(&mut learned_regions, wide_reg);
                             break 'examine;
@@ -2241,6 +2293,11 @@ fn solve_scenario_list(
                 complete = false;
                 break 'marco;
             }
+            if let Err(why) = note_region(&mut possible_regions, &oor_region, &known_unsat_cubes, &kept_cubes, &asker) {
+                fault = Some(why);
+                complete = false;
+                break 'marco;
+            }
             block_cube_in_map(&mut map_solver, &m_vars, &mut map_exhausted, &oor_region);
             record_sat_region(&mut learned_regions, oor_region);
             continue 'marco;
@@ -2282,6 +2339,11 @@ fn solve_scenario_list(
                 2_187,
                 &mut scratch_generalize,
             );
+            if let Err(why) = note_region(&mut possible_regions, &alive_region, &known_unsat_cubes, &kept_cubes, &asker) {
+                fault = Some(why);
+                complete = false;
+                break 'marco;
+            }
             block_cube_in_map(&mut map_solver, &m_vars, &mut map_exhausted, &alive_region);
             record_sat_region(&mut learned_regions, alive_region);
             continue 'marco;
@@ -2298,7 +2360,11 @@ fn solve_scenario_list(
                 break 'marco;
             }
             Ok(Answer::Impossible { way: core_cube, by }) => {
-                note_impossible(&mut known_unsat_cubes, &mut search_proven, &core_cube, by);
+                if let Err(why) = note_impossible(&mut known_unsat_cubes, &mut search_proven, &core_cube, by, &possible_regions, &asker) {
+                    fault = Some(why);
+                    complete = false;
+                    break 'marco;
+                }
                 let prime = match widen(
                     &core_cube,
                     &weights,
@@ -2307,6 +2373,7 @@ fn solve_scenario_list(
                     &mut search_proven,
                     &mut asker,
                     &mut seen_sat_points,
+                    &possible_regions,
                     &mut saved_witnesses,
                     idx,
                     baseline,
@@ -2336,6 +2403,7 @@ fn solve_scenario_list(
                     &kept_by_search,
                     [&kept_cubes, inherited_kept],
                     &seen_sat_points,
+                    &possible_regions,
                 );
                 list_deadline = clock.questions_stop();
                 match proven {
@@ -2393,6 +2461,11 @@ fn solve_scenario_list(
                     2_187,
                     &mut scratch_generalize,
                 );
+                if let Err(why) = note_region(&mut possible_regions, &alive_region, &known_unsat_cubes, &kept_cubes, &asker) {
+                    fault = Some(why);
+                    complete = false;
+                    break 'marco;
+                }
                 block_cube_in_map(&mut map_solver, &m_vars, &mut map_exhausted, &alive_region);
                 record_sat_region(&mut learned_regions, alive_region);
             }
@@ -2415,6 +2488,12 @@ fn solve_scenario_list(
         }
     };
 
+    // A sample of the regions, spread over the run of the list.
+    let regions: Vec<Vec<GameCondition>> = (0..regions_wanted.min(possible_regions.len()))
+        .map(|i| &possible_regions[i * possible_regions.len() / regions_wanted.min(possible_regions.len())])
+        .map(|region| render_cube_conditions(idx, baseline, week_games, region, team, target, own_game_pos))
+        .collect();
+
     ListSolveResult {
         scenario: Scenario {
             team: idx.team_ids[team].clone(),
@@ -2430,6 +2509,7 @@ fn solve_scenario_list(
             ways_by_solver: written.ways_by_solver,
             solver_kept: written.solver_kept,
             search_kept: written.search_kept,
+            regions: (regions_wanted > 0).then_some(regions),
             fault,
         },
         kept: written.kept,
@@ -3271,11 +3351,27 @@ fn mask_to_predicate(p_var: DomainId, mask: u8) -> Predicate {
 
 /// Notes a way that was answered impossible: it is known from now on, and when a search answered it, it is proven as
 /// it stands (and so is every way inside it).
-fn note_impossible(known: &mut Vec<Cube>, search_proven: &mut Vec<Cube>, way: &Cube, by: Method) {
+///
+/// Every impossible answer comes through here before anything is done with it, also the answers to the probes of
+/// the widening, of which a stop can leave only the first way to be kept. An answer that shares a combination of
+/// results with a region the list found possible is not noted: the engine has contradicted itself
+/// (`region_contradiction`).
+fn note_impossible(
+    known: &mut Vec<Cube>,
+    search_proven: &mut Vec<Cube>,
+    way: &Cube,
+    by: Method,
+    possible_regions: &[Cube],
+    asker: &Asker<'_>,
+) -> Result<(), String> {
+    if let Some(region) = possible_regions.iter().find(|region| meets(region, way)) {
+        return Err(region_contradiction(asker, region, way));
+    }
     record_known_unsat(known, way);
     if by == Method::Search {
         record_known_unsat(search_proven, way);
     }
+    Ok(())
 }
 
 /// The time the second proofs of one list may take in all beyond the list's own limit.
@@ -3320,7 +3416,8 @@ fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
 /// solver.
 ///
 /// A way that holds a combination of results which the list has itself found possible is a fault, whatever would
-/// prove it: the engine has contradicted itself (`contradiction`).
+/// prove it: the engine has contradicted itself (`contradiction`). So is a way that shares a combination with a
+/// region the list found possible (`region_contradiction`).
 ///
 /// A list's kept ways are therefore proven at every moment, and a stop, a list that borrows and the next run see no
 /// others.
@@ -3332,9 +3429,13 @@ fn prove_to_keep(
     by_search: &[Cube],
     proven: [&[Cube]; 2],
     found_possible: &[Cube],
+    possible_regions: &[Cube],
 ) -> Result<bool, Stop> {
     if found_possible.iter().any(|point| covers(way, point)) {
         return Err(Stop::Fault(contradiction(asker, way)));
+    }
+    if let Some(region) = possible_regions.iter().find(|region| meets(region, way)) {
+        return Err(Stop::Fault(region_contradiction(asker, region, way)));
     }
     if search_proven.iter().chain(by_search).any(|proven| covers(proven, way)) {
         return Ok(false);
@@ -3362,10 +3463,34 @@ fn contradiction(asker: &Asker<'_>, way: &[u8]) -> String {
     format!("a way that counts as impossible holds results the list found possible ({})", asker.describe(way))
 }
 
+/// The fault of a list on which a region of results counts as possible and a way that shares a combination of
+/// results with it counts as impossible. One of the two is wrong, and the list cannot tell which.
+fn region_contradiction(asker: &Asker<'_>, region: &[u8], way: &[u8]) -> String {
+    format!(
+        "a region the list found possible ({}) shares results with a way that counts as impossible ({})",
+        asker.describe(region),
+        asker.describe(way)
+    )
+}
+
+/// Notes a region of results that the list found possible: for every combination inside it some completion of the
+/// season leaves the question open. The map then leaves the region out of the questions, so a region that is wrong
+/// costs the list the ways inside it, and nothing asks there again. What can be seen is a way that counts as
+/// impossible and shares a combination with the region: that is a fault (`region_contradiction`), here where the way
+/// came first and in `prove_to_keep` where the region did.
+fn note_region(regions: &mut Vec<Cube>, region: &[u8], known: &[Cube], kept: &[Cube], asker: &Asker<'_>) -> Result<(), String> {
+    if let Some(way) = known.iter().chain(kept).find(|way| meets(way, region)) {
+        return Err(region_contradiction(asker, region, way));
+    }
+    regions.push(region.to_vec());
+    Ok(())
+}
+
 /// Widens a way that was answered impossible, one condition at a time, the least relevant game first. A condition
 /// is dropped or, while the solver answers this list (a question with two results then costs no more than one with
 /// one), widened to two of the three results. The wider way is kept only when that exact way is impossible too:
-/// because ways already known cover it, or because it is asked and answered so.
+/// because ways already known cover it, or because it is asked and answered so. An answer that shares results with
+/// a region the list found possible is a fault where it is given, whatever becomes of the widening after it.
 #[allow(clippy::too_many_arguments)]
 fn widen(
     core: &[u8],
@@ -3375,6 +3500,7 @@ fn widen(
     search_proven: &mut Vec<Cube>,
     asker: &mut Asker<'_>,
     seen_sat_points: &mut Vec<Cube>,
+    possible_regions: &[Cube],
     saved_witnesses: &mut Vec<SavedWitness>,
     idx: &SeasonIndex,
     baseline: &SeasonState,
@@ -3447,7 +3573,7 @@ fn widen(
             }
             match asker.ask(&cand)? {
                 Answer::Impossible { way: proven, by } => {
-                    note_impossible(known_unsat_cubes, search_proven, &proven, by);
+                    note_impossible(known_unsat_cubes, search_proven, &proven, by, possible_regions, asker).map_err(Stop::Fault)?;
                     wide = proven;
                     break;
                 }
@@ -7071,7 +7197,7 @@ mod tests {
         let by_search = Proven { ways: vec![every_result.clone()], by_search: vec![every_result.clone()] };
         let list = |borrowed: &Proven| {
             let target = ClinchTarget::Division;
-            solve_scenario_list(&idx, &baseline, rules, 0, target, ScenarioOutcome::Eliminate, &week_games, borrowed, &by_solver, None, None)
+            solve_scenario_list(&idx, &baseline, rules, 0, target, ScenarioOutcome::Eliminate, &week_games, borrowed, &by_solver, None, None, 0)
         };
 
         let alone = list(&Proven::default());
@@ -7111,13 +7237,13 @@ mod tests {
         // A way inside a kept way is proven as that way is: by search, or resting on the solver. Not when the list
         // found a combination inside it possible.
         let kept = vec![every_result.clone()];
-        let proven = prove_to_keep(&mut asker, &mut clock, &way, &mut search_proven, &kept, [&kept, &[]], &[]);
+        let proven = prove_to_keep(&mut asker, &mut clock, &way, &mut search_proven, &kept, [&kept, &[]], &[], &[]);
         assert!(matches!(proven, Ok(false)), "{proven:?}");
-        let proven = prove_to_keep(&mut asker, &mut clock, &way, &mut search_proven, &[], [&kept, &[]], &[]);
+        let proven = prove_to_keep(&mut asker, &mut clock, &way, &mut search_proven, &[], [&kept, &[]], &[], &[]);
         assert!(matches!(proven, Ok(true)), "{proven:?}");
-        let proven = prove_to_keep(&mut asker, &mut clock, &way, &mut search_proven, &[], [&[], &kept], &[]);
+        let proven = prove_to_keep(&mut asker, &mut clock, &way, &mut search_proven, &[], [&[], &kept], &[], &[]);
         assert!(matches!(proven, Ok(true)), "{proven:?}");
-        let proven = prove_to_keep(&mut asker, &mut clock, &way, &mut search_proven, &kept, [&kept, &[]], &found_possible);
+        let proven = prove_to_keep(&mut asker, &mut clock, &way, &mut search_proven, &kept, [&kept, &[]], &found_possible, &[]);
         assert!(matches!(proven, Err(Stop::Fault(_))), "{proven:?}");
 
         // The widening takes a step on a way already known; not when that way holds such a combination.
@@ -7131,6 +7257,7 @@ mod tests {
                 &mut search_proven,
                 &mut asker,
                 &mut found_possible.to_vec(),
+                &[],
                 &mut Vec::new(),
                 &idx,
                 &baseline,
@@ -7155,6 +7282,32 @@ mod tests {
         assert!(note_possible(&mut seen, &inside, std::slice::from_ref(&way), &[], &asker).is_err());
         assert!(note_possible(&mut seen, &outside, &[], std::slice::from_ref(&way), &asker).is_ok());
         assert_eq!(seen, vec![outside]);
+
+        // A region the list found possible and a way that counts as impossible share no combination of results.
+        // "A home win in the first game" (the way) and "a home win in the second" (the region) share those with
+        // both: the way is not kept after the region, and the region is not noted after the way. "An away win in
+        // the second game" has nothing in common with the region.
+        assert!(w >= 2, "the season has two games in its week");
+        let mut region = every_result.clone();
+        region[1] = MASK_HOME;
+        let mut apart = every_result.clone();
+        apart[1] = MASK_AWAY;
+        let mut regions: Vec<Cube> = Vec::new();
+        assert!(note_region(&mut regions, &region, &[], &[], &asker).is_ok());
+        let proven = prove_to_keep(&mut asker, &mut clock, &way, &mut search_proven, &kept, [&kept, &[]], &[], &regions);
+        assert!(matches!(proven, Err(Stop::Fault(_))), "{proven:?}");
+        let proven = prove_to_keep(&mut asker, &mut clock, &apart, &mut search_proven, &kept, [&kept, &[]], &[], &regions);
+        assert!(matches!(proven, Ok(false)), "{proven:?}");
+        assert!(note_region(&mut regions, &region, std::slice::from_ref(&way), &[], &asker).is_err());
+        assert!(note_region(&mut regions, &region, &[], std::slice::from_ref(&way), &asker).is_err());
+        assert!(note_region(&mut regions, &region, &[], std::slice::from_ref(&apart), &asker).is_ok());
+        assert_eq!(regions.len(), 2, "a region is noted only where nothing stands against it");
+        // An impossible answer is held against the regions before it is noted, whatever is done with it later.
+        let (mut known, mut by_search): (Vec<Cube>, Vec<Cube>) = (Vec::new(), Vec::new());
+        assert!(note_impossible(&mut known, &mut by_search, &way, Method::Solver, &regions, &asker).is_err());
+        assert!(known.is_empty() && by_search.is_empty());
+        assert!(note_impossible(&mut known, &mut by_search, &apart, Method::Search, &regions, &asker).is_ok());
+        assert_eq!((&known, &by_search), (&vec![apart.clone()], &vec![apart.clone()]));
         assert_eq!(asker.stats.questions, 0, "no question was needed for any of this");
     }
 }

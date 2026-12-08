@@ -13,6 +13,7 @@ use standings_gate::asks::{AskCheckOptions, ask_check};
 use standings_core::{ClinchTarget, GameStatus, Outcome, StandingsInput, verify_completion};
 use standings_gate::check::{CheckOptions, check_output};
 use standings_gate::lists::{ListReport, RepeatReport, all_inside, compare_lists, compare_runs, compare_statuses, load_expected, strict_output};
+use standings_gate::regions::{RegionOptions, check_regions};
 use standings_gate::rows::{RowOptions, replay, row_test};
 use standings_gate::{Season, data_dir, data_names, input_path, load_season, mask_of, parse_results, read_input, read_text};
 
@@ -304,6 +305,123 @@ fn the_engine_matches_the_reference_on_two_late_weeks() {
         assert!(report.lists > 0 && report.equal == report.lists, "{name}: every list complete and equal");
         assert_eq!(report.statuses, 96);
     }
+}
+
+/// The region test finds a region that is not possible. The regions that Pittsburgh's and the Chargers' lists found
+/// possible at the start of 2021 week 18 stand: every combination of results looked at inside them has a
+/// completion that leaves the question open. A way of a list, handed to the test as if it were a region, does not:
+/// inside a way every completion is decided.
+#[test]
+fn the_region_test_finds_a_region_that_is_not_possible() {
+    let name = "2021w18";
+    let season = load_season(name).unwrap();
+    let input = read_input(&input_path(name).unwrap()).unwrap();
+    let out = compute_scenarios(
+        &input,
+        &ScenarioOptions {
+            teams: Some(vec!["nfl-pit".to_string(), "nfl-lac".to_string()]),
+            question_time_limit: Some(Duration::from_secs(120)),
+            total_time_limit: Some(Duration::from_secs(120)),
+            started_at: Some(Instant::now()),
+            workers: 2,
+            regions: 12,
+            ..ScenarioOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(out.faults.is_empty(), "{:?}", out.faults);
+    let opts = RegionOptions { points: 10, seed: 1, team: None };
+    let mut output = serde_json::to_value(&out).unwrap();
+    let found = check_regions(&season, &output, &opts).unwrap();
+    assert!(found.regions > 0 && found.points > 0, "the lists wrote regions");
+    assert_eq!((found.possible, found.wrong), (found.points, 0), "{:?}", found.findings);
+
+    // Without the option a run writes none.
+    let plain = compute_scenarios(
+        &input,
+        &ScenarioOptions { teams: Some(vec!["nfl-pit".to_string()]), started_at: Some(Instant::now()), workers: 1, ..ScenarioOptions::default() },
+    )
+    .unwrap();
+    assert!(plain.scenarios.iter().all(|list| list.regions.is_none()));
+    assert!(check_regions(&season, &serde_json::to_value(&plain).unwrap(), &opts).unwrap_err().contains("not asked"));
+    // A run that was asked writes them for every list, also for one that found none.
+    assert!(out.scenarios.iter().all(|list| list.regions.is_some()));
+
+    let lists = output["scenarios"].as_array_mut().unwrap();
+    let list = lists.iter_mut().find(|list| !list["alternatives"].as_array().unwrap().is_empty()).unwrap();
+    list["regions"] = json!([list["alternatives"][0]]);
+    let found = check_regions(&season, &output, &opts).unwrap();
+    assert!(found.wrong > 0 && found.failed(), "a way is no region: {} of {} decided", found.wrong, found.points);
+    assert!(found.findings[0].starts_with("WRONG REGION 2021w18 nfl-"), "{}", found.findings[0]);
+
+    // A complete list whose ways leave results open has found a region: with none written, it is a finding.
+    let mut output = serde_json::to_value(&out).unwrap();
+    let lists = output["scenarios"].as_array_mut().unwrap();
+    let list = lists.iter_mut().find(|list| list["complete"] == true && !list["regions"].as_array().unwrap().is_empty()).unwrap();
+    list["regions"] = json!([]);
+    let found = check_regions(&season, &output, &opts).unwrap();
+    assert_eq!((found.without, found.wrong), (1, 0), "{:?}", found.findings);
+    // Regions that are not a list, and an output whose games are not the week's, are not looked at at all.
+    let mut output = serde_json::to_value(&out).unwrap();
+    output["scenarios"][0]["regions"] = json!({});
+    assert!(check_regions(&season, &output, &opts).unwrap_err().contains("not a list"));
+    let mut output = serde_json::to_value(&out).unwrap();
+    output["games"].as_array_mut().unwrap().pop();
+    assert!(check_regions(&season, &output, &opts).unwrap_err().contains("not the games of the input's week"));
+    assert!(check_output(&season, &output, &CheckOptions { max_ways: 1, max_probes: 1, seed: 1, team: None, every_pair: false }).is_err());
+
+    // A test that may look at no combination is refused, and a run that leaves nothing to look at has shown
+    // nothing: here a run without time for a question.
+    let output = serde_json::to_value(&out).unwrap();
+    assert!(check_regions(&season, &output, &RegionOptions { points: 0, seed: 1, team: None }).is_err());
+    // Nor is a team the season does not have a way to look at nothing.
+    assert!(check_regions(&season, &output, &RegionOptions { points: 10, seed: 1, team: Some("nfl-pitt".to_string()) }).unwrap_err().contains("no team"));
+    let no_time = compute_scenarios(
+        &input,
+        &ScenarioOptions {
+            teams: Some(vec!["nfl-pit".to_string()]),
+            question_time_limit: Some(Duration::ZERO),
+            total_time_limit: Some(Duration::from_secs(120)),
+            started_at: Some(Instant::now()),
+            workers: 1,
+            regions: 12,
+            ..ScenarioOptions::default()
+        },
+    )
+    .unwrap();
+    let found = check_regions(&season, &serde_json::to_value(&no_time).unwrap(), &opts).unwrap();
+    assert!(found.lists > 0 && found.points == 0 && found.nothing_looked_at == 1 && found.failed(), "{:?}", found.findings);
+
+    // With many games after the week there is no putting every completion through the seeding code. A way of a
+    // list handed in as a region is then at most a suspect: two searches that agree, and never a combination
+    // called possible.
+    let name = "2022w16";
+    let season = load_season(name).unwrap();
+    let input = read_input(&input_path(name).unwrap()).unwrap();
+    let out = compute_scenarios(
+        &input,
+        &ScenarioOptions {
+            question_time_limit: Some(Duration::from_secs(120)),
+            total_time_limit: Some(Duration::from_secs(120)),
+            started_at: Some(Instant::now()),
+            workers: 2,
+            regions: 12,
+            ..ScenarioOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(out.faults.is_empty(), "{:?}", out.faults);
+    let mut output = serde_json::to_value(&out).unwrap();
+    let found = check_regions(&season, &output, &opts).unwrap();
+    assert!(found.points > 0 && !found.failed(), "{:?}", found.findings);
+    let lists = output["scenarios"].as_array_mut().unwrap();
+    let has_a_way = |list: &Value| list["alternatives"].as_array().unwrap().first().is_some_and(|way| !way.as_array().unwrap().is_empty());
+    let list = lists.iter_mut().find(|list| list["complete"] == true && has_a_way(list)).unwrap();
+    let team = list["team"].as_str().unwrap().to_string();
+    list["regions"] = json!([list["alternatives"][0]]);
+    let found = check_regions(&season, &output, &RegionOptions { points: 2, seed: 1, team: Some(team) }).unwrap();
+    assert!(found.suspects > 0 && found.wrong == 0 && found.failed(), "{} suspects, {} undecided: {:?}", found.suspects, found.undecided, found.findings);
+    assert!(found.findings.iter().any(|finding| finding.starts_with("SUSPECT REGION 2022w16 ")), "{:?}", found.findings);
 }
 
 /// A complete list is the same bytes whatever the order of work: with one worker and with three, and by a run that

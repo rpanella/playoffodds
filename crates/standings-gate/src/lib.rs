@@ -7,6 +7,7 @@
 
 pub mod asks;
 pub mod check;
+pub mod regions;
 pub mod lists;
 pub mod random;
 pub mod rows;

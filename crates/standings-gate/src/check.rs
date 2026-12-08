@@ -11,7 +11,7 @@
 
 use serde_json::Value;
 use standings_clinch::implicants::{MASK_ANY, MASK_AWAY, MASK_HOME, MASK_TIE};
-use standings_clinch::points_bnb::exact_combinatorial_search;
+use standings_clinch::points_bnb::{exact_combinatorial_search, exact_combinatorial_search_game_only};
 use standings_clinch::SCENARIO_METHOD;
 use standings_clinch::fullset::{PAIRS_IN_A_RUN, check_full, check_proof_records};
 use standings_clinch::scenarios::wording_fits;
@@ -63,8 +63,11 @@ impl CheckReport {
 /// Search nodes for one try at a counterexample inside a way, for one try at a single result set, and for
 /// settling that a single result set holds none.
 const WAY_NODES: usize = 60_000;
-const POINT_NODES: usize = 6_000;
+pub(crate) const POINT_NODES: usize = 6_000;
 const DECIDED_NODES: usize = 150_000;
+/// With at most this many games after the week, a combination of the week's results is settled by putting every
+/// completion through the seeding code.
+const MOST_LATER_FOR_ALL: usize = 7;
 
 struct AtLeast {
     min_half_wins: i64,
@@ -96,7 +99,7 @@ fn way_holds(w: &Way, pt: &[u8]) -> bool {
     pt.iter().zip(&w.cube).all(|(p, c)| (p & c) != 0) && w.at_least.iter().all(|al| half_wins(al, pt) >= al.min_half_wins)
 }
 
-fn mask_of_results(v: &Value) -> Result<u8, String> {
+pub(crate) fn mask_of_results(v: &Value) -> Result<u8, String> {
     let mut m = 0;
     for r in v.as_array().ok_or("a condition without results")? {
         m |= match r.as_str() {
@@ -112,12 +115,39 @@ fn mask_of_results(v: &Value) -> Result<u8, String> {
     Ok(m)
 }
 
-struct Ctx<'a> {
-    season: &'a Season,
-    week: Vec<usize>,
+/// What one combination of the week's results comes to (`Ctx::settled`).
+pub(crate) enum Settled {
+    /// A completion from it leaves the question open: found and replayed through the seeding code.
+    Possible,
+    /// Every completion from it is decided: each was put through the seeding code.
+    Decided,
+    /// Two searches say that every completion is decided. They share their pruning, so this is no proof.
+    SearchesSayDecided,
+    Undecided,
 }
 
-impl Ctx<'_> {
+pub(crate) struct Ctx<'a> {
+    pub(crate) season: &'a Season,
+    pub(crate) week: Vec<usize>,
+}
+
+impl<'a> Ctx<'a> {
+    /// The season with the week of an output: the games the output's ways are about. They have to be the games of
+    /// the season's week, in its order. An output that leaves one out would have every way and every region
+    /// looked at without that game, whatever they say of it.
+    pub(crate) fn of(season: &'a Season, output: &Value) -> Result<Self, String> {
+        let games = output["games"].as_array().ok_or("the output has no games")?;
+        let mut week = Vec::with_capacity(games.len());
+        for g in games {
+            let id = g.as_str().ok_or("a game that is not an id")?;
+            week.push(*season.idx.game_index.get(id).ok_or_else(|| format!("the output names game {id}, which the input does not have"))?);
+        }
+        if week != season.week {
+            return Err(format!("{}: the games of the output are not the games of the input's week", season.name));
+        }
+        Ok(Ctx { season, week })
+    }
+
     /// Whether the completion is a real counterexample with this week's results inside `cube`.
     fn replays(&self, w: &[Outcome], team: usize, target: ClinchTarget, want_make: bool, cube: &[u8]) -> bool {
         let (idx, baseline) = (&self.season.idx, &self.season.baseline);
@@ -139,7 +169,7 @@ impl Ctx<'_> {
 
     /// A completion with this week's results inside `cube` in which the team reaches (`want_make`) or misses the
     /// target. None when no search finds one within `nodes`.
-    fn counterexample(&self, team: usize, target: ClinchTarget, want_make: bool, cube: &[u8], nodes: usize) -> Option<Vec<Outcome>> {
+    pub(crate) fn counterexample(&self, team: usize, target: ClinchTarget, want_make: bool, cube: &[u8], nodes: usize) -> Option<Vec<Outcome>> {
         let (idx, baseline, rules) = (&self.season.idx, &self.season.baseline, self.season.rules);
         for conditional in [true, false] {
             if let Some((true, Some(w))) = status_first_search(
@@ -160,7 +190,7 @@ impl Ctx<'_> {
 
     /// Whether the searches agree that every completion from this single result set is decided: none found, and one
     /// search says there is none while the other does not object.
-    fn looks_decided(&self, team: usize, target: ClinchTarget, want_make: bool, pt: &[u8]) -> bool {
+    pub(crate) fn looks_decided(&self, team: usize, target: ClinchTarget, want_make: bool, pt: &[u8]) -> bool {
         if self.counterexample(team, target, want_make, pt, POINT_NODES).is_some() {
             return false;
         }
@@ -170,7 +200,48 @@ impl Ctx<'_> {
         matches!(a, Some((false, _))) && !matches!(b, Some((true, _))) || matches!(b, Some((false, _))) && !matches!(a, Some((true, _)))
     }
 
-    fn show_week(&self, pt: &[u8]) -> String {
+    /// What one combination of the week's results comes to: whether some completion from it leaves the question
+    /// open. A completion that does is found and replayed, by a short search or by a longer one. Where the games
+    /// after the week are few, every completion is put through the seeding code, and "none" is then proven. Where
+    /// they are many, two searches can both say "none"; they are written apart but prune by one routine, so their
+    /// agreement is not a proof and is reported as what it is.
+    pub(crate) fn settled(&self, team: usize, target: ClinchTarget, want_make: bool, pt: &[u8]) -> Settled {
+        if self.counterexample(team, target, want_make, pt, POINT_NODES).is_some() {
+            return Settled::Possible;
+        }
+        let (idx, baseline, rules) = (&self.season.idx, &self.season.baseline, self.season.rules);
+        let later: Vec<usize> = self.season.open_games().into_iter().filter(|g| !self.week.contains(g)).collect();
+        if later.len() <= MOST_LATER_FOR_ALL {
+            let results = [Outcome::HomeWin, Outcome::AwayWin, Outcome::Tie];
+            let mut at_the_point = baseline.clone();
+            for (&g, &m) in self.week.iter().zip(pt) {
+                let result = results.into_iter().find(|&r| mask_of(r) == m).expect("one result for each game of the week");
+                at_the_point.apply(idx, g, result, None);
+            }
+            let open = (0..3usize.pow(later.len() as u32)).any(|mut code| {
+                let mut state = at_the_point.clone();
+                for &g in &later {
+                    state.apply(idx, g, results[code % 3], None);
+                    code /= 3;
+                }
+                verify_completion(idx, &state, rules, team, target, want_make, false, None)
+            });
+            return if open { Settled::Possible } else { Settled::Decided };
+        }
+        let a = status_first_search(idx, baseline, rules, team, target, want_make, false, false, true, &self.week, pt, DECIDED_NODES, None);
+        let b = exact_combinatorial_search_game_only(idx, baseline, rules, team, target, want_make, false, &self.week, pt, DECIDED_NODES, None);
+        // A completion that the longer searches found counts like any other, once it is replayed.
+        for found in [&a, &b] {
+            if let Some((true, Some(w))) = found
+                && self.replays(w, team, target, want_make, pt)
+            {
+                return Settled::Possible;
+            }
+        }
+        if matches!(a, Some((false, _))) && matches!(b, Some((false, _))) { Settled::SearchesSayDecided } else { Settled::Undecided }
+    }
+
+    pub(crate) fn show_week(&self, pt: &[u8]) -> String {
         let letter = |m: u8| match m {
             MASK_HOME => 'h',
             MASK_AWAY => 'a',
@@ -193,16 +264,16 @@ impl Ctx<'_> {
 }
 
 /// A random single result set inside `cube`. Ties are rare in real results but the lists condition on them, so
-/// they are drawn one time in eight where a win or a loss is allowed too.
-fn random_in(cube: &[u8], rng: &mut Rng) -> Vec<u8> {
+/// where a tie is allowed beside a win or a loss, it is the result one time in eight.
+pub(crate) fn random_in(cube: &[u8], rng: &mut Rng) -> Vec<u8> {
     cube.iter()
         .map(|&m| {
-            let allowed: Vec<u8> = [MASK_HOME, MASK_AWAY, MASK_TIE].into_iter().filter(|b| (m & b) != 0).collect();
-            let no_tie: Vec<u8> = allowed.iter().copied().filter(|&b| b != MASK_TIE).collect();
-            if !no_tie.is_empty() && rng.below(8) != 0 {
-                no_tie[rng.below(no_tie.len() as u64) as usize]
+            let no_tie: Vec<u8> = [MASK_HOME, MASK_AWAY].into_iter().filter(|b| (m & b) != 0).collect();
+            let tie_allowed = (m & MASK_TIE) != 0;
+            if no_tie.is_empty() || (tie_allowed && rng.below(8) == 0) {
+                MASK_TIE
             } else {
-                allowed[rng.below(allowed.len() as u64) as usize]
+                no_tie[rng.below(no_tie.len() as u64) as usize]
             }
         })
         .collect()
@@ -219,13 +290,7 @@ fn spread(n: usize, count: usize) -> Vec<usize> {
 
 pub fn check_output(season: &Season, output: &Value, opts: &CheckOptions) -> Result<CheckReport, String> {
     let idx = &season.idx;
-    let games = output["games"].as_array().ok_or("the output has no games")?;
-    let mut week = Vec::with_capacity(games.len());
-    for g in games {
-        let id = g.as_str().ok_or("a game that is not an id")?;
-        week.push(*idx.game_index.get(id).ok_or_else(|| format!("the output names game {id}, which the input does not have"))?);
-    }
-    let cx = Ctx { season, week };
+    let cx = Ctx::of(season, output)?;
     let pos = |id: &str| -> Result<usize, String> {
         let g = idx.game_index.get(id).ok_or_else(|| format!("unknown game {id}"))?;
         cx.week.iter().position(|wg| wg == g).ok_or_else(|| format!("a way names game {id}, which is not one of this week's"))

@@ -378,6 +378,8 @@ fn run_cli() -> Result<(), CliError> {
             let workers = flag_count(flags, "--workers", 2)? as usize;
             let total_ms = flag_count(flags, "--total-ms", 240_000)?;
             let uncapped = flags.iter().any(|f| f == "--uncapped");
+            // For the gate's region test: so many of the regions each list found possible go into the output.
+            let regions = flag_count(flags, "--regions", 0)? as usize;
 
             let cli_in: ScenariosCliInput = read_input_json(in_path)?;
             let mut unread: Vec<EarlierReport> = Vec::new();
@@ -422,6 +424,7 @@ fn run_cli() -> Result<(), CliError> {
                         started_at: Some(cli_started),
                         workers,
                         uncapped,
+                        regions,
                     },
                 )?;
                 quiet.finish()?;
