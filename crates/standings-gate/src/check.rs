@@ -13,7 +13,7 @@ use serde_json::Value;
 use standings_clinch::implicants::{MASK_ANY, MASK_AWAY, MASK_HOME, MASK_TIE};
 use standings_clinch::points_bnb::exact_combinatorial_search;
 use standings_clinch::SCENARIO_METHOD;
-use standings_clinch::fullset::{PAIRS_IN_A_RUN, check_full};
+use standings_clinch::fullset::{PAIRS_IN_A_RUN, check_full, check_proof_records};
 use standings_clinch::scenarios::wording_fits;
 use standings_clinch::status_search::status_first_search;
 use standings_core::{ClinchTarget, Outcome, verify_completion};
@@ -45,7 +45,9 @@ pub struct CheckReport {
     pub suspect_lists: usize,
     pub suspects: usize,
     /// Lists of this engine that are not written as it writes them: a complete list that is not the full set of
-    /// its ways, a condition whose wording does not say what its results say, a condition of another kind.
+    /// its ways, a condition whose wording does not say what its results say, a condition of another kind, a way
+    /// that names a game twice, or records of how the ways were proven (which ways rest on the solver, which kept
+    /// ways have to be proven again) that cannot be read or do not fit together.
     pub badly_written: usize,
     /// One line per false way (with the whole completion that refutes it), per suspect and per list that is badly
     /// written.
@@ -282,6 +284,9 @@ pub fn check_output(season: &Season, output: &Value, opts: &CheckOptions) -> Res
                     w.at_least.push(AtLeast { min_half_wins: c["min_half_wins"].as_i64().ok_or("an at-least condition without a count")?, games });
                 } else {
                     let v = pos(c["game"].as_str().unwrap_or(""))?;
+                    if of_this_engine && badly_written.is_none() && w.cube[v] != MASK_ANY {
+                        badly_written = Some(format!("TWICE {name}: a way that names a game twice: {alt}"));
+                    }
                     w.cube[v] &= mask_of_results(&c["results"])?;
                     if w.cube[v] == 0 {
                         return Err(format!("{name}: a way with no result left for a game"));
@@ -298,6 +303,51 @@ pub fn check_output(season: &Season, output: &Value, opts: &CheckOptions) -> Res
             let cubes: Vec<Vec<u8>> = ways.iter().map(|w| w.cube.clone()).collect();
             if let Err(why) = check_full(&cubes, if opts.every_pair { usize::MAX } else { PAIRS_IN_A_RUN }) {
                 badly_written = Some(format!("NOT FULL {name}: {why}"));
+            }
+        }
+        // 0b. What a list of this engine says of how its ways were proven: whether it rests on the solver, a flag
+        // beside each way where it does, and the ways it holds, those a search proved and those a search has to
+        // prove again. A reader acts on these, so they are read as strictly as the ways and have to fit
+        // together (`check_proof_records`).
+        if of_this_engine && badly_written.is_none() {
+            let records = || -> Result<(), String> {
+                let by_solver = match sc.get("by_solver") {
+                    None => false,
+                    Some(flag) => flag.as_bool().ok_or("`by_solver` is not true or false")?,
+                };
+                let mut flags: Vec<bool> = Vec::new();
+                if let Some(given) = sc.get("ways_by_solver") {
+                    for flag in given.as_array().ok_or("`ways_by_solver` is not a list")? {
+                        flags.push(flag.as_bool().ok_or_else(|| format!("a flag that is not true or false: {flag}"))?);
+                    }
+                }
+                let kept_ways = |field: &str| -> Result<Vec<Vec<u8>>, String> {
+                    let mut kept_ways: Vec<Vec<u8>> = Vec::new();
+                    let Some(given) = sc.get(field) else {
+                        return Ok(kept_ways);
+                    };
+                    for way in given.as_array().ok_or_else(|| format!("`{field}` is not a list"))? {
+                        let mut cube = vec![MASK_ANY; cx.week.len()];
+                        for c in way.as_array().ok_or("a kept way that is not a list of conditions")? {
+                            let plain = c.get("kind").is_none() && c.get("min_half_wins").is_none() && c.get("games").is_none();
+                            if !plain || !serde_json::from_value(c.clone()).is_ok_and(|condition| wording_fits(idx, &condition)) {
+                                return Err(format!("a kept way with a condition that is not a plain one, or whose wording does not say what its results say: {c}"));
+                            }
+                            let v = pos(c["game"].as_str().unwrap_or(""))?;
+                            if cube[v] != MASK_ANY {
+                                return Err(format!("a kept way that names a game twice: {way}"));
+                            }
+                            cube[v] = mask_of_results(&c["results"])?;
+                        }
+                        kept_ways.push(cube);
+                    }
+                    Ok(kept_ways)
+                };
+                let cubes: Vec<Vec<u8>> = ways.iter().map(|w| w.cube.clone()).collect();
+                check_proof_records(&cubes, complete, by_solver, &flags, &kept_ways("solver_kept")?, &kept_ways("search_kept")?)
+            };
+            if let Err(why) = records() {
+                badly_written = Some(format!("FLAGS {name}: {why}"));
             }
         }
         if let Some(finding) = badly_written {

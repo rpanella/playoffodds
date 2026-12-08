@@ -137,6 +137,87 @@ pub fn check_full(written: &[Cube], most_pairs: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// The check on what a list says of how its ways were proven: whether the list rests on the solver (`by_solver`),
+/// a flag for each written way that does (`flags`), and, where the list rests on the solver, the ways it holds: those
+/// that a search proved (`search_kept`) and those that rest on the solver and that a search has to prove again before
+/// a way with a flag is shown (`solver_kept`). A reader shows a way without a flag at once, and the next run starts
+/// from the ways the list holds, so all of it has to fit together, and with the two sets of kept ways all of it can
+/// be worked out again:
+///
+/// 1. there is a flag for every written way, or there are no flags; a flag is set exactly where the list rests on
+///    the solver, and exactly there the list writes the ways it holds, of which at least one is to be proven again;
+/// 2. a written way has its flag set exactly if the ways a search proved do not cover it on their own;
+/// 3. no kept way that is to be proven again is covered by the ways a search proved;
+/// 4. the written ways and the kept ways cover the same results;
+/// 5. on a list that is not complete, which writes its kept ways as they are, the kept ways to prove again are
+///    the written ways with a flag.
+///
+/// It cannot tell whether a search proved what is said to be proven by one. It finds records that no run of the
+/// engine writes, which are records that a reader must not act on.
+pub fn check_proof_records(
+    written: &[Cube],
+    complete: bool,
+    by_solver: bool,
+    flags: &[bool],
+    solver_kept: &[Cube],
+    search_kept: &[Cube],
+) -> Result<(), String> {
+    no_empty_way(written)?;
+    no_empty_way(solver_kept)?;
+    no_empty_way(search_kept)?;
+    if !flags.is_empty() && flags.len() != written.len() {
+        return Err(format!("{} flags for {} written ways", flags.len(), written.len()));
+    }
+    let flagged = flags.contains(&true);
+    if !flags.is_empty() && !flagged {
+        return Err("flags of which none is set".to_string());
+    }
+    if by_solver != flagged {
+        return Err(format!("the list {} on the solver, and {} of its ways is said to", if by_solver { "rests" } else { "does not rest" }, if flagged { "one" } else { "none" }));
+    }
+    if !flagged {
+        return if solver_kept.is_empty() && search_kept.is_empty() {
+            Ok(())
+        } else {
+            Err("kept ways are written for a list that does not rest on the solver".to_string())
+        };
+    }
+    if solver_kept.is_empty() {
+        return Err("a list that rests on the solver has no kept way to prove again".to_string());
+    }
+    let proven: Vec<&[u8]> = search_kept.iter().map(Vec::as_slice).collect();
+    for (way, &flag) in written.iter().zip(flags) {
+        if flag == inside_union(way, &proven) {
+            return Err(if flag {
+                format!("the written way {} is said to rest on the solver, and the ways a search proved cover it", show(way))
+            } else {
+                format!("the written way {} is said not to rest on the solver, and the ways a search proved do not cover it", show(way))
+            });
+        }
+    }
+    if let Some(kept) = solver_kept.iter().find(|kept| inside_union(kept, &proven)) {
+        return Err(format!("the kept way {} is to be proven again, and the ways a search proved cover it", show(kept)));
+    }
+    let held: Vec<&[u8]> = proven.iter().copied().chain(solver_kept.iter().map(Vec::as_slice)).collect();
+    let all_written: Vec<&[u8]> = written.iter().map(Vec::as_slice).collect();
+    if let Some(way) = written.iter().find(|way| !inside_union(way, &held)) {
+        return Err(format!("the written way {} is not inside the kept ways", show(way)));
+    }
+    if let Some(kept) = held.iter().find(|kept| !inside_union(kept, &all_written)) {
+        return Err(format!("the kept way {} is not inside the written ways", show(kept)));
+    }
+    if !complete {
+        let with_a_flag: Vec<&Cube> = written.iter().zip(flags).filter(|&(_, &flag)| flag).map(|(way, _)| way).collect();
+        if let Some(kept) = solver_kept.iter().find(|kept| !with_a_flag.contains(kept)) {
+            return Err(format!("a list that is not complete has the kept way {} to prove again, which is none of its written ways that rest on the solver", show(kept)));
+        }
+        if let Some(way) = with_a_flag.iter().find(|way| !solver_kept.contains(way)) {
+            return Err(format!("a list that is not complete wrote the way {} as resting on the solver, and it is none of the kept ways to prove again", show(way)));
+        }
+    }
+    Ok(())
+}
+
 fn no_empty_way(ways: &[Cube]) -> Result<(), String> {
     match ways.iter().find(|way| way.iter().any(|&m| (m & MASK_ANY) == 0)) {
         Some(way) => Err(format!("the way {} allows a game no result", show(way))),
@@ -147,7 +228,7 @@ fn no_empty_way(ways: &[Cube]) -> Result<(), String> {
 /// Whether every combination of results inside `way` lies inside one of `cubes`. One cube that meets the way
 /// covers the part of the way inside it; what is left of the way outside that cube is at most one way for each
 /// game, and each of those is looked at with the cubes that are left.
-fn inside_union(way: &[u8], cubes: &[&[u8]]) -> bool {
+pub(crate) fn inside_union(way: &[u8], cubes: &[&[u8]]) -> bool {
     let meeting: Vec<&[u8]> = cubes.iter().copied().filter(|cube| meets(cube, way)).collect();
     let Some(&first) = meeting.first() else {
         return false;

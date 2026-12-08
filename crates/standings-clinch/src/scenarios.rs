@@ -27,7 +27,7 @@ use standings_core::{
 
 use crate::ask::{Answer, AskOptions, Asker, Method, Mode, Proof, Stop};
 use crate::earlier::{EarlierReport, EarlierScenarios, earlier_ways, results_to_mask};
-use crate::fullset::{PAIRS_IN_A_RUN, check_written};
+use crate::fullset::{PAIRS_IN_A_RUN, check_proof_records, check_written, inside_union};
 use crate::cpsat::solver_available;
 use crate::implicants::{
     Cube, MASK_ANY, MASK_AWAY, MASK_HOME, MASK_TIE, absorb, allowed_count, covers, games_set, prime_implicants,
@@ -172,8 +172,23 @@ pub struct Scenario {
     pub runtime_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub earlier_ways: Option<usize>,
+    /// Whether any written way rests on the solver.
     #[serde(default)]
     pub by_solver: bool,
+    /// For each written way, in the order of `alternatives`, whether it rests on the solver: whether the ways of the
+    /// list that a search proved do not cover it on their own. Left out when no way does.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ways_by_solver: Vec<bool>,
+    /// The kept ways that rest on the solver and that the ways a search proved do not cover. They are what a search
+    /// has to prove again before a way that rests on the solver is shown; the written ways follow from the kept
+    /// ways by the merge.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub solver_kept: Vec<Vec<GameCondition>>,
+    /// The ways that a search proved, on a list that rests on the solver. With `solver_kept` they are what the
+    /// list holds: the next run starts from them, and what the list says of each written way can be worked out
+    /// from them again. A list that does not rest on the solver has no need of them: a search proved all of it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub search_kept: Vec<Vec<GameCondition>>,
     /// Why the list was stopped, if the engine contradicted itself on it. Such a list is not written: it is named
     /// under `faults` of the output.
     #[serde(skip)]
@@ -865,16 +880,12 @@ pub fn compute_scenarios(
         team: usize,
         clinch_targets: Vec<ClinchTarget>,
         clinch_scenarios: Vec<Scenario>,
-        top_clinch_kept: Vec<Cube>,
-        top_clinch_by_solver: bool,
-        div_clinch_kept: Vec<Cube>,
-        div_clinch_by_solver: bool,
+        top_clinch: Proven,
+        div_clinch: Proven,
         elim_non_top: Vec<ClinchTarget>,
         elim_non_top_scenarios: Vec<Scenario>,
-        playoffs_elim_kept: Vec<Cube>,
-        playoffs_elim_by_solver: bool,
-        div_elim_kept: Vec<Cube>,
-        div_elim_by_solver: bool,
+        playoffs_elim: Proven,
+        div_elim: Proven,
         open_top_elim: bool,
         top_elim_scenario: Option<Scenario>,
     }
@@ -902,23 +913,23 @@ pub fn compute_scenarios(
                 team,
                 clinch_targets,
                 clinch_scenarios: Vec::new(),
-                top_clinch_kept: Vec::new(),
-                top_clinch_by_solver: false,
-                div_clinch_kept: Vec::new(),
-                div_clinch_by_solver: false,
+                top_clinch: Proven::default(),
+                div_clinch: Proven::default(),
                 elim_non_top,
                 elim_non_top_scenarios: Vec::new(),
-                playoffs_elim_kept: Vec::new(),
-                playoffs_elim_by_solver: false,
-                div_elim_kept: Vec::new(),
-                div_elim_by_solver: false,
+                playoffs_elim: Proven::default(),
+                div_elim: Proven::default(),
                 open_top_elim,
                 top_elim_scenario: None,
             }
         })
         .collect();
 
-    let empty_ways: Vec<Cube> = Vec::new();
+    // The ways a list starts from out of an earlier run, with those of them that do not rest on the solver.
+    let carried_for = |key: &(String, ClinchTarget, ScenarioOutcome)| -> Proven {
+        let of = |map: &std::collections::HashMap<(String, ClinchTarget, ScenarioOutcome), Vec<Cube>>| map.get(key).cloned().unwrap_or_default();
+        earlier_res.as_ref().map_or_else(Proven::default, |er| Proven { ways: of(&er.ways), by_search: of(&er.by_search) })
+    };
     let pool = if opts.workers > 1 && team_works.len() > 1 {
         rayon::ThreadPoolBuilder::new()
             .num_threads(opts.workers)
@@ -948,14 +959,17 @@ pub fn compute_scenarios(
         opts.question_time_limit
     };
 
-    let merge_inherited = |a: &[Cube], b: &[Cube]| -> Vec<Cube> {
-        let mut out: Vec<Cube> = a.to_vec();
-        for c in b {
-            if !out.iter().any(|x| covers(x, c)) {
-                out.push(c.clone());
+    let merge_inherited = |a: &Proven, b: &Proven| -> Proven {
+        let merge = |a: &[Cube], b: &[Cube]| -> Vec<Cube> {
+            let mut out: Vec<Cube> = a.to_vec();
+            for c in b {
+                if !out.iter().any(|x| covers(x, c)) {
+                    out.push(c.clone());
+                }
             }
-        }
-        out
+            out
+        };
+        Proven { ways: merge(&a.ways, &b.ways), by_search: merge(&a.by_search, &b.by_search) }
     };
 
     // Phase 1: Clinch lists across all teams (`TopSeed => Division => Playoffs`).
@@ -967,22 +981,12 @@ pub fn compute_scenarios(
             if retry_only && (tw.clinch_scenarios[pos].complete || tw.clinch_scenarios[pos].fault.is_some()) {
                 continue;
             }
-            let (inh_kept, inh_by_sol): (Vec<Cube>, bool) = match target {
-                ClinchTarget::TopSeed => (Vec::new(), false),
-                ClinchTarget::Division => (tw.top_clinch_kept.clone(), tw.top_clinch_by_solver),
-                ClinchTarget::Playoffs => (
-                    merge_inherited(&tw.top_clinch_kept, &tw.div_clinch_kept),
-                    tw.top_clinch_by_solver || tw.div_clinch_by_solver,
-                ),
+            let borrowed = match target {
+                ClinchTarget::TopSeed => Proven::default(),
+                ClinchTarget::Division => tw.top_clinch.clone(),
+                ClinchTarget::Playoffs => merge_inherited(&tw.top_clinch, &tw.div_clinch),
             };
-            let key = (team_id.clone(), target, ScenarioOutcome::Clinch);
-            let ear_ways = earlier_res
-                .as_ref()
-                .and_then(|er| er.ways.get(&key))
-                .unwrap_or(&empty_ways);
-            let ear_by_solver = earlier_res
-                .as_ref()
-                .is_some_and(|er| er.by_solver.contains(&key));
+            let carried = carried_for(&(team_id.clone(), target, ScenarioOutcome::Clinch));
             let sc = solve_scenario_list(
                 &idx,
                 &baseline,
@@ -991,27 +995,18 @@ pub fn compute_scenarios(
                 target,
                 ScenarioOutcome::Clinch,
                 &week_games,
-                &inh_kept,
-                inh_by_sol,
-                ear_ways,
-                ear_by_solver,
+                &borrowed,
+                &carried,
                 q_lim,
                 deadline,
             );
             // A list lends its ways only once it is final: complete, or not to be tried again. A list that is tried
             // again can end in a fault, and what it lent before would stay in the lists that finished with it.
             let lends = sc.scenario.fault.is_none() && (sc.scenario.complete || last_pass);
-            let lent_kept = if lends { sc.raw_kept } else { Vec::new() };
-            let lent_by_solver = sc.used_solver && !lent_kept.is_empty();
+            let lent = if lends { sc.kept } else { Proven::default() };
             match target {
-                ClinchTarget::TopSeed => {
-                    tw.top_clinch_by_solver = lent_by_solver;
-                    tw.top_clinch_kept = lent_kept;
-                }
-                ClinchTarget::Division => {
-                    tw.div_clinch_by_solver = lent_by_solver;
-                    tw.div_clinch_kept = lent_kept;
-                }
+                ClinchTarget::TopSeed => tw.top_clinch = lent,
+                ClinchTarget::Division => tw.div_clinch = lent,
                 ClinchTarget::Playoffs => {}
             }
             if retry_only {
@@ -1031,19 +1026,12 @@ pub fn compute_scenarios(
             if retry_only && (tw.elim_non_top_scenarios[pos].complete || tw.elim_non_top_scenarios[pos].fault.is_some()) {
                 continue;
             }
-            let (inh_kept_slice, inh_by_sol): (&[Cube], bool) = match target {
-                ClinchTarget::Playoffs => (&[], false),
-                ClinchTarget::Division => (&tw.playoffs_elim_kept, tw.playoffs_elim_by_solver),
+            let borrowed = match target {
+                ClinchTarget::Playoffs => Proven::default(),
+                ClinchTarget::Division => tw.playoffs_elim.clone(),
                 ClinchTarget::TopSeed => unreachable!(),
             };
-            let key = (team_id.clone(), target, ScenarioOutcome::Eliminate);
-            let ear_ways = earlier_res
-                .as_ref()
-                .and_then(|er| er.ways.get(&key))
-                .unwrap_or(&empty_ways);
-            let ear_by_solver = earlier_res
-                .as_ref()
-                .is_some_and(|er| er.by_solver.contains(&key));
+            let carried = carried_for(&(team_id.clone(), target, ScenarioOutcome::Eliminate));
             let sc = solve_scenario_list(
                 &idx,
                 &baseline,
@@ -1052,27 +1040,18 @@ pub fn compute_scenarios(
                 target,
                 ScenarioOutcome::Eliminate,
                 &week_games,
-                inh_kept_slice,
-                inh_by_sol,
-                ear_ways,
-                ear_by_solver,
+                &borrowed,
+                &carried,
                 q_lim,
                 deadline,
             );
             // A list lends its ways only once it is final: complete, or not to be tried again. A list that is tried
             // again can end in a fault, and what it lent before would stay in the lists that finished with it.
             let lends = sc.scenario.fault.is_none() && (sc.scenario.complete || last_pass);
-            let lent_kept = if lends { sc.raw_kept } else { Vec::new() };
-            let lent_by_solver = sc.used_solver && !lent_kept.is_empty();
+            let lent = if lends { sc.kept } else { Proven::default() };
             match target {
-                ClinchTarget::Playoffs => {
-                    tw.playoffs_elim_by_solver = lent_by_solver;
-                    tw.playoffs_elim_kept = lent_kept;
-                }
-                ClinchTarget::Division => {
-                    tw.div_elim_by_solver = lent_by_solver;
-                    tw.div_elim_kept = lent_kept;
-                }
+                ClinchTarget::Playoffs => tw.playoffs_elim = lent,
+                ClinchTarget::Division => tw.div_elim = lent,
                 ClinchTarget::TopSeed => unreachable!(),
             }
             if retry_only {
@@ -1092,16 +1071,8 @@ pub fn compute_scenarios(
         }
         let team = tw.team;
         let team_id = &idx.team_ids[team];
-        let inh_top = merge_inherited(&tw.playoffs_elim_kept, &tw.div_elim_kept);
-        let inh_top_sol = tw.playoffs_elim_by_solver || tw.div_elim_by_solver;
-        let key = (team_id.clone(), ClinchTarget::TopSeed, ScenarioOutcome::Eliminate);
-        let ear_ways = earlier_res
-            .as_ref()
-            .and_then(|er| er.ways.get(&key))
-            .unwrap_or(&empty_ways);
-        let ear_by_solver = earlier_res
-            .as_ref()
-            .is_some_and(|er| er.by_solver.contains(&key));
+        let borrowed = merge_inherited(&tw.playoffs_elim, &tw.div_elim);
+        let carried = carried_for(&(team_id.clone(), ClinchTarget::TopSeed, ScenarioOutcome::Eliminate));
         let sc = solve_scenario_list(
             &idx,
             &baseline,
@@ -1110,10 +1081,8 @@ pub fn compute_scenarios(
             ClinchTarget::TopSeed,
             ScenarioOutcome::Eliminate,
             &week_games,
-            &inh_top,
-            inh_top_sol,
-            ear_ways,
-            ear_by_solver,
+            &borrowed,
+            &carried,
             q_lim,
             deadline,
         );
@@ -1194,8 +1163,18 @@ pub fn compute_scenarios(
 
 struct ListSolveResult {
     scenario: Scenario,
-    raw_kept: Vec<Cube>,
-    used_solver: bool,
+    /// What the list holds as proven, which is what it lends.
+    kept: Proven,
+}
+
+/// Ways that a list holds as proven, and the ways that a search proved: ways of the list, as they stand or because
+/// they lie inside a way a search proved, and ways that the list was handed as proven by a search, which its own
+/// ways cover. A way of the list that those do not cover together rests on the solver. How a way was proven goes
+/// with it where the way goes: to the list that borrows it, into the output, and from there into the next run.
+#[derive(Clone, Default)]
+struct Proven {
+    ways: Vec<Cube>,
+    by_search: Vec<Cube>,
 }
 
 #[derive(Clone)]
@@ -1244,13 +1223,12 @@ fn solve_scenario_list(
     target: ClinchTarget,
     outcome: ScenarioOutcome,
     week_games: &[usize],
-    inherited_kept: &[Cube],
-    inherited_by_solver: bool,
-    earlier_carried: &[Cube],
-    earlier_by_solver: bool,
+    borrowed: &Proven,
+    carried: &Proven,
     question_limit: Option<Duration>,
     run_deadline: Option<Instant>,
 ) -> ListSolveResult {
+    let (inherited_kept, earlier_carried) = (borrowed.ways.as_slice(), carried.ways.as_slice());
     let started = Instant::now();
     let w = week_games.len();
     let want_make = outcome == ScenarioOutcome::Eliminate;
@@ -1290,13 +1268,13 @@ fn solve_scenario_list(
     if let Some(dl) = list_deadline
         && Instant::now() >= dl
     {
-        let mut given = inherited_kept.to_vec();
-        given.extend(earlier_carried.iter().cloned());
-        let given_by_solver =
-            (inherited_by_solver && !inherited_kept.is_empty()) || (earlier_by_solver && !earlier_carried.is_empty());
-        let (kept, alternatives, fault) = match write_list(idx, baseline, week_games, team, target, own_game_pos, &given, false) {
-            Ok((kept, alternatives)) => (kept, alternatives, None),
-            Err(why) => (Vec::new(), Vec::new(), Some(why)),
+        let given = Proven {
+            ways: [inherited_kept, earlier_carried].concat(),
+            by_search: [borrowed.by_search.as_slice(), carried.by_search.as_slice()].concat(),
+        };
+        let (written, fault) = match write_list(idx, baseline, week_games, team, target, own_game_pos, &given, false) {
+            Ok(written) => (written, None),
+            Err(why) => (Written::default(), Some(why)),
         };
         return ListSolveResult {
             scenario: Scenario {
@@ -1308,12 +1286,14 @@ fn solve_scenario_list(
                 cegar_cuts: 0,
                 runtime_ms: started.elapsed().as_millis() as u64,
                 earlier_ways: earlier_ways_opt,
-                by_solver: given_by_solver && !alternatives.is_empty(),
-                alternatives,
+                by_solver: written.ways_by_solver.contains(&true),
+                alternatives: written.alternatives,
+                ways_by_solver: written.ways_by_solver,
+                solver_kept: written.solver_kept,
+                search_kept: written.search_kept,
                 fault,
             },
-            raw_kept: kept,
-            used_solver: given_by_solver,
+            kept: written.kept,
         };
     }
 
@@ -1345,10 +1325,12 @@ fn solve_scenario_list(
                 runtime_ms: started.elapsed().as_millis() as u64,
                 earlier_ways: None,
                 by_solver: false,
+                ways_by_solver: Vec::new(),
+                solver_kept: Vec::new(),
+                search_kept: Vec::new(),
                 fault: None,
             },
-            raw_kept: Vec::new(),
-            used_solver: false,
+            kept: Proven::default(),
         };
     }
 
@@ -1404,7 +1386,10 @@ fn solve_scenario_list(
     }
 
     let mut kept_cubes: Vec<Cube> = Vec::new();
-    let mut any_kept_by_solver = false;
+    // The ways that a search proved: those the list was handed as such, from an earlier run and from the stronger
+    // target, and the ways it keeps that a search proved. The lender's are the list's from the start: a borrowed
+    // way can end inside a kept way without being looked at, and what a search proved of it still holds.
+    let mut kept_by_search: Vec<Cube> = [carried.by_search.as_slice(), borrowed.by_search.as_slice()].concat();
     let mut known_unsat_cubes: Vec<Cube> = Vec::new();
     let mut seen_sat_points: Vec<Cube> = Vec::new();
     let mut learned_regions: Vec<Cube> = Vec::new();
@@ -1441,8 +1426,9 @@ fn solve_scenario_list(
         }
         // A way borrowed from the stronger target, widened for this one. The wider way is a new claim and is proven
         // as it stands before it is kept. Where the list is stopped first, the way stays as it was borrowed.
-        let widened = if stopped_in_borrowed {
-            inh.clone()
+        let as_borrowed = |way: &Cube| (way.clone(), borrowed.by_search.iter().any(|proven| covers(proven, way)));
+        let (widened, by_search) = if stopped_in_borrowed {
+            as_borrowed(inh)
         } else {
             let widened = widen(
                 inh,
@@ -1467,22 +1453,19 @@ fn solve_scenario_list(
                     &mut clock,
                     &way,
                     &mut search_proven,
-                    &kept_cubes,
-                    inherited_kept,
+                    &kept_by_search,
+                    [&kept_cubes, inherited_kept],
                     &seen_sat_points,
                 )?;
                 Ok((way, by_solver))
             });
             list_deadline = clock.questions_stop();
             match widened {
-                Ok((way, by_solver)) => {
-                    any_kept_by_solver |= by_solver;
-                    way
-                }
+                Ok((way, by_solver)) => (way, !by_solver),
                 Err(Stop::Stopped) => {
                     complete = false;
                     stopped_in_borrowed = true;
-                    inh.clone()
+                    as_borrowed(inh)
                 }
                 Err(Stop::Fault(why)) => {
                     fault = Some(why);
@@ -1493,6 +1476,9 @@ fn solve_scenario_list(
         };
         block_cube_in_map(&mut map_solver, &m_vars, &mut map_exhausted, &widened);
         known_unsat_cubes.push(widened.clone());
+        if by_search && !kept_by_search.iter().any(|proven| covers(proven, &widened)) {
+            kept_by_search.push(widened.clone());
+        }
         kept_cubes.push(widened);
     }
 
@@ -2027,13 +2013,14 @@ fn solve_scenario_list(
                                 &mut clock,
                                 &prime,
                                 &mut search_proven,
-                                &kept_cubes,
-                                inherited_kept,
+                                &kept_by_search,
+                                [&kept_cubes, inherited_kept],
                                 &seen_sat_points,
                             );
                             list_deadline = clock.questions_stop();
                             match proven {
-                                Ok(by_solver) => any_kept_by_solver |= by_solver,
+                                Ok(true) => {}
+                                Ok(false) => kept_by_search.push(prime.clone()),
                                 // Stopped before the proof: the way is not kept.
                                 Err(Stop::Stopped) => {
                                     complete = false;
@@ -2346,13 +2333,14 @@ fn solve_scenario_list(
                     &mut clock,
                     &prime,
                     &mut search_proven,
-                    &kept_cubes,
-                    inherited_kept,
+                    &kept_by_search,
+                    [&kept_cubes, inherited_kept],
                     &seen_sat_points,
                 );
                 list_deadline = clock.questions_stop();
                 match proven {
-                    Ok(by_solver) => any_kept_by_solver |= by_solver,
+                    Ok(true) => {}
+                    Ok(false) => kept_by_search.push(prime.clone()),
                     // Stopped before the proof: the way is not kept.
                     Err(Stop::Stopped) => {
                         complete = false;
@@ -2413,22 +2401,19 @@ fn solve_scenario_list(
     }
 
     // Every kept way was proven as it stands when it was kept, so only proven ways are written, merged or not.
-    let (kept, alternatives) = if fault.is_some() {
-        (Vec::new(), Vec::new())
+    let written = if fault.is_some() {
+        Written::default()
     } else {
-        match write_list(idx, baseline, week_games, team, target, own_game_pos, &kept_cubes, complete) {
+        let held = Proven { ways: kept_cubes, by_search: kept_by_search };
+        match write_list(idx, baseline, week_games, team, target, own_game_pos, &held, complete) {
             Ok(written) => written,
             Err(why) => {
                 fault = Some(why);
                 complete = false;
-                (Vec::new(), Vec::new())
+                Written::default()
             }
         }
     };
-
-    let used_solver = any_kept_by_solver
-        || (inherited_by_solver && !inherited_kept.is_empty())
-        || (earlier_by_solver && !earlier_carried.is_empty());
 
     ListSolveResult {
         scenario: Scenario {
@@ -2440,13 +2425,25 @@ fn solve_scenario_list(
             cubes: cubes_examined,
             runtime_ms: started.elapsed().as_millis() as u64,
             earlier_ways: earlier_ways_opt,
-            by_solver: used_solver && !alternatives.is_empty(),
-            alternatives,
+            by_solver: written.ways_by_solver.contains(&true),
+            alternatives: written.alternatives,
+            ways_by_solver: written.ways_by_solver,
+            solver_kept: written.solver_kept,
+            search_kept: written.search_kept,
             fault,
         },
-        raw_kept: kept,
-        used_solver,
+        kept: written.kept,
     }
+}
+
+/// What `write_list` gives: the ways the list holds, which are what it lends, and what goes into the output.
+#[derive(Default)]
+struct Written {
+    kept: Proven,
+    alternatives: Vec<Vec<GameCondition>>,
+    ways_by_solver: Vec<bool>,
+    solver_kept: Vec<Vec<GameCondition>>,
+    search_kept: Vec<Vec<GameCondition>>,
 }
 
 /// What a list writes. A complete list is merged into every way that is impossible and cannot be widened, without a
@@ -2455,7 +2452,12 @@ fn solve_scenario_list(
 /// kept way is left out, the ways are written in a fixed order, and the conditions as they were written are read
 /// back and checked against the kept ways (`fullset::check_written`). A list that fails the check is a fault.
 ///
-/// The answer is the kept ways (which are what the list lends) and the conditions of the written ways.
+/// A written way rests on the solver unless the ways that a search proved cover it on their own. That is said
+/// beside each written way, of the way as it was read back. Where any way does, the list also writes what it
+/// holds: the kept ways that rest on the solver, which are what a search has to prove again before such a way is
+/// shown, and the ways that a search proved. The next run starts from the two together. Both are read back and
+/// have to be the ways the list holds, and what is written of the proofs has to fit together
+/// (`fullset::check_proof_records`): a reader acts on it.
 #[allow(clippy::too_many_arguments)]
 fn write_list(
     idx: &SeasonIndex,
@@ -2464,10 +2466,11 @@ fn write_list(
     team: usize,
     target: ClinchTarget,
     own_game_pos: Option<usize>,
-    kept_cubes: &[Cube],
+    held: &Proven,
     complete: bool,
-) -> Result<(Vec<Cube>, Vec<Vec<GameCondition>>), String> {
-    let kept = absorb(kept_cubes);
+) -> Result<Written, String> {
+    let kept = absorb(&held.ways);
+    let by_search = absorb(&held.by_search);
     let mut written = if complete { prime_implicants(&kept) } else { kept.clone() };
 
     // The fewest conditions first, and among those the ways that name the team's own game.
@@ -2490,18 +2493,45 @@ fn write_list(
 
     // The check is against the ways as the list holds them, before any is left out.
     let read_back = ways_of_conditions(idx, week_games, &alternatives)?;
-    check_written(&read_back, kept_cubes, complete, PAIRS_IN_A_RUN)
+    check_written(&read_back, &held.ways, complete, PAIRS_IN_A_RUN)
         .map_err(|why| format!("the ways as they were written are not the ways the list holds: {why}"))?;
-    Ok((kept, alternatives))
+
+    let proven_by_search: Vec<&[u8]> = by_search.iter().map(Vec::as_slice).collect();
+    let rests_on_solver = |way: &Cube| !inside_union(way, &proven_by_search);
+    let mut ways_by_solver: Vec<bool> = read_back.iter().map(rests_on_solver).collect();
+    let by_solver = ways_by_solver.contains(&true);
+    if !by_solver {
+        ways_by_solver.clear();
+    }
+    let to_prove_again: Vec<Cube> = kept.iter().filter(|way| rests_on_solver(way)).cloned().collect();
+    let solver_kept: Vec<Vec<GameCondition>> =
+        to_prove_again.iter().map(|c| render_cube_conditions(idx, baseline, week_games, c, team, target, own_game_pos)).collect();
+    let kept_read_back = ways_of_conditions(idx, week_games, &solver_kept)?;
+    if kept_read_back != to_prove_again {
+        return Err("the kept ways that a search has to prove again are not written as the list holds them".to_string());
+    }
+    let proven: &[Cube] = if by_solver { &by_search } else { &[] };
+    let search_kept: Vec<Vec<GameCondition>> =
+        proven.iter().map(|c| render_cube_conditions(idx, baseline, week_games, c, team, target, own_game_pos)).collect();
+    let proven_read_back = ways_of_conditions(idx, week_games, &search_kept)?;
+    if proven_read_back != proven {
+        return Err("the ways that a search proved are not written as the list holds them".to_string());
+    }
+    check_proof_records(&read_back, complete, by_solver, &ways_by_solver, &kept_read_back, &proven_read_back)
+        .map_err(|why| format!("what the list writes of how its ways were proven does not fit together: {why}"))?;
+    Ok(Written { kept: Proven { ways: kept, by_search }, alternatives, ways_by_solver, solver_kept, search_kept })
 }
 
 /// The ways that written conditions stand for: for each game of the week the results a way allows. A condition
 /// says its results twice, as results of the game and as a result of one of its clubs, and the two have to agree.
-fn ways_of_conditions(idx: &SeasonIndex, week_games: &[usize], alternatives: &[Vec<GameCondition>]) -> Result<Vec<Cube>, String> {
+/// A way names a game once, and a condition leaves its game a result: a way that does otherwise is not one the
+/// engine writes, and it can stand for no results at all, which nothing could contradict.
+pub(crate) fn ways_of_conditions(idx: &SeasonIndex, week_games: &[usize], alternatives: &[Vec<GameCondition>]) -> Result<Vec<Cube>, String> {
     alternatives
         .iter()
         .map(|conditions| {
             let mut way: Cube = vec![MASK_ANY; week_games.len()];
+            let mut named = vec![false; week_games.len()];
             for condition in conditions {
                 let v = idx
                     .game_index
@@ -2514,7 +2544,13 @@ fn ways_of_conditions(idx: &SeasonIndex, week_games: &[usize], alternatives: &[V
                         condition.game, condition.results, condition.team, condition.result
                     ));
                 }
-                way[v] &= results_to_mask(&condition.results);
+                if std::mem::replace(&mut named[v], true) {
+                    return Err(format!("a way names {} twice", condition.game));
+                }
+                way[v] = results_to_mask(&condition.results);
+                if way[v] == 0 {
+                    return Err(format!("a condition leaves {} no result", condition.game));
+                }
             }
             Ok(way)
         })
@@ -3277,9 +3313,11 @@ fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
 
 /// Proves a way as it stands, which a list does before it keeps the way. The way can be wider than any question that
 /// was answered: the solver may prove more than it was asked, and the widening takes a step without a question where
-/// ways already known cover the wider way. A way inside one that a search answered impossible is proven, and so is
-/// a way inside one that is kept or was handed to the list as proven. Any other gets its second proof here
-/// (`Asker::second_proof`). The answer says whether the way rests on the solver.
+/// ways already known cover the wider way. A way inside one that a search proved is proven by search: one that a
+/// search answered impossible (`search_proven`), or a kept or handed-in way that a search proved (`by_search`). A
+/// way inside any other kept or handed-in way (`proven`) is proven as that way is, and rests on the solver. Any
+/// other way gets its second proof here (`Asker::second_proof`). The answer says whether the way rests on the
+/// solver.
 ///
 /// A way that holds a combination of results which the list has itself found possible is a fault, whatever would
 /// prove it: the engine has contradicted itself (`contradiction`).
@@ -3291,15 +3329,18 @@ fn prove_to_keep(
     clock: &mut ListClock,
     way: &Cube,
     search_proven: &mut Vec<Cube>,
-    kept: &[Cube],
-    handed_in: &[Cube],
+    by_search: &[Cube],
+    proven: [&[Cube]; 2],
     found_possible: &[Cube],
 ) -> Result<bool, Stop> {
     if found_possible.iter().any(|point| covers(way, point)) {
         return Err(Stop::Fault(contradiction(asker, way)));
     }
-    if search_proven.iter().chain(kept).chain(handed_in).any(|proven| covers(proven, way)) {
+    if search_proven.iter().chain(by_search).any(|proven| covers(proven, way)) {
         return Ok(false);
+    }
+    if proven[0].iter().chain(proven[1]).any(|proven| covers(proven, way)) {
+        return Ok(true);
     }
     asker.set_stop_at(clock.proofs_stop);
     let began = Instant::now();
@@ -6953,11 +6994,16 @@ mod tests {
             way(MASK_TIE, MASK_HOME),
             way(MASK_TIE, MASK_HOME),
         ];
+        let read = |conditions: &[Vec<GameCondition>]| ways_of_conditions(&idx, &week_games, conditions).unwrap();
+        let write = |by_search: &[Cube], complete: bool| {
+            let held = Proven { ways: kept.clone(), by_search: by_search.to_vec() };
+            write_list(&idx, &baseline, &week_games, 0, ClinchTarget::Playoffs, None, &held, complete).unwrap()
+        };
         let written = |complete: bool| -> (Vec<Cube>, Vec<Cube>) {
-            let (held, alternatives) = write_list(&idx, &baseline, &week_games, 0, ClinchTarget::Playoffs, None, &kept, complete).unwrap();
-            let mut ways = ways_of_conditions(&idx, &week_games, &alternatives).unwrap();
+            let out = write(&[], complete);
+            let mut ways = read(&out.alternatives);
             ways.sort();
-            (held, ways)
+            (out.kept.ways, ways)
         };
         let sorted = |mut ways: Vec<Cube>| {
             ways.sort();
@@ -6974,7 +7020,7 @@ mod tests {
 
         // A condition says its results twice, and what is read back is refused where the two disagree: another
         // result of the club, or a club that does not play in the game.
-        let (_, alternatives) = write_list(&idx, &baseline, &week_games, 0, ClinchTarget::Playoffs, None, &kept, false).unwrap();
+        let alternatives = write(&[], false).alternatives;
         assert!(alternatives.iter().flatten().all(|condition| wording_fits(&idx, condition)));
         let mut misworded = alternatives.clone();
         misworded[0][0].result = if misworded[0][0].result == TeamResult::Tie { TeamResult::Win } else { TeamResult::Tie };
@@ -6983,6 +7029,60 @@ mod tests {
         let game = week_games.iter().copied().find(|&g| idx.game_ids[g] == another_club[0][0].game).unwrap();
         another_club[0][0].team = (0..idx.n).map(|c| idx.team_ids[c].clone()).find(|id| *id != idx.team_ids[idx.home[game]] && *id != idx.team_ids[idx.away[game]]).unwrap();
         assert!(ways_of_conditions(&idx, &week_games, &another_club).is_err());
+        // A way names a game once: named twice, it could be left with no result, and nothing contradicts that.
+        let mut twice = alternatives.clone();
+        let again = twice[0][0].clone();
+        twice[0].push(again);
+        assert!(ways_of_conditions(&idx, &week_games, &twice).unwrap_err().contains("twice"));
+
+        // How the ways were proven. With no way proven by search, every written way rests on the solver, and every
+        // kept way has to be proven again.
+        let out = write(&[], true);
+        assert_eq!(out.ways_by_solver, [true, true]);
+        assert_eq!(sorted(read(&out.solver_kept)), sorted(kept[..3].to_vec()));
+        assert!(out.search_kept.is_empty());
+        // With every way proven by search, none does, and nothing is said.
+        let out = write(&kept, true);
+        assert!(out.ways_by_solver.is_empty() && out.solver_kept.is_empty() && out.search_kept.is_empty());
+        // With "home" and "away" proven by search: "home or away" follows from those two, and "a home win in the
+        // second game" needs the third way, which rests on the solver.
+        let out = write(&kept[..2], true);
+        let flagged: Vec<(Cube, bool)> = read(&out.alternatives).into_iter().zip(out.ways_by_solver.iter().copied()).collect();
+        assert!(flagged.contains(&(way(MASK_HOME | MASK_AWAY, MASK_ANY), false)), "{flagged:?}");
+        assert!(flagged.contains(&(way(MASK_ANY, MASK_HOME), true)), "{flagged:?}");
+        assert_eq!(read(&out.solver_kept), [way(MASK_TIE, MASK_HOME)]);
+        assert_eq!(sorted(read(&out.search_kept)), sorted(kept[..2].to_vec()), "the list writes all it holds");
+        assert_eq!(sorted(out.kept.by_search), sorted(kept[..2].to_vec()), "how a way was proven is lent with it");
+    }
+
+    /// What a search proved for the stronger target holds for the list that borrows, also where the list never
+    /// looks at the borrowed way: here a way from an earlier run, which rests on the solver, already covers
+    /// everything. The lender's search proof of the same way stays with the list, and nothing rests on the solver.
+    #[test]
+    fn a_search_proof_of_the_lender_stays_with_the_list() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../standings-gate/data/seasons/wildcard-three-clubs-sweep.input.json");
+        let input: StandingsInput = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let rules = select_rules(&input.league, input.season).unwrap();
+        let (idx, baseline) = prepare_season(&input, Some(rules.conferences)).unwrap();
+        let (_, week_games, _) = select_this_week(&idx, &baseline).unwrap();
+        let every_result: Cube = vec![MASK_ANY; week_games.len()];
+        let by_solver = Proven { ways: vec![every_result.clone()], by_search: Vec::new() };
+        let by_search = Proven { ways: vec![every_result.clone()], by_search: vec![every_result.clone()] };
+        let list = |borrowed: &Proven| {
+            let target = ClinchTarget::Division;
+            solve_scenario_list(&idx, &baseline, rules, 0, target, ScenarioOutcome::Eliminate, &week_games, borrowed, &by_solver, None, None)
+        };
+
+        let alone = list(&Proven::default());
+        assert!(alone.scenario.fault.is_none() && alone.scenario.complete);
+        assert_eq!((alone.scenario.by_solver, alone.scenario.ways_by_solver.as_slice(), alone.scenario.solver_kept.len()), (true, &[true][..], 1));
+
+        let with_the_loan = list(&by_search);
+        assert!(with_the_loan.scenario.fault.is_none() && with_the_loan.scenario.complete);
+        assert_eq!(with_the_loan.scenario.alternatives.len(), 1);
+        assert!(!with_the_loan.scenario.by_solver && with_the_loan.scenario.ways_by_solver.is_empty() && with_the_loan.scenario.solver_kept.is_empty());
+        assert_eq!(with_the_loan.kept.by_search, vec![every_result], "and it lends the way as proven by a search");
     }
 
     /// A way that counts as impossible and holds results the list found possible is a fault of the engine: where a
@@ -7008,11 +7108,16 @@ mod tests {
         let found_possible: Vec<Cube> = vec![vec![MASK_HOME; w]];
         let mut search_proven: Vec<Cube> = Vec::new();
 
-        // A way inside a kept way is proven; not when the list found a combination inside it possible.
+        // A way inside a kept way is proven as that way is: by search, or resting on the solver. Not when the list
+        // found a combination inside it possible.
         let kept = vec![every_result.clone()];
-        let proven = prove_to_keep(&mut asker, &mut clock, &way, &mut search_proven, &kept, &[], &[]);
+        let proven = prove_to_keep(&mut asker, &mut clock, &way, &mut search_proven, &kept, [&kept, &[]], &[]);
         assert!(matches!(proven, Ok(false)), "{proven:?}");
-        let proven = prove_to_keep(&mut asker, &mut clock, &way, &mut search_proven, &kept, &[], &found_possible);
+        let proven = prove_to_keep(&mut asker, &mut clock, &way, &mut search_proven, &[], [&kept, &[]], &[]);
+        assert!(matches!(proven, Ok(true)), "{proven:?}");
+        let proven = prove_to_keep(&mut asker, &mut clock, &way, &mut search_proven, &[], [&[], &kept], &[]);
+        assert!(matches!(proven, Ok(true)), "{proven:?}");
+        let proven = prove_to_keep(&mut asker, &mut clock, &way, &mut search_proven, &kept, [&kept, &[]], &found_possible);
         assert!(matches!(proven, Err(Stop::Fault(_))), "{proven:?}");
 
         // The widening takes a step on a way already known; not when that way holds such a combination.

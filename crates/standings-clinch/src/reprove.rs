@@ -139,12 +139,21 @@ pub fn reprove_claims(
             }
         };
 
+        // A claim names a game once and leaves it a result, as a way the engine writes does. One that does not
+        // can stand for no results at all, and nothing contradicts that: it is refused, not confirmed.
         let mut direct_masks: Vec<(usize, u8)> = Vec::new();
 
         if let Some(ref conds) = claim.conditions {
             for gc in conds {
                 let p = ref_pos(&gc.game)?;
-                direct_masks.push((p, results_to_mask(&gc.results)));
+                if direct_masks.iter().any(|&(named, _)| named == p) {
+                    return Err(InputError(format!("a claim for {} names game {} twice", claim.team, gc.game)));
+                }
+                let results = results_to_mask(&gc.results);
+                if results == 0 {
+                    return Err(InputError(format!("a claim for {} leaves game {} no result", claim.team, gc.game)));
+                }
+                direct_masks.push((p, results));
             }
         }
 
@@ -162,23 +171,8 @@ pub fn reprove_claims(
         }
 
         let mut base_cube = vec![MASK_ANY; ref_games.len()];
-        let mut empty_intersection = false;
         for (p, m) in direct_masks {
-            base_cube[p] &= m;
-            if base_cube[p] == 0 {
-                empty_intersection = true;
-            }
-        }
-        if empty_intersection {
-            results.push(ReproveResult {
-                team: claim.team.clone(),
-                target: claim.target,
-                question: claim.question,
-                conditions: claim.conditions.clone(),
-                answer: ReproveAnswer::Confirmed,
-                results: None,
-            });
-            continue;
+            base_cube[p] = m;
         }
 
         let q = claim.question.unwrap_or(ClinchQuestion::Eliminated);

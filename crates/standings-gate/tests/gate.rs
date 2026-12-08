@@ -6,8 +6,8 @@ use serde_json::{Value, json};
 use standings_clinch::ask::{Answer, AskOptions, Asker, Balance, Mode};
 use standings_clinch::implicants::{MASK_ANY, MASK_AWAY, MASK_HOME, MASK_TIE};
 use standings_clinch::{
-    ClinchOptions, ClinchQuestion, EarlierScenarios, ReproveAnswer, ReproveClaim, ReproveOptions, Scenario, ScenarioOptions,
-    ScenariosOutput, compute_clinch, compute_scenarios, reprove_claims,
+    ClinchOptions, ClinchQuestion, EarlierScenarios, GameCondition, GameResult, ReproveAnswer, ReproveClaim, ReproveGameCondition,
+    ReproveOptions, Scenario, ScenarioOptions, ScenariosOutput, TeamResult, compute_clinch, compute_scenarios, reprove_claims,
 };
 use standings_gate::asks::{AskCheckOptions, ask_check};
 use standings_core::{ClinchTarget, GameStatus, Outcome, StandingsInput, verify_completion};
@@ -328,6 +328,18 @@ fn the_re_proof_confirms_a_true_claim_and_contradicts_a_false_one() {
     let out = reprove_claims(&input, &claims, &no_time).unwrap();
     assert_eq!(out.results.len(), claims.len());
     assert!(out.results.iter().all(|r| r.answer == ReproveAnswer::Undecided), "{:?}", out.results);
+
+    // A claim that names a game twice can stand for no results at all, which nothing contradicts. It is refused,
+    // as is a condition without a result.
+    let game = input.games.iter().find(|g| g.week == Some(18) && g.home == "nfl-jax").unwrap().id.clone();
+    let with = |conditions: Vec<ReproveGameCondition>| ReproveClaim { conditions: Some(conditions), ..eliminated("nfl-lac") };
+    let condition = |results: Vec<GameResult>| ReproveGameCondition { game: game.clone(), results };
+    let once = reprove_claims(&input, &[with(vec![condition(vec![GameResult::Home])])], &ReproveOptions::default()).unwrap();
+    assert_eq!(once.results[0].answer, ReproveAnswer::Contradicted);
+    let twice = [with(vec![condition(vec![GameResult::Home]), condition(vec![GameResult::Away])])];
+    assert!(reprove_claims(&input, &twice, &ReproveOptions::default()).unwrap_err().0.contains("twice"));
+    let no_result = [with(vec![condition(Vec::new())])];
+    assert!(reprove_claims(&input, &no_result, &ReproveOptions::default()).unwrap_err().0.contains("no result"));
 }
 
 /// Ways are carried from a run before a game was played into a run after it. The lists that start from carried
@@ -582,4 +594,367 @@ fn the_checker_flags_a_complete_list_that_is_not_the_full_set() {
     let report = check(Some(standings_clinch::SCENARIO_METHOD), &grouped);
     assert!(report.badly_written == 1 && report.findings.iter().any(|f| f.starts_with("GROUPED")), "{:?}", report.findings);
     assert_eq!(check(Some("exact-scenarios@2"), &grouped).badly_written, 0);
+}
+
+/// How a way was proven goes with the way. In 2023 week 13 Arizona's and Carolina's ways out of the playoffs rest on
+/// the solver. The output says so beside each way and names the kept ways a search has to prove again; Carolina's
+/// division list borrows the playoff list's way and says the same of it; and a run that starts from the first
+/// run's output says of every way what the first run said. A search that looks at a kept way again does not
+/// contradict it.
+#[test]
+fn how_a_way_was_proven_goes_with_it() {
+    let input = read_input(&input_path("2023w13").unwrap()).unwrap();
+    let run = |earlier: Option<Vec<EarlierScenarios>>| {
+        let out = compute_scenarios(
+            &input,
+            &ScenarioOptions {
+                teams: Some(vec!["nfl-ari".to_string(), "nfl-car".to_string()]),
+                earlier,
+                question_time_limit: Some(Duration::from_secs(120)),
+                total_time_limit: Some(Duration::from_secs(240)),
+                started_at: Some(Instant::now()),
+                workers: 2,
+                ..ScenarioOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(out.faults.is_empty(), "{:?}", out.faults);
+        out
+    };
+    let list = |out: &ScenariosOutput, team: &str, target: ClinchTarget| -> Scenario {
+        out.scenarios
+            .iter()
+            .find(|l| l.team == team && l.target == target && l.outcome == standings_clinch::ScenarioOutcome::Eliminate)
+            .unwrap_or_else(|| panic!("{team} has a list for {target:?}"))
+            .clone()
+    };
+    // Each written way as its conditions' games and results, with what the output says of it.
+    let flagged = |l: &Scenario| -> Vec<(Vec<(String, u8)>, bool)> {
+        let ways = serde_json::to_value(&l.alternatives).unwrap();
+        let mut ways: Vec<(Vec<(String, u8)>, bool)> = ways
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .map(|(i, way)| {
+                let mut conditions: Vec<(String, u8)> =
+                    way.as_array().unwrap().iter().map(|c| (c["game"].as_str().unwrap().to_string(), mask(&c["results"]))).collect();
+                conditions.sort();
+                (conditions, l.ways_by_solver.get(i).copied().unwrap_or(false))
+            })
+            .collect();
+        ways.sort();
+        ways
+    };
+
+    let first = run(None);
+    for (team, target) in [("nfl-ari", ClinchTarget::Playoffs), ("nfl-car", ClinchTarget::Playoffs), ("nfl-car", ClinchTarget::Division)] {
+        let l = list(&first, team, target);
+        assert!(l.complete && l.by_solver, "{team} {target:?} is complete and rests on the solver");
+        assert_eq!(l.ways_by_solver.len(), l.alternatives.len(), "{team} {target:?}: a flag beside each way");
+        assert!(l.ways_by_solver.contains(&true) && !l.solver_kept.is_empty(), "{team} {target:?}");
+    }
+    // A list that does not rest on the solver says nothing.
+    for l in first.scenarios.iter().filter(|l| !l.by_solver) {
+        assert!(l.ways_by_solver.is_empty() && l.solver_kept.is_empty(), "{} {:?} {:?}", l.team, l.target, l.outcome);
+    }
+
+    // A search that looks again at the kept ways that rest on the solver confirms them or runs out of time.
+    let claims: Vec<ReproveClaim> = list(&first, "nfl-ari", ClinchTarget::Playoffs)
+        .solver_kept
+        .iter()
+        .map(|way| ReproveClaim {
+            team: "nfl-ari".to_string(),
+            target: ClinchTarget::Playoffs,
+            question: Some(ClinchQuestion::Eliminated),
+            conditions: Some(serde_json::from_value(serde_json::to_value(way).unwrap()).unwrap()),
+        })
+        .collect();
+    let limits = ReproveOptions { search_time_limit: Some(Duration::from_secs(2)), total_time_limit: Some(Duration::from_secs(20)) };
+    let again = reprove_claims(&input, &claims, &limits).unwrap();
+    assert_eq!(again.results.len(), claims.len());
+    assert!(again.results.iter().all(|r| r.answer != ReproveAnswer::Contradicted), "{:?}", again.results);
+
+    // The next run starts from the first run's ways and says of each what the first run said.
+    let earlier = EarlierScenarios { id: Some("first".to_string()), input: input.clone(), output: first.clone() };
+    let second = run(Some(vec![earlier]));
+    for (team, target) in [("nfl-ari", ClinchTarget::Playoffs), ("nfl-car", ClinchTarget::Playoffs), ("nfl-car", ClinchTarget::Division)] {
+        let (before, after) = (list(&first, team, target), list(&second, team, target));
+        assert!(after.earlier_ways.is_some_and(|n| n > 0), "{team} {target:?} starts from carried ways");
+        assert_eq!(flagged(&after), flagged(&before), "{team} {target:?}");
+    }
+}
+
+/// What an output says of how its ways were proven has to fit together, and the checker says so where it does not:
+/// a list that rests on the solver without a flag beside each way or without the kept ways to prove again, a flag
+/// that is not what the kept ways say, and written ways that are not what the kept ways cover.
+#[test]
+fn the_checker_flags_a_list_whose_flags_do_not_fit() {
+    let season = load_season("2023w16").unwrap();
+    let games: Vec<&str> = season.week.iter().map(|&g| season.idx.game_ids[g].as_str()).collect();
+    let own = *season.week.iter().find(|&&g| season.idx.team_ids[season.idx.home[g]] == "nfl-lv" || season.idx.team_ids[season.idx.away[g]] == "nfl-lv").unwrap();
+    let loss = if season.idx.team_ids[season.idx.home[own]] == "nfl-lv" { "away" } else { "home" };
+    let way = json!([{ "game": season.idx.game_ids[own], "results": [loss], "team": "nfl-lv", "result": "loss" }]);
+    let other = json!([{ "game": season.idx.game_ids[own], "results": ["tie"], "team": "nfl-lv", "result": "tie" }]);
+    let opts = CheckOptions { max_ways: 0, max_probes: 0, seed: 1, team: None, every_pair: true };
+    let misflagged = |extra: Value| {
+        let mut list = json!({ "team": "nfl-lv", "target": "playoffs", "outcome": "eliminate", "complete": false, "alternatives": [way] });
+        for (field, value) in extra.as_object().unwrap() {
+            list[field.as_str()] = value.clone();
+        }
+        let output = json!({ "method": standings_clinch::SCENARIO_METHOD, "games": games, "scenarios": [list] });
+        check_output(&season, &output, &opts).unwrap().badly_written
+    };
+    assert_eq!(misflagged(json!({})), 0);
+    assert_eq!(misflagged(json!({ "by_solver": true, "ways_by_solver": [true], "solver_kept": [way] })), 0);
+    assert_eq!(misflagged(json!({ "by_solver": true })), 1);
+    assert_eq!(misflagged(json!({ "by_solver": true, "ways_by_solver": [true] })), 1);
+    assert_eq!(misflagged(json!({ "by_solver": true, "ways_by_solver": [false], "solver_kept": [way] })), 1);
+    assert_eq!(misflagged(json!({ "by_solver": true, "ways_by_solver": [true], "solver_kept": [other] })), 1);
+    assert_eq!(misflagged(json!({ "ways_by_solver": [true], "solver_kept": [way] })), 1);
+    // Records that cannot be read: a flag or `by_solver` that is not true or false, a kept way that names a game
+    // twice.
+    assert_eq!(misflagged(json!({ "by_solver": true, "ways_by_solver": ["yes"], "solver_kept": [way] })), 1);
+    assert_eq!(misflagged(json!({ "by_solver": "yes", "ways_by_solver": [true], "solver_kept": [way] })), 1);
+    let twice = json!([way[0], way[0]]);
+    assert_eq!(misflagged(json!({ "by_solver": true, "ways_by_solver": [true], "solver_kept": [twice] })), 1);
+    // With two ways: a way with its flag set shares a result with a kept way to prove again, and a way that
+    // holds such a kept way has its flag set.
+    let two = json!([way, other]);
+    let with = |flags: Value, solver_kept: Value, search_kept: Value| {
+        misflagged(json!({ "alternatives": two, "by_solver": true, "ways_by_solver": flags, "solver_kept": solver_kept, "search_kept": search_kept }))
+    };
+    assert_eq!(with(json!([true, false]), json!([way]), json!([other])), 0);
+    // A flag is what the kept ways say: set where the ways a search proved do not cover the way, and only there.
+    assert_eq!(with(json!([true, true]), json!([way]), json!([other])), 1);
+    assert_eq!(with(json!([false, true]), json!([way]), json!([other])), 1);
+    // The kept ways cover what the written ways cover: a way without a flag needs a way a search proved, and a
+    // way with a flag is not shown on the proof of a narrower one.
+    assert_eq!(with(json!([true, false]), json!([way]), json!([])), 1);
+    assert_eq!(with(json!([true, true]), json!([way]), json!([])), 1);
+    // And a kept way that is to be proven again is not one that a search proved.
+    assert_eq!(with(json!([true, false]), json!([way, other]), json!([other])), 1);
+    // A list that is not complete writes its kept ways as they are, so its kept ways to prove again are its
+    // written ways with a flag. A complete list may have merged the way from the two.
+    let another = *season.week.iter().find(|&&g| g != own).unwrap();
+    let home = season.idx.team_ids[season.idx.home[another]].as_str();
+    let and = |results: Value, result: &str| {
+        json!([way[0], { "game": season.idx.game_ids[another], "results": results, "team": home, "result": result }])
+    };
+    let halves = json!([and(json!(["home"]), "win"), and(json!(["away", "tie"]), "loss_or_tie")]);
+    let split = |complete: bool| misflagged(json!({ "complete": complete, "by_solver": true, "ways_by_solver": [true], "solver_kept": halves }));
+    assert_eq!((split(false), split(true)), (1, 0));
+    // A way of this engine names a game once.
+    assert_eq!(misflagged(json!({ "alternatives": [twice] })), 1);
+}
+
+/// A run that is stopped at once writes what the run before it wrote. Here the earlier list was stopped too: of its
+/// three ways one is proven by two narrower ways that a search proved, each of which lies inside one of the two
+/// ways that rest on the solver. The next run holds all three ways and both proofs, and so does the run after it.
+/// (The ways are made up for the shape; a run without time for a question does not look into them.)
+#[test]
+fn a_stopped_list_is_carried_as_it_was_written() {
+    let input = read_input(&input_path("2021w18").unwrap()).unwrap();
+    let run = |earlier: Option<Vec<EarlierScenarios>>| {
+        compute_scenarios(
+            &input,
+            &ScenarioOptions {
+                teams: Some(vec!["nfl-pit".to_string()]),
+                earlier,
+                question_time_limit: Some(Duration::ZERO),
+                total_time_limit: Some(Duration::from_secs(120)),
+                started_at: Some(Instant::now()),
+                workers: 1,
+                ..ScenarioOptions::default()
+            },
+        )
+        .unwrap()
+    };
+    let is_the_list = |l: &Scenario| l.team == "nfl-pit" && l.target == ClinchTarget::Playoffs && l.outcome == standings_clinch::ScenarioOutcome::Eliminate;
+    let empty = run(None);
+    let at = empty.scenarios.iter().position(is_the_list).unwrap();
+    assert!(!empty.scenarios[at].complete && empty.scenarios[at].alternatives.is_empty());
+
+    // Three games of the week, told from the home club's side.
+    let condition = |game: &str, results: Vec<GameResult>, result: TeamResult| GameCondition {
+        game: game.to_string(),
+        results,
+        team: input.games.iter().find(|g| g.id == game).unwrap().home.clone(),
+        result,
+    };
+    let (g1, g2, g3) = (empty.games[0].as_str(), empty.games[1].as_str(), empty.games[2].as_str());
+    let first = || condition(g1, vec![GameResult::Home], TeamResult::Win);
+    let second = || condition(g2, vec![GameResult::Home], TeamResult::Win);
+    let third_home = || condition(g3, vec![GameResult::Home], TeamResult::Win);
+    let third_other = || condition(g3, vec![GameResult::Away, GameResult::Tie], TeamResult::LossOrTie);
+    let mut stopped = empty.clone();
+    {
+        let list = &mut stopped.scenarios[at];
+        list.alternatives = vec![vec![first(), second()], vec![first(), third_home()], vec![second(), third_other()]];
+        list.by_solver = true;
+        list.ways_by_solver = vec![false, true, true];
+        list.solver_kept = vec![vec![first(), third_home()], vec![second(), third_other()]];
+        list.search_kept = vec![vec![first(), second(), third_home()], vec![first(), second(), third_other()]];
+    }
+
+    // Each way as its games and results, with its flag; and the kept ways, as sets.
+    let ways_of = |ways: &Vec<Vec<GameCondition>>| -> Vec<Vec<(String, u8)>> {
+        serde_json::to_value(ways)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|way| {
+                let mut conditions: Vec<(String, u8)> =
+                    way.as_array().unwrap().iter().map(|c| (c["game"].as_str().unwrap().to_string(), mask(&c["results"]))).collect();
+                conditions.sort();
+                conditions
+            })
+            .collect()
+    };
+    let said = |l: &Scenario| {
+        let mut flagged: Vec<(Vec<(String, u8)>, bool)> = ways_of(&l.alternatives).into_iter().zip(l.ways_by_solver.iter().copied()).collect();
+        flagged.sort();
+        let (mut to_prove_again, mut proven) = (ways_of(&l.solver_kept), ways_of(&l.search_kept));
+        to_prove_again.sort();
+        proven.sort();
+        (l.complete, l.by_solver, flagged, to_prove_again, proven)
+    };
+    let season = load_season("2021w18").unwrap();
+    let mut before = stopped;
+    for _ in 0..2 {
+        let earlier = EarlierScenarios { id: Some("before".to_string()), input: input.clone(), output: before.clone() };
+        let after = run(Some(vec![earlier]));
+        assert!(after.faults.is_empty(), "{:?}", after.faults);
+        assert!(after.earlier.as_ref().unwrap()[0].used, "{:?}", after.earlier);
+        assert_eq!(said(&after.scenarios[at]), said(&before.scenarios[at]));
+        assert_eq!(after.scenarios[at].ways_by_solver.iter().filter(|&&flag| !flag).count(), 1, "the way that was showing still is");
+        let opts = CheckOptions { max_ways: 0, max_probes: 0, seed: 1, team: None, every_pair: true };
+        assert_eq!(check_output(&season, &serde_json::to_value(&after).unwrap(), &opts).unwrap().badly_written, 0);
+        before = after;
+    }
+}
+
+/// What an earlier output says of how its ways were proven is taken through the games played since, and an
+/// output whose records do not fit together is not carried at all. Pittsburgh's ways into the playoffs at the
+/// start of 2021 week 18 are given records as if a search had proven each of them only where a game that none of
+/// them names ends in a home win, the rest of each way being a kept way to prove again. A run that starts from
+/// that output on the same input writes the same records. Once that game is a home win, nothing is left that
+/// rests on the solver; once it is an away win, every way does.
+#[test]
+fn the_carry_takes_the_proof_records_through_a_played_game() {
+    let before = read_input(&input_path("2021w18").unwrap()).unwrap();
+    let run = |input: &StandingsInput, earlier: Option<Vec<EarlierScenarios>>| {
+        let out = compute_scenarios(
+            input,
+            &ScenarioOptions {
+                teams: Some(vec!["nfl-pit".to_string()]),
+                earlier,
+                question_time_limit: Some(Duration::from_secs(120)),
+                total_time_limit: Some(Duration::from_secs(120)),
+                started_at: Some(Instant::now()),
+                workers: 1,
+                ..ScenarioOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(out.faults.is_empty(), "{:?}", out.faults);
+        out
+    };
+    let is_the_list = |l: &Scenario| l.team == "nfl-pit" && l.target == ClinchTarget::Playoffs && l.outcome == standings_clinch::ScenarioOutcome::Clinch;
+    let first = run(&before, None);
+    let at = first.scenarios.iter().position(is_the_list).unwrap();
+    let ways = first.scenarios[at].alternatives.clone();
+    assert!(first.scenarios[at].complete && !first.scenarios[at].by_solver && !ways.is_empty());
+
+    // A game of the week that none of the ways names, and the records.
+    let other_game = first.games.iter().find(|id| !ways.iter().flatten().any(|c| c.game == **id)).unwrap().clone();
+    let away = before.games.iter().find(|g| g.id == other_game).unwrap().away.clone();
+    let with_the_game = |results: Vec<GameResult>, result: TeamResult| -> Vec<Vec<GameCondition>> {
+        ways.iter()
+            .map(|way| {
+                let mut kept = way.clone();
+                kept.push(GameCondition { game: other_game.clone(), results: results.clone(), team: away.clone(), result });
+                kept
+            })
+            .collect()
+    };
+    let mut with_records = first.clone();
+    with_records.scenarios[at].by_solver = true;
+    with_records.scenarios[at].ways_by_solver = vec![true; ways.len()];
+    with_records.scenarios[at].solver_kept = with_the_game(vec![GameResult::Away, GameResult::Tie], TeamResult::WinOrTie);
+    with_records.scenarios[at].search_kept = with_the_game(vec![GameResult::Home], TeamResult::Loss);
+
+    let played = |home_score: i32, away_score: i32| {
+        let mut after = before.clone();
+        let game = after.games.iter_mut().find(|g| g.id == other_game).unwrap();
+        game.status = GameStatus::Final;
+        game.home_score = Some(home_score);
+        game.away_score = Some(away_score);
+        after
+    };
+    let carried = |input: &StandingsInput, output: &ScenariosOutput| {
+        let earlier = EarlierScenarios { id: Some("before".to_string()), input: before.clone(), output: output.clone() };
+        let out = run(input, Some(vec![earlier]));
+        let list = out.scenarios.iter().find(|l| is_the_list(l)).unwrap().clone();
+        (out.earlier.unwrap().remove(0), list)
+    };
+
+    // The same input: the run holds what the earlier run held, and writes the same ways and the same records.
+    let (report, list) = carried(&before, &with_records);
+    assert!(report.used && list.earlier_ways == Some(2 * ways.len()) && list.complete, "{report:?}");
+    let records = |l: &Scenario| {
+        // Kept ways as sets: each way as its games and their results, whatever the order they are written in.
+        let set = |kept: &Vec<Vec<GameCondition>>| {
+            let mut kept: Vec<Vec<(String, u8)>> = serde_json::to_value(kept)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|way| {
+                    let mut conditions: Vec<(String, u8)> =
+                        way.as_array().unwrap().iter().map(|c| (c["game"].as_str().unwrap().to_string(), mask(&c["results"]))).collect();
+                    conditions.sort();
+                    conditions
+                })
+                .collect();
+            kept.sort();
+            kept
+        };
+        (serde_json::to_value(&l.alternatives).unwrap(), l.by_solver, l.ways_by_solver.clone(), set(&l.solver_kept), set(&l.search_kept))
+    };
+    assert_eq!(records(&list), records(&with_records.scenarios[at]));
+
+    let (report, list) = carried(&played(26, 11), &with_records);
+    assert!(report.used && list.earlier_ways == Some(ways.len()) && list.complete, "{report:?}");
+    assert!(!list.by_solver && list.ways_by_solver.is_empty() && list.solver_kept.is_empty(), "a home win: a search proved all that is left");
+
+    let (report, list) = carried(&played(11, 26), &with_records);
+    assert!(report.used && list.earlier_ways == Some(ways.len()) && list.complete, "{report:?}");
+    assert_eq!(list.ways_by_solver, vec![true; list.alternatives.len()], "an away win: every way is still to be proven again");
+    assert!(list.by_solver && !list.solver_kept.is_empty());
+
+    // Records that do not fit: every way is said to be proven by a search, and is also to be proven again.
+    let mut misfit = with_records.clone();
+    misfit.scenarios[at].ways_by_solver = vec![false; ways.len()];
+    let (report, list) = carried(&before, &misfit);
+    assert!(!report.used && report.reason.as_ref().is_some_and(|why| why.contains("cannot be read as written")), "{report:?}");
+    assert!(list.earlier_ways.is_none() && !list.by_solver, "the list is the run's own");
+    // A way with a flag whose kept way to prove again is narrower, with nothing proven by a search beside it: once
+    // a game went against the kept way, the written way would be left without anything to prove.
+    let mut narrower = with_records.clone();
+    narrower.scenarios[at].search_kept.clear();
+    let (report, _) = carried(&played(26, 11), &narrower);
+    assert!(!report.used && report.reason.as_ref().is_some_and(|why| why.contains("not inside the kept ways")), "{report:?}");
+    // An output that names a game played before its week among its games.
+    let mut another_week = with_records.clone();
+    another_week.games.push(before.games.iter().find(|g| g.status == GameStatus::Final).unwrap().id.clone());
+    let (report, _) = carried(&before, &another_week);
+    assert!(!report.used && report.reason.as_ref().is_some_and(|why| why.contains("not those of its input")), "{report:?}");
+    // And a kept way that names a game twice.
+    let mut twice = with_records.clone();
+    let again = twice.scenarios[at].solver_kept[0][0].clone();
+    twice.scenarios[at].solver_kept[0].push(again);
+    let (report, _) = carried(&before, &twice);
+    assert!(!report.used && report.reason.as_ref().is_some_and(|why| why.contains("twice")), "{report:?}");
 }

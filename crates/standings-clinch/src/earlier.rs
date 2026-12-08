@@ -1,6 +1,6 @@
 //! Carry validated ways from earlier scenario runs of the same week (`D86`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 use standings_core::{
@@ -8,8 +8,9 @@ use standings_core::{
     prepare_season,
 };
 
+use crate::fullset::check_proof_records;
 use crate::implicants::{Cube, MASK_ANY, MASK_AWAY, MASK_HOME, MASK_TIE};
-use crate::scenarios::{GameResult, ScenarioOutcome, ScenariosOutput};
+use crate::scenarios::{GameResult, ScenarioOutcome, ScenariosOutput, select_this_week, ways_of_conditions};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EarlierScenarios {
@@ -32,8 +33,87 @@ pub struct EarlierReport {
 
 pub struct EarlierWaysResult {
     pub ways: HashMap<(String, ClinchTarget, ScenarioOutcome), Vec<Cube>>,
-    pub by_solver: HashSet<(String, ClinchTarget, ScenarioOutcome)>,
+    /// The carried ways that do not rest on the solver (`carried_from`).
+    pub by_search: HashMap<(String, ClinchTarget, ScenarioOutcome), Vec<Cube>>,
     pub reports: Vec<EarlierReport>,
+}
+
+type ListKey = (String, ClinchTarget, ScenarioOutcome);
+
+/// The ways that one earlier output hands to this run: for each of its lists the ways it held that still hold, as
+/// ways of this week's open games, and whether a search proved each of them.
+///
+/// The output is read as strictly as the engine writes: a way names games of the output's week, each once and with
+/// a result, in wording that says what the results say, and what a list says of how its ways were proven fits
+/// together (`fullset::check_proof_records`). An output that fails any of this is not used at all: the run acts on
+/// these records, and a way that is wrongly taken as proven by a search is shown without the proof it waits for.
+///
+/// A list that does not rest on the solver hands on its written ways, all proven by a search. A list that does
+/// hands on what it held, which it wrote for this: the ways a search proved and the kept ways that are to be
+/// proven again. They cover what the written ways cover, and the run that starts from them says of every way
+/// what the earlier run said, with the same ways left to prove again. It also hands on its written ways that
+/// do not rest on the solver, as ways the next run holds: the ways a search proved cover each of them, but
+/// several narrower ones may do so together, each inside a way that rests on the solver, and a run that is
+/// stopped writes its ways unmerged, so without them it would write only the ways that rest on the solver and
+/// a way that was showing would be gone. A way holds where no game played since went against it, and it is then
+/// the way without those games; how it was proven stays with it, so a kept way that such a game has taken away
+/// takes its need of a proof with it. A list that rests on the solver and wrote neither flags nor kept ways was
+/// written before there were any: all its ways rest on it.
+fn carried_from(
+    output: &ScenariosOutput,
+    idx: &SeasonIndex,
+    baseline: &SeasonState,
+    position: &HashMap<usize, usize>,
+    width: usize,
+) -> Result<Vec<(ListKey, Cube, bool)>, String> {
+    let mut earlier_week: Vec<usize> = Vec::with_capacity(output.games.len());
+    for id in &output.games {
+        earlier_week.push(*idx.game_index.get(id).ok_or_else(|| format!("its week has game {id}, which the schedule does not have"))?);
+    }
+    // What is left of a way now: nothing where a game played since went against it.
+    let left_of = |way: &Cube| -> Result<Option<Cube>, String> {
+        let mut now: Cube = vec![MASK_ANY; width];
+        for (v, &results) in way.iter().enumerate().filter(|&(_, &results)| results != MASK_ANY) {
+            let g = earlier_week[v];
+            if baseline.result[g] != Outcome::Unplayed {
+                if (results & outcome_to_mask(baseline.result[g])) == 0 {
+                    return Ok(None);
+                }
+                continue;
+            }
+            let at = position.get(&g).ok_or_else(|| format!("game {} of its week is neither played nor one of this week's", idx.game_ids[g]))?;
+            now[*at] = results;
+        }
+        Ok(Some(now))
+    };
+    let mut carried: Vec<(ListKey, Cube, bool)> = Vec::new();
+    for sc in &output.scenarios {
+        let key: ListKey = (sc.team.clone(), sc.target, sc.outcome);
+        let of_list = |why: String| format!("{} {:?} {:?}: {why}", sc.team, sc.target, sc.outcome);
+        let written = ways_of_conditions(idx, &earlier_week, &sc.alternatives).map_err(of_list)?;
+        let to_prove_again = ways_of_conditions(idx, &earlier_week, &sc.solver_kept).map_err(of_list)?;
+        let proven = ways_of_conditions(idx, &earlier_week, &sc.search_kept).map_err(of_list)?;
+        let no_records = sc.by_solver && sc.ways_by_solver.is_empty() && sc.solver_kept.is_empty() && sc.search_kept.is_empty();
+        if !no_records {
+            check_proof_records(&written, sc.complete, sc.by_solver, &sc.ways_by_solver, &to_prove_again, &proven).map_err(of_list)?;
+        }
+        // What the list held, and whether a search proved it.
+        let held: Vec<(&Cube, bool)> = if no_records {
+            written.iter().map(|way| (way, false)).collect()
+        } else if !sc.by_solver {
+            written.iter().map(|way| (way, true)).collect()
+        } else {
+            // The written ways without a flag are held as ways only: what proves them is the ways a search proved.
+            let without_a_flag = written.iter().zip(&sc.ways_by_solver).filter(|&(_, &flag)| !flag).map(|(way, _)| (way, false));
+            without_a_flag.chain(proven.iter().map(|way| (way, true))).chain(to_prove_again.iter().map(|way| (way, false))).collect()
+        };
+        for (way, by_search) in held {
+            if let Some(now) = left_of(way).map_err(of_list)? {
+                carried.push((key.clone(), now, by_search));
+            }
+        }
+    }
+    Ok(carried)
 }
 
 pub fn earlier_ways(
@@ -46,7 +126,7 @@ pub fn earlier_ways(
     week_games: &[usize],
 ) -> EarlierWaysResult {
     let mut ways: HashMap<(String, ClinchTarget, ScenarioOutcome), Vec<Cube>> = HashMap::new();
-    let mut by_solver: HashSet<(String, ClinchTarget, ScenarioOutcome)> = HashSet::new();
+    let mut by_search: HashMap<(String, ClinchTarget, ScenarioOutcome), Vec<Cube>> = HashMap::new();
     let mut reports: Vec<EarlierReport> = Vec::with_capacity(earlier.len());
 
     let mut position: HashMap<usize, usize> = HashMap::with_capacity(week_games.len());
@@ -75,47 +155,20 @@ pub fn earlier_ways(
             continue;
         }
 
-        let mut carried_count = 0usize;
-        for sc in &entry.output.scenarios {
-            let key = (sc.team.clone(), sc.target, sc.outcome);
-            for alternative in &sc.alternatives {
-                let mut cube: Cube = vec![MASK_ANY; week_games.len()];
-                let mut holds = true;
-
-                for gc in alternative {
-                    let Some(&g) = idx.game_index.get(&gc.game) else {
-                        holds = false;
-                        break;
-                    };
-                    let bits = results_to_mask(&gc.results);
-                    if baseline.result[g] != Outcome::Unplayed {
-                        let actual_bit = outcome_to_mask(baseline.result[g]);
-                        if (bits & actual_bit) == 0 {
-                            holds = false;
-                            break;
-                        }
-                        continue;
-                    }
-                    let Some(&v) = position.get(&g) else {
-                        holds = false;
-                        break;
-                    };
-                    cube[v] &= bits;
-                    if cube[v] == 0 {
-                        holds = false;
-                        break;
-                    }
-                }
-
-                if !holds {
-                    continue;
-                }
-                ways.entry(key.clone()).or_default().push(cube);
-                if sc.by_solver {
-                    by_solver.insert(key.clone());
-                }
-                carried_count += 1;
+        // Nothing of an output is used unless all of it reads as the engine writes it.
+        let carried = match carried_from(&entry.output, idx, baseline, &position, week_games.len()) {
+            Ok(carried) => carried,
+            Err(reason) => {
+                reports.push(EarlierReport { id: entry.id.clone(), as_of, used: false, reason: Some(format!("it cannot be read as written ({reason})")), ways: 0 });
+                continue;
             }
+        };
+        let carried_count = carried.len();
+        for (key, way, proven_by_search) in carried {
+            if proven_by_search {
+                by_search.entry(key.clone()).or_default().push(way.clone());
+            }
+            ways.entry(key).or_default().push(way);
         }
 
         reports.push(EarlierReport {
@@ -129,7 +182,7 @@ pub fn earlier_ways(
 
     EarlierWaysResult {
         ways,
-        by_solver,
+        by_search,
         reports,
     }
 }
@@ -166,6 +219,16 @@ fn unusable(
         Ok(pair) => pair,
         Err(e) => return Some(format!("its input is invalid: {e}")),
     };
+    // The output is about the week of the input it comes with, game for game. Its ways and what it says of
+    // their proofs are read over those games, and a game that was played before that week is none of them.
+    match select_this_week(&a_idx, &a_base) {
+        Ok((week, games, _)) => {
+            if output.week != week || !output.games.iter().eq(games.iter().map(|&g| &a_idx.game_ids[g])) {
+                return Some("its week or its games are not those of its input".to_string());
+            }
+        }
+        Err(e) => return Some(format!("its input has no week: {e}")),
+    }
     if a_idx.team_ids.len() != idx.team_ids.len() {
         return Some("other clubs".to_string());
     }
