@@ -3,10 +3,11 @@
 # the commit it deploys (docs/deploy/forge.md), so the server never compiles Rust. A release that exists is never
 # built again: the same sources give the same name.
 #
-# Nothing is released that hasn't passed the quick tier of the gate (crates/standings-gate) as the binary to be
-# released: the row test, the question check, the checker and the region test on the weeks the engine finishes quickly
-# and on the small seasons, and the repeat-run check. The full tier, all 39 weeks, takes hours and is run on a
-# developer's machine before an engine change is pushed.
+# Nothing is released that hasn't passed the row test and the checker of the gate (crates/standings-gate) as the
+# binary to be released. It is a part of the gate's quick tier, sized for a hosted runner: the tier itself (`gate
+# quick`) takes an hour and a half with two jobs on a desktop, and the full tier (`gate full`, all 39 weeks) takes
+# hours. Those are a developer's: the quick tier before an engine change is pushed, the full tier before a larger
+# piece of work on the engine is closed.
 name: Standings engine
 
 on:
@@ -30,7 +31,7 @@ jobs:
     name: Build and release (linux-x86_64)
     # The server's Ubuntu: a binary built here runs there.
     runs-on: ubuntu-24.04
-    timeout-minutes: 240
+    timeout-minutes: 180
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       CARGO_TERM_COLOR: always
@@ -81,12 +82,19 @@ jobs:
         working-directory: crates
         run: cargo build --release --locked -p standings-cli -p standings-gate
 
-      # The gate runs the `standings` binary beside it, which is the one that is packaged below. It ends with a
-      # failure when any of its checks finds anything.
-      - name: Gate (quick tier)
+      # The gate runs the `standings` binary beside it, which is the one that is packaged below, and each command
+      # ends with a failure when it finds anything: the row test on the weeks the engine finishes quickly, and with
+      # learned rows on the small seasons, with 20 samples a list where the quick tier takes 200 and 120; then the
+      # engine's statuses and lists of those weeks against the expected ones, each output through the checker and the
+      # region test. Eleven minutes with two jobs on a desktop.
+      - name: Gate (row test and checker)
         if: steps.tree.outputs.exists != 'true'
         working-directory: crates
-        run: ./target/release/gate quick --jobs 2 --workers 2
+        run: |
+          set -euo pipefail
+          ./target/release/gate rows --samples 20 --jobs 2 quick
+          ./target/release/gate rows --learned --samples 20 --jobs 2 seasons
+          ./target/release/gate weeks --check --regions 12 --jobs 1 --workers 2 quick
 
       # The binary, a manifest that names the sources and the binary's sum (packages/cli/build.mjs checks it on the
       # server), and the sums of both for the deploy script.

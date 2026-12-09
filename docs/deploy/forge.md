@@ -41,9 +41,10 @@ left incomplete and nothing wrong. `standings identity` says which it is (`"solv
 The binary itself is never compiled on the server. GitHub Actions builds it whenever `crates/` changes
 (`.github/workflows/standings-cli.yml`) and publishes it as the release `standings-<hash>`, named by a hash of the
 sources it was built from; the deploy script downloads the release for the commit it deploys and checks it. The
-workflow publishes nothing that hasn't passed the engine's tests and the quick tier of its gate
-(`crates/standings-gate`: the row test, the checker and the region test on the weeks the engine finishes quickly).
-The full tier, all 39 weeks, takes hours; run it before pushing a change to the engine (`gate full`).
+workflow publishes nothing that hasn't passed the engine's tests and a part of its gate (`crates/standings-gate`: the
+row test at a reduced sample, and the checker and the region test on the weeks the engine finishes quickly). The
+gate's own tiers take longer than a hosted runner has: run `gate quick` (an hour and a half with two jobs) before
+pushing a change to the engine, and `gate full` (all 39 weeks, hours) before a larger piece of work on it is closed.
 
 ## 2. Site
 
@@ -158,8 +159,8 @@ $RESTART_QUEUES()
 deploy instead of installing different versions.
 
 A deploy fails, before anything is activated, when the release for this commit's `crates/` isn't there yet (the
-workflow runs the gate's quick tier after a push that changes `crates/`, which takes a while; deploy again when it
-has finished), when the
+workflow runs the engine's tests and a part of its gate after a push that changes `crates/`, which takes a while;
+deploy again when it has finished), when the
 download isn't the file its sums name, when the binary isn't the one for this tree, and when the engine doesn't find
 its solver.
 
