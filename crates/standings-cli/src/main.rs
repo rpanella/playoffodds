@@ -170,7 +170,9 @@ struct SilenceCStdoutGuard {
 
 #[cfg(unix)]
 unsafe extern "C" {
-    fn open(pathname: *const std::ffi::c_char, flags: i32) -> i32;
+    // As the C library declares it, with the optional mode after the flags: the compiler refuses any other
+    // declaration of a symbol the standard library uses itself.
+    fn open(pathname: *const std::ffi::c_char, flags: i32, ...) -> i32;
     fn dup(oldfd: i32) -> i32;
     fn dup2(oldfd: i32, newfd: i32) -> i32;
     fn close(fd: i32) -> i32;
