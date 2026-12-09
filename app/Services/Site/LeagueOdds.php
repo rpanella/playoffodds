@@ -135,7 +135,7 @@ class LeagueOdds
      * the team has clinched or is out of, as its statuses count now, is left out: it was computed while that was
      * still pending.
      *
-     * @return array{week: int|null, carried: list<array{week: int|null, game: string}>, lists: list<array<string, mixed>>}|null
+     * @return array{week: int|null, carried: list<array{week: int|null, game: string}>, ways: int, lists: list<array<string, mixed>>}|null
      */
     public function scenarios(Season $season, Snapshot $snapshot, ?SeasonTeam $team = null): ?array
     {
@@ -176,6 +176,8 @@ class LeagueOdds
                     'heading' => self::scenarioHeading($sc->outcome, $sc->target, $st->division),
                     'can' => self::scenarioHeading($sc->outcome, $sc->target, $st->division, after: 'can'),
                     'complete' => $sc->shownComplete(),
+                    // The ways the list has beside the ones here: a list keeps as many as a page shows.
+                    'more' => $sc->moreWays(),
                     // A carried game is flagged: its teams also play this week, so "ATL win" alone could be either.
                     'alternatives' => array_map(fn (array $alternative): array => array_map(fn (array $c): array => [
                         'text' => $teams[$c['season_team_id']]->team->abbreviation.' '.self::RESULT_WORDS[$c['result']],
@@ -190,7 +192,13 @@ class LeagueOdds
             ->map(fn (Game $game): array => ['week' => $game->week, 'game' => self::gameLabel($game, $teams)])
             ->all();
 
-        return ['week' => is_int($week) ? $week : null, 'carried' => array_values($carried), 'lists' => array_values($lists)];
+        return [
+            'week' => is_int($week) ? $week : null,
+            'carried' => array_values($carried),
+            // How many ways a list shows at most; it counts the rest (`more`).
+            'ways' => max(1, config()->integer('snapshots.scenarios.ways')),
+            'lists' => array_values($lists),
+        ];
     }
 
     /**

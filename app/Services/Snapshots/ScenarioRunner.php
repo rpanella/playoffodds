@@ -425,6 +425,13 @@ class ScenarioRunner
             }
             $written[$key] = true;
             ['by_solver' => $bySolver, 'flags' => $flags, 'kept' => $kept] = self::proofFields($sc, $key);
+            // Every way is read, and the first are kept with the row: as many as a page shows. They are the
+            // engine's first (the fewest conditions first), the ways a search proved before those that rest on the
+            // solver, so that what a page shows while those wait is as much as it can be.
+            $all = $ways($sc['alternatives']);
+            $first = array_keys($all);
+            usort($first, fn (int $a, int $b): int => [$flags[$a] ?? false, $a] <=> [$flags[$b] ?? false, $b]);
+            $first = array_slice($first, 0, max(1, config()->integer('snapshots.scenarios.ways')));
             ClinchScenario::create([
                 'snapshot_id' => $snapshot->id,
                 'season_team_id' => $seasonTeamId($sc['team']),
@@ -433,9 +440,11 @@ class ScenarioRunner
                 'week' => $output['week'],
                 'complete' => $sc['complete'],
                 'by_solver' => $bySolver,
-                'alternatives' => $ways($sc['alternatives']),
+                'alternatives' => array_map(fn (int $way): array => $all[$way], $first),
+                'ways_total' => count($all),
+                'ways_proven' => count($all) - count(array_filter($flags)),
                 // What rests on the solver is pending until a search has proved the kept ways (`SolverReproof`).
-                'ways_by_solver' => $bySolver ? $flags : null,
+                'ways_by_solver' => $bySolver ? array_map(fn (int $way): bool => $flags[$way], $first) : null,
                 'solver_kept' => $bySolver ? $ways($kept) : null,
                 'kept_reproof' => $bySolver ? array_fill(0, count($kept), null) : null,
                 'method_version' => $output['method'],
@@ -457,6 +466,8 @@ class ScenarioRunner
                 'complete' => false,
                 'by_solver' => false,
                 'alternatives' => [],
+                'ways_total' => 0,
+                'ways_proven' => 0,
                 'method_version' => $output['method'],
             ]);
         }

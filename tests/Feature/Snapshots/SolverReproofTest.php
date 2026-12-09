@@ -95,7 +95,8 @@ it('counts a claim that rests on the solver only once the search has confirmed i
         ->and($this->status->shownStatus())->toBe('eliminated')
         ->and($this->list->refresh()->kept_reproof)->toBe(['confirmed'])
         ->and($this->list->reproof)->toBe('confirmed')
-        ->and($this->list->shownAlternatives())->toBe($ways)
+        // Every way now, the ones a search had proved still first.
+        ->and($this->list->shownAlternatives())->toBe([...array_slice($ways, 1), $ways[0]])
         ->and($this->list->shownComplete())->toBeTrue()
         ->and($this->snapshot->refresh()->diagnostics['reproof'])->toMatchArray(['claims' => 2, 'confirmed' => 2, 'undecided' => 0, 'contradicted' => 0]);
 });

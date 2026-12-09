@@ -397,6 +397,51 @@ it('refuses an output that does not fit what the engine was asked', function (Cl
     'an answer to another input' => [fn (): array => ['input_digest' => str_repeat('0', 64)], "answers another input than the snapshot's"],
 ]);
 
+it('keeps the first ways of a list, those a search proved before those that rest on the solver, and counts the rest', function () {
+    Queue::fake();
+    config(['snapshots.scenarios.ways' => 4]);
+    $snapshot = ($this->run)()->snapshot;
+    app(ClinchRunner::class)->run($snapshot);
+    // Five ways, each one condition on Denver's game.
+    $way = fn (array $results, string $result): array => [($this->denver)($results, $result)];
+    $this->partialMock(EngineCli::class, fn (MockInterface $engine) => $engine->shouldReceive('scenarios')->once()->andReturn(($this->output)([
+        [
+            'team' => 'nfl-den', 'target' => 'playoffs', 'outcome' => 'clinch', 'complete' => true, 'by_solver' => true,
+            'alternatives' => [$way(['tie'], 'tie'), $way(['home'], 'win'), $way(['away', 'tie'], 'loss_or_tie'), $way(['away'], 'loss'), $way(['home', 'tie'], 'win_or_tie')],
+            'ways_by_solver' => [true, false, true, false, false],
+            'solver_kept' => [$way(['home', 'away'], 'win_or_loss')],
+        ],
+        [
+            'team' => 'nfl-den', 'target' => 'playoffs', 'outcome' => 'eliminate', 'complete' => true,
+            'alternatives' => [$way(['away'], 'loss'), $way(['tie'], 'tie'), $way(['home'], 'win'), $way(['home', 'tie'], 'win_or_tie'), $way(['away', 'tie'], 'loss_or_tie')],
+        ],
+    ])));
+
+    app(ScenarioRunner::class)->run($snapshot->refresh());
+
+    $list = fn (string $outcome): ClinchScenario => ClinchScenario::where(['snapshot_id' => $snapshot->id, 'season_team_id' => ($this->team)('DEN'), 'target' => 'playoffs', 'outcome' => $outcome])->sole();
+    $results = fn (array $ways): array => array_map(fn (array $way): array => $way[0]['results'], $ways);
+    // The three ways a search proved, in the engine's order, then the first of the two that rest on the solver.
+    $clinch = $list('clinch');
+    expect($results($clinch->alternatives))->toBe([['home'], ['away'], ['home', 'tie'], ['tie']])
+        ->and($clinch->ways_by_solver)->toBe([false, false, false, true])
+        ->and([$clinch->ways_total, $clinch->ways_proven])->toBe([5, 3])
+        // While those two wait for their proof, a page has the three, and no more that it may count.
+        ->and($results($clinch->shownAlternatives()))->toBe([['home'], ['away'], ['home', 'tie']])
+        ->and($clinch->moreWays())->toBe(0)
+        ->and($clinch->shownComplete())->toBeFalse();
+    // Once a search has confirmed the way to prove: the four it holds, and one more.
+    $clinch->update(['kept_reproof' => ['confirmed'], 'reproof' => 'confirmed']);
+    expect($clinch->shownAlternatives())->toHaveCount(4)->and($clinch->moreWays())->toBe(1)->and($clinch->shownComplete())->toBeTrue();
+
+    $eliminate = $list('eliminate');
+    expect($results($eliminate->alternatives))->toBe([['away'], ['tie'], ['home'], ['home', 'tie']])
+        ->and([$eliminate->ways_total, $eliminate->ways_proven, $eliminate->moreWays()])->toBe([5, 5, 1]);
+    $shown = collect(app(LeagueOdds::class)->scenarios($this->season, $snapshot->refresh(), SeasonTeam::find(($this->team)('DEN')))['lists'])
+        ->first(fn (array $shown): bool => $shown['target'] === 'playoffs' && $shown['outcome'] === 'eliminate');
+    expect([count($shown['alternatives']), $shown['more'], $shown['complete']])->toBe([4, 1, true]);
+});
+
 it('refuses a way with two conditions on one game', function (array $list) {
     Queue::fake();
     $snapshot = ($this->run)()->snapshot;

@@ -54,6 +54,8 @@ export interface ScenarioList {
     can: string;
     /** False: each alternative holds, but there may be others. */
     complete: boolean;
+    /** How many ways the list has beside the alternatives here: a list is sent with its first ways only. */
+    more: number;
     /**
      * Each a set of conditions that together decide it, e.g. "BUF win or tie" in "MIA at BUF". `carried`: the game
      * is the week before's (its teams also play this week), so pages name it.
@@ -68,5 +70,7 @@ export interface ScenarioList {
 export type Scenarios = {
     week: number | null;
     carried: { week: number | null; game: string }[];
+    /** How many ways a list shows at most; it counts the rest (`more`). */
+    ways: number;
     lists: ScenarioList[];
 } | null;

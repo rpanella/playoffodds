@@ -133,14 +133,14 @@ it('shows the clinching scenarios on the team page and for the league', function
 it('says when a list could not be worked out in time, and leaves out what cannot happen this week', function () {
     $broncos = SeasonTeam::whereRelation('team', 'slug', 'denver-broncos')->value('id');
     ClinchScenario::where(['season_team_id' => $broncos, 'target' => 'division', 'outcome' => 'eliminate'])->delete();
-    ClinchScenario::where(['season_team_id' => $broncos, 'target' => 'playoffs', 'outcome' => 'eliminate'])->update(['complete' => false, 'alternatives' => []]);
-    ClinchScenario::where(['season_team_id' => $broncos, 'target' => 'playoffs', 'outcome' => 'clinch'])->update(['alternatives' => []]);
+    ClinchScenario::where(['season_team_id' => $broncos, 'target' => 'playoffs', 'outcome' => 'eliminate'])->update(['complete' => false, 'alternatives' => [], 'ways_total' => 0, 'ways_proven' => 0]);
+    ClinchScenario::where(['season_team_id' => $broncos, 'target' => 'playoffs', 'outcome' => 'clinch'])->update(['alternatives' => [], 'ways_total' => 0, 'ways_proven' => 0]);
 
     $this->get('/nfl/denver-broncos')->assertOk()->assertInertia(fn (Assert $page) => $page
         ->where('scenarios.lists', fn ($lists) => collect($lists)->where('target', 'playoffs')->values()->all() === [[
             'team' => ['name' => 'Denver Broncos', 'short_name' => 'Broncos', 'abbreviation' => 'DEN', 'slug' => 'denver-broncos', 'conference' => 'AFC'],
             'target' => 'playoffs', 'outcome' => 'eliminate', 'heading' => 'are eliminated from playoff contention', 'can' => 'be eliminated from playoff contention',
-            'complete' => false, 'alternatives' => [],
+            'complete' => false, 'more' => 0, 'alternatives' => [],
         ]]));
 });
 
@@ -176,6 +176,29 @@ it('shows nothing of a claim that rests on the solver until the search has confi
     'contradicted' => ['contradicted', false],
     'confirmed' => ['confirmed', true],
 ]);
+
+it('shows no more ways of a list than a page shows and counts the rest, also for a list that was stored whole', function () {
+    config(['snapshots.scenarios.ways' => 1]);
+    $broncos = SeasonTeam::whereRelation('team', 'slug', 'denver-broncos')->value('id');
+    // Denver clinches in two ways. One row as it is written now, with its counts; one as it was before, without.
+    $rows = ClinchScenario::where(['season_team_id' => $broncos, 'target' => 'playoffs']);
+    expect((clone $rows)->where('outcome', 'clinch')->sole()->alternatives)->toHaveCount(2)
+        ->and((clone $rows)->where('outcome', 'eliminate')->sole()->alternatives)->toHaveCount(2);
+    (clone $rows)->where('outcome', 'eliminate')->update(['ways_total' => null, 'ways_proven' => null]);
+
+    $this->get('/nfl/denver-broncos')->assertOk()->assertInertia(fn (Assert $page) => $page
+        ->where('scenarios.ways', 1)
+        ->where('scenarios.lists', fn ($lists) => collect($lists)->where('target', 'playoffs')
+            ->map(fn (array $list): array => [$list['outcome'], count($list['alternatives']), $list['more'], $list['complete']])->values()->all()
+            === [['clinch', 1, 1, true], ['eliminate', 1, 1, true]]));
+
+    // A list stored whole whose first way rests on the solver shows its proved way, before the proof and after.
+    $whole = (clone $rows)->where('outcome', 'eliminate')->sole();
+    $whole->update(['by_solver' => true, 'ways_by_solver' => [true, false], 'solver_kept' => [$whole->alternatives[0]], 'kept_reproof' => [null]]);
+    expect($whole->shownAlternatives())->toBe([$whole->alternatives[1]])->and($whole->moreWays())->toBe(0);
+    $whole->update(['kept_reproof' => ['confirmed'], 'reproof' => 'confirmed']);
+    expect($whole->shownAlternatives())->toBe([$whole->alternatives[1]])->and($whole->moreWays())->toBe(1);
+});
 
 it('leaves out the lists for a target the team has settled since they were worked out', function () {
     // The lists were worked out while the clinch rested on the solver, and so counted as open. Now it is confirmed.

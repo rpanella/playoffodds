@@ -46,6 +46,9 @@ return [
     'scenarios' => [
         'total_ms' => (int) env('SNAPSHOT_SCENARIOS_TOTAL_MS', 240000),
         'carry' => (bool) env('SNAPSHOT_SCENARIOS_CARRY', true),
+        // How many ways of a list are kept with it and shown: a list can have thousands. The page says how many more
+        // there are. All of them stay in the engine's output, which is kept beside the snapshot's input.
+        'ways' => (int) env('SNAPSHOT_SCENARIOS_WAYS', 25),
         // When the job leaves a list incomplete, one run of hours for the week (D86), at low priority, on its own
         // queue and worker; its connection's retry_after must outlast it (config/queue.php `redis-long`). It stops
         // after `total_ms`, or when the week's scenarios move on to the next week; checked every `check_seconds`.
