@@ -1,18 +1,23 @@
 //! OR-tools CP-SAT, reached through a helper process (`cpsat_helper.py`, which is built into this binary; the
 //! requests are described at its head).
 //!
-//! Each thread that solves starts one helper and keeps it. A helper keeps the models it has been sent, so a model
-//! goes over once, and after that only its new columns, its new rows and the bounds that changed.
+//! A thread that solves has one helper. Within a run the helper belongs to a worker (`turns`): the thread that takes
+//! the worker takes its helper over, and hands it back when it leaves the worker, so a run starts no more helpers
+//! than it has workers. A thread that solves outside a run starts a helper of its own and keeps it.
+//!
+//! A helper keeps the models it has been sent. A model goes over once to each helper that solves it, and after that
+//! only its new columns, its new rows and the bounds that changed.
 //!
 //! The helper runs under the Python named by `STANDINGS_PYTHON`, or else `python3` or `python` from the path. It
 //! must have the OR-tools version this engine was tested with, and checks that itself when it starts.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::{self, BufRead, BufReader, Write as _};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use crate::model::{Row, SolveLimits, SolveResult};
 
@@ -31,12 +36,22 @@ struct Helper {
     next_model: u32,
     message: String,
     line: String,
+    /// A request has gone out and its answer has not been read. A helper that is left like that (the thread
+    /// panicked in between) would hand the next request the answer to this one, so it is not used again.
+    asked: bool,
 }
 
-/// What a helper holds of one model.
+/// What the helpers hold of one model. A model goes to every helper that solves it: its list works at whichever
+/// worker is free when its turn comes, and each worker has its own helper. A model only gains columns and rows, so
+/// a helper that has seen it is sent what it has gained since, and the bounds that are not as that helper has them.
 #[derive(Default)]
 pub(crate) struct Remote {
-    /// The helper's `uid`; 0 while no helper has the model.
+    held: Vec<Held>,
+}
+
+/// What one helper holds of a model.
+struct Held {
+    /// The helper's `uid`.
     helper: u64,
     model: u32,
     rows: usize,
@@ -44,17 +59,72 @@ pub(crate) struct Remote {
     bounds: Vec<(i64, i64)>,
 }
 
+/// The helper of a worker that no thread works at, if the worker has started one.
+#[derive(Default)]
+pub(crate) struct Parked(Option<Helper>);
+
+/// Gives the calling thread the helper of the worker it takes. A worker that has started none leaves the thread
+/// what it has, which is nothing unless it solved before it took the worker.
+pub(crate) fn take_over(parked: Parked) {
+    if parked.0.is_some() {
+        HELPER.with(|cell| *cell.borrow_mut() = parked.0);
+    }
+}
+
+/// Takes the calling thread's helper from it, for the worker it leaves. A helper that still owes an answer is
+/// stopped and not handed on.
+pub(crate) fn hand_back() -> Parked {
+    Parked(HELPER.with(|cell| cell.borrow_mut().take()).filter(|helper| !helper.asked))
+}
+
+/// For a test: how many dropped models the helper is still to be told of. `None`: there is no helper.
+#[cfg(test)]
+pub(crate) fn still_to_drop(parked: &Parked) -> Option<usize> {
+    parked.0.as_ref().map(|helper| dropped().get(&helper.uid).map_or(0, Vec::len))
+}
+
 thread_local! {
     static HELPER: RefCell<Option<Helper>> = const { RefCell::new(None) };
 }
 
 static NEXT_UID: AtomicU64 = AtomicU64::new(1);
+/// The helper that was started to see whether the solver can be used (`solver_available`), until a thread needs one.
+/// Whoever asks first is not the one who solves first: the thread that puts a run's output together asks, and a
+/// worker solves. Left with the thread that asked, the helper would stand idle beside the workers' own.
+static SPARE: Mutex<Option<Helper>> = Mutex::new(None);
+
+fn spare() -> MutexGuard<'static, Option<Helper>> {
+    SPARE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+/// For each helper that runs: the models it holds that the engine has dropped since the helper last solved. A model
+/// is dropped on whichever thread its list ends, and a helper that holds a copy of it may be at another thread's
+/// worker then, so the helper is told with its next solve.
+static DROPPED: Mutex<BTreeMap<u64, Vec<u32>>> = Mutex::new(BTreeMap::new());
+
+fn dropped() -> MutexGuard<'static, BTreeMap<u64, Vec<u32>>> {
+    DROPPED.lock().unwrap_or_else(PoisonError::into_inner)
+}
 static AVAILABLE: OnceLock<bool> = OnceLock::new();
 
 /// Whether the solver can be used: a helper starts and has the right OR-tools version. Without it the engine
 /// answers by search alone.
 pub fn solver_available() -> bool {
-    *AVAILABLE.get_or_init(|| HELPER.with(|cell| ensure(&mut cell.borrow_mut()).is_some()))
+    *AVAILABLE.get_or_init(|| {
+        if HELPER.with(|cell| cell.borrow().is_some()) {
+            return true;
+        }
+        let started = Helper::start();
+        let available = started.is_some();
+        *spare() = started;
+        available
+    })
+}
+
+/// How many helpers this process has started so far. For the test that a run starts no more of them than it has
+/// workers.
+#[doc(hidden)]
+pub fn helpers_started() -> u64 {
+    NEXT_UID.load(Ordering::Relaxed) - 1
 }
 
 /// The OR-tools version, when the solver can be used.
@@ -90,14 +160,17 @@ impl Helper {
             let mut stdout = BufReader::new(child.stdout.take().expect("the helper's stdout is piped"));
             let mut hello = String::new();
             if stdout.read_line(&mut hello).is_ok() && hello.trim_end() == format!("ok {ORTOOLS_VERSION}") {
+                let uid = NEXT_UID.fetch_add(1, Ordering::Relaxed);
+                dropped().insert(uid, Vec::new());
                 return Some(Self {
-                    uid: NEXT_UID.fetch_add(1, Ordering::Relaxed),
+                    uid,
                     child,
                     stdin,
                     stdout,
                     next_model: 0,
                     message: String::new(),
                     line: String::new(),
+                    asked: false,
                 });
             }
             tried.push(format!("`{python}`: {}", hello.trim_end()));
@@ -119,13 +192,29 @@ impl Helper {
         presolve: bool,
         out: &mut Vec<i64>,
     ) -> Result<(SolveResult, f64), Failure> {
-        if remote.helper != self.uid {
-            *remote = Remote { helper: self.uid, model: self.next_model, rows: 0, bounds: Vec::new() };
-            self.next_model += 1;
-        }
+        let at = match remote.held.iter().position(|held| held.helper == self.uid) {
+            Some(at) => at,
+            None => {
+                // The first solve of the model by this helper. What a helper that has stopped held of it is no
+                // use to anyone.
+                let running = dropped();
+                remote.held.retain(|held| running.contains_key(&held.helper));
+                drop(running);
+                remote.held.push(Held { helper: self.uid, model: self.next_model, rows: 0, bounds: Vec::new() });
+                self.next_model += 1;
+                remote.held.len() - 1
+            }
+        };
+        let remote = &mut remote.held[at];
         let id = remote.model;
         let msg = &mut self.message;
         msg.clear();
+        // The models this helper still holds for nobody.
+        if let Some(models) = dropped().get_mut(&self.uid) {
+            for model in models.drain(..) {
+                let _ = writeln!(msg, "D {model}");
+            }
+        }
 
         // Bounds that changed among the columns the helper has.
         let mut changed = String::new();
@@ -170,12 +259,14 @@ impl Helper {
         msg.push('\n');
 
         let lost = |error: io::Error| Failure::Lost(error.to_string());
+        self.asked = true;
         self.stdin.write_all(msg.as_bytes()).map_err(lost)?;
         self.stdin.flush().map_err(lost)?;
         self.line.clear();
         if self.stdout.read_line(&mut self.line).map_err(lost)? == 0 {
             return Err(Failure::Lost("the CP-SAT helper stopped".to_string()));
         }
+        self.asked = false;
         if let Some(reason) = self.line.strip_prefix("E ") {
             // The helper could not take the model: a fault in the code that built it. It has stopped.
             return Err(Failure::Refused(reason.trim_end().to_string()));
@@ -206,6 +297,7 @@ impl Helper {
 
 impl Drop for Helper {
     fn drop(&mut self) {
+        dropped().remove(&self.uid);
         // The helper stops when its stdin closes; it is killed in case it is in the middle of a solve.
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -214,7 +306,8 @@ impl Drop for Helper {
 
 fn ensure(slot: &mut Option<Helper>) -> Option<&mut Helper> {
     if slot.is_none() {
-        *slot = Helper::start();
+        let waiting = spare().take();
+        *slot = waiting.or_else(Helper::start);
     }
     slot.as_mut()
 }
@@ -267,18 +360,15 @@ pub(crate) fn solve(
     })
 }
 
-/// Tells this thread's helper to drop the model, if it is the one that has it.
+/// Notes for each helper that holds the model that it can drop it. The helper is told with its next solve.
 pub(crate) fn forget(remote: &Remote) {
-    if remote.helper == 0 {
+    if remote.held.is_empty() {
         return;
     }
-    let _ = HELPER.try_with(|cell| {
-        if let Ok(mut slot) = cell.try_borrow_mut()
-            && let Some(helper) = slot.as_mut()
-            && helper.uid == remote.helper
-            && helper.stdin.write_all(format!("D {}\n", remote.model).as_bytes()).is_err()
-        {
-            *slot = None;
+    let mut running = dropped();
+    for held in &remote.held {
+        if let Some(models) = running.get_mut(&held.helper) {
+            models.push(held.model);
         }
-    });
+    }
 }

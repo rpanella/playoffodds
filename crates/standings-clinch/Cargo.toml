@@ -8,7 +8,6 @@ flate2 = "1.0"
 pumpkin-conflict-resolvers = "0.5.0"
 pumpkin-constraints = "0.5.0"
 pumpkin-core = "0.5.0"
-rayon = "1.10"
 serde = { version = "1.0", features = ["derive"] }
 standings-core = { path = "../standings-core" }
 

@@ -1,8 +1,10 @@
 //! 0-day clinch/elimination statuses and MARCO-driven weekly scenario enumeration,
-//! with pure-Rust post-week witness repair,
-//! `earlier_scenarios` carry (`D86`), and `rayon` multi-worker team parallelism.
+//! with pure-Rust post-week witness repair and the `earlier_scenarios` carry (`D86`). Every list is a task of the
+//! run and takes its turns at the run's workers (`turns`).
 
 use std::collections::HashSet;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use pumpkin_conflict_resolvers::resolvers::ResolutionResolver;
@@ -15,7 +17,6 @@ use pumpkin_core::results::{
 use pumpkin_core::termination::Indefinite;
 use pumpkin_core::variables::{DomainId, Literal, TransformableVariable};
 use pumpkin_core::{Solver, predicate};
-use rayon::prelude::*;
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
@@ -33,6 +34,7 @@ use crate::implicants::{
     Cube, MASK_ANY, MASK_AWAY, MASK_HOME, MASK_TIE, absorb, allowed_count, covers, games_set, meets, prime_implicants,
 };
 use crate::points_bnb::{exact_combinatorial_search_game_only, exact_combinatorial_search_with_ties};
+use crate::turns::{self, Workers};
 
 pub const CLINCH_METHOD: &str = "exact-tiebreaks@1";
 /// The method of the lists. An output of another method is not carried into a run: its ways were not proven under
@@ -246,25 +248,272 @@ pub struct ScenariosOutput {
 
 #[derive(Debug, Clone)]
 pub struct ClinchOptions {
-    pub first_pass_limit: Option<Duration>,
-    pub per_search_limit: Option<Duration>,
-    pub destiny_limit: Option<Duration>,
+    /// The run is stopped after this time. A status that is not settled by then is left open and marked. Without
+    /// it the run has no stop: it works until every status is settled.
     pub total_time_limit: Option<Duration>,
+    /// Whether "controls its own destiny" is asked for the teams that are alive.
     pub destiny: bool,
     pub workers: usize,
 }
 
 impl Default for ClinchOptions {
     fn default() -> Self {
-        Self {
-            first_pass_limit: Some(Duration::from_millis(1_000)),
-            per_search_limit: Some(Duration::from_secs(60)),
-            destiny_limit: Some(Duration::from_millis(50)),
-            total_time_limit: Some(Duration::from_secs(180)),
-            destiny: false,
-            workers: 1,
+        Self { total_time_limit: None, destiny: false, workers: 1 }
+    }
+}
+
+/// The rounds of turns that "controls its own destiny" gets: none. It is an optional question (`Asker::probe`):
+/// nothing else waits for its answer, and a team's statuses are not to be held up by it. So it is put to the cheap
+/// searches, which work within fixed numbers of steps, and where they do not settle it, it is left unanswered. The
+/// limit is a count of work and not a time, so the same questions are answered in every run.
+///
+/// On the 39 benchmark weeks the cheap searches leave five of these questions open, the same five that the limit of
+/// 50 ms left open which this replaces. One round of turns answers three of them, and takes 39 s on one of the
+/// other two: the question is about the whole rest of the season, with every game still open.
+const DESTINY_ROUNDS: u32 = 0;
+
+/// What a run has of one team's statuses: the statuses themselves, and the questions on which the engine contradicted
+/// itself.
+struct TeamStatuses {
+    statuses: Vec<ClinchStatus>,
+    faults: Vec<String>,
+}
+
+/// The statuses of one team. Each question is asked once, and it is asked until it is answered: no question has a
+/// limit of its own, and the run's stop (`stop_at`) is the only clock. "Controls its own destiny" alone is optional
+/// (`DESTINY_ROUNDS`), and is asked only with `destiny`.
+fn team_statuses(
+    idx: &SeasonIndex,
+    baseline: &SeasonState,
+    rules: &RulesModule,
+    targets: &[ClinchTarget],
+    team: usize,
+    destiny: bool,
+    stop_at: Option<Instant>,
+) -> TeamStatuses {
+    let mut faults: Vec<String> = Vec::new();
+    // The targets (division, playoffs, top seed) with a fault in one of their questions.
+    let mut faulted = [false; 3];
+    let slot_of = |t: ClinchTarget| -> usize {
+        match t {
+            ClinchTarget::Division => 0,
+            ClinchTarget::Playoffs => 1,
+            ClinchTarget::TopSeed => 2,
+        }
+    };
+
+    // One question about the team: whether it can miss the target, or (`want_make`) whether it can make it; with
+    // `wins_out`, whether it can miss the target although it wins every game it has left. The answer comes with
+    // whether it rests on the solver. No answer: the run was stopped first, the engine contradicted itself, or
+    // the question is the optional one and was given up.
+    let mut ask = |target: ClinchTarget, want_make: bool, wins_out: bool| -> (Option<bool>, bool) {
+        if stop_at.is_some_and(|end| Instant::now() >= end) {
+            return (None, false);
+        }
+        if let Some(ans) = quick_points_bound(idx, baseline, rules, team, target, want_make, wins_out) {
+            return (Some(ans), false);
+        }
+        let mode = if wins_out { Mode::WinsOut } else { Mode::Plain };
+        let options = AskOptions { stop_at: stop_at, cut_at: stop_at, ..AskOptions::default() };
+        let mut asker = Asker::new(idx, baseline, rules, team, target, want_make, mode, &[], options);
+        let answer = if wins_out { asker.probe(&[], DESTINY_ROUNDS) } else { asker.ask(&[]).map(Some) };
+        let settled = match answer {
+            Ok(Some(Answer::Possible { .. })) => Ok(Some((true, false))),
+            Ok(Some(Answer::Impossible { by: Method::Search, .. })) => Ok(Some((false, false))),
+            // An "impossible" of the solver settles a status only with its second proof, as for a kept way.
+            Ok(Some(Answer::Impossible { by: Method::Solver, .. })) => {
+                asker.second_proof(&[]).map(|proof| Some((false, proof != Proof::Search)))
+            }
+            Ok(None) => Ok(None),
+            Err(stop) => Err(stop),
+        };
+        match settled {
+            Ok(Some((found, by_solver))) => (Some(found), by_solver),
+            Ok(None) | Err(Stop::Stopped) => (None, false),
+            // The engine contradicted itself: the status stays open.
+            Err(Stop::Fault(why)) => {
+                faults.push(format!("{} {target:?}: {why}", idx.team_ids[team]));
+                faulted[slot_of(target)] = true;
+                (None, false)
+            }
+        }
+    };
+
+    // Nested target exploitation (TopSeed -> Division -> Playoffs)
+    let (mut miss_div, mut miss_div_sol) = ask(ClinchTarget::Division, false, false);
+    let (mut miss_po, mut miss_po_sol) = if miss_div == Some(false) {
+        (Some(false), miss_div_sol)
+    } else {
+        ask(ClinchTarget::Playoffs, false, false)
+    };
+    let (mut miss_top, miss_top_sol) = if rules.byes == 0 {
+        (Some(true), false)
+    } else if miss_div == Some(true) || miss_po == Some(true) {
+        (Some(true), false)
+    } else {
+        ask(ClinchTarget::TopSeed, false, false)
+    };
+    if miss_top == Some(false) {
+        if miss_div != Some(false) {
+            miss_div = Some(false);
+            miss_div_sol = miss_top_sol;
+        }
+        if miss_po != Some(false) {
+            miss_po = Some(false);
+            miss_po_sol = miss_top_sol;
         }
     }
+
+    let (mut make_div, mut make_div_sol) = if miss_div == Some(false) {
+        (Some(true), false)
+    } else {
+        ask(ClinchTarget::Division, true, false)
+    };
+    let (mut make_po, make_po_sol) = if miss_po == Some(false) || make_div == Some(true) {
+        (Some(true), false)
+    } else {
+        ask(ClinchTarget::Playoffs, true, false)
+    };
+    if make_po == Some(false) {
+        make_div_sol = if make_div == Some(false) {
+            make_div_sol && make_po_sol
+        } else {
+            make_po_sol
+        };
+        make_div = Some(false);
+    }
+    let (make_top, make_top_sol) = if rules.byes == 0 {
+        (Some(false), false)
+    } else if miss_top == Some(false) {
+        (Some(true), false)
+    } else if make_div == Some(false) {
+        (Some(false), make_div_sol)
+    } else {
+        ask(ClinchTarget::TopSeed, true, false)
+    };
+    if make_top == Some(true) {
+        make_div = Some(true);
+        make_po = Some(true);
+    }
+    if rules.byes == 0 {
+        miss_top = Some(true);
+    }
+
+    let get_miss = |t: ClinchTarget| match t {
+        ClinchTarget::Division => (miss_div, miss_div_sol),
+        ClinchTarget::Playoffs => (miss_po, miss_po_sol),
+        ClinchTarget::TopSeed => (miss_top, miss_top_sol),
+    };
+    let get_make = |t: ClinchTarget| match t {
+        ClinchTarget::Division => (make_div, make_div_sol),
+        ClinchTarget::Playoffs => (make_po, make_po_sol),
+        ClinchTarget::TopSeed => (make_top, make_top_sol),
+    };
+    let status_of = |t: ClinchTarget| -> ClinchState {
+        if get_miss(t).0 == Some(false) {
+            ClinchState::Clinched
+        } else if get_make(t).0 == Some(false) {
+            ClinchState::Eliminated
+        } else {
+            ClinchState::Alive
+        }
+    };
+
+    // "Controls its own destiny": no completion in which the team wins out misses the target. Each answer comes
+    // with the mark of resting on the solver; a "yes" taken from another target's answer takes that mark along.
+    let mut dest_div: (Option<bool>, bool) = (None, false);
+    let mut dest_po: (Option<bool>, bool) = (None, false);
+    let mut dest_top: (Option<bool>, bool) = (None, false);
+
+    if destiny {
+        let mut controls = |target: ClinchTarget| -> (Option<bool>, bool) {
+            let (can_miss, by_solver) = ask(target, false, true);
+            (can_miss.map(|miss| !miss), by_solver)
+        };
+        let st_div = status_of(ClinchTarget::Division);
+        if st_div == ClinchState::Alive {
+            dest_div = controls(ClinchTarget::Division);
+        }
+        let wins_out_div = st_div == ClinchState::Clinched || dest_div.0 == Some(true);
+        let wins_out_div_by_solver = if st_div == ClinchState::Clinched { miss_div_sol } else { dest_div.1 };
+        let cant_win_out_div = st_div == ClinchState::Eliminated || dest_div.0 == Some(false);
+
+        let st_po = status_of(ClinchTarget::Playoffs);
+        if st_po == ClinchState::Alive {
+            dest_po = if wins_out_div {
+                (Some(true), wins_out_div_by_solver)
+            } else {
+                controls(ClinchTarget::Playoffs)
+            };
+        }
+
+        if rules.byes > 0 {
+            let st_top = status_of(ClinchTarget::TopSeed);
+            if st_top == ClinchState::Alive {
+                dest_top = if cant_win_out_div || dest_po.0 == Some(false) {
+                    (Some(false), false)
+                } else {
+                    controls(ClinchTarget::TopSeed)
+                };
+                if dest_top.0 == Some(true) {
+                    if st_div == ClinchState::Alive && dest_div.0.is_none() {
+                        dest_div = dest_top;
+                    }
+                    if st_po == ClinchState::Alive && dest_po.0.is_none() {
+                        dest_po = dest_top;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut team_out = Vec::with_capacity(targets.len());
+    for &t in targets {
+        // A target with a fault in one of its questions stays open, whatever the other targets imply for it.
+        if faulted[slot_of(t)] {
+            team_out.push(ClinchStatus {
+                team: idx.team_ids[team].clone(),
+                target: t,
+                status: ClinchState::Alive,
+                controls_destiny: None,
+                timed_out: true,
+                by_solver: false,
+                destiny_by_solver: false,
+            });
+            continue;
+        }
+        let (miss, miss_sol) = get_miss(t);
+        let (make, make_sol) = get_make(t);
+        let status = status_of(t);
+        let undecided = status == ClinchState::Alive && (miss.is_none() || make.is_none());
+        let (controls_destiny, destiny_by_solver) = if status == ClinchState::Alive && destiny {
+            match t {
+                ClinchTarget::Division => dest_div,
+                ClinchTarget::Playoffs => dest_po,
+                ClinchTarget::TopSeed => dest_top,
+            }
+        } else {
+            (None, false)
+        };
+        let timed_out = undecided
+            || (status == ClinchState::Alive && destiny && controls_destiny.is_none());
+        let by_solver = match status {
+            ClinchState::Clinched => miss_sol,
+            ClinchState::Eliminated => make_sol,
+            ClinchState::Alive => false,
+        };
+
+        team_out.push(ClinchStatus {
+            team: idx.team_ids[team].clone(),
+            target: t,
+            status,
+            controls_destiny,
+            timed_out,
+            by_solver,
+            destiny_by_solver: destiny_by_solver && controls_destiny == Some(true),
+        });
+    }
+    TeamStatuses { statuses: team_out, faults }
 }
 
 pub fn compute_clinch(
@@ -280,363 +529,21 @@ pub fn compute_clinch(
         targets.push(ClinchTarget::TopSeed);
     }
 
-    let run_end = opts.total_time_limit.map(|d| started + d);
-    let long_limit = opts.per_search_limit;
-    let first_limit = match (opts.first_pass_limit, long_limit) {
-        (Some(f), Some(l)) => Some(f.min(l)),
-        (Some(f), None) => Some(f),
-        (None, l) => l,
-    };
-    let dest_limit = opts.destiny_limit;
-
-    #[derive(Clone, Copy, Default)]
-    struct CachedAns {
-        tried_ms: Option<u128>,
-        done: bool,
-        found: Option<bool>,
-        by_solver: bool,
-    }
-
-    struct TeamClinchState {
-        cache: [CachedAns; 9],
-        statuses: Vec<ClinchStatus>,
-        open: bool,
-        faults: Vec<String>,
-        /// The targets (division, playoffs, top seed) with a fault in one of their questions.
-        faulted: [bool; 3],
-    }
-
-    let slot_of = |t: ClinchTarget, want_make: bool, wins_out: bool| -> usize {
-        let base = match t {
-            ClinchTarget::Division => 0,
-            ClinchTarget::Playoffs => 1,
-            ClinchTarget::TopSeed => 2,
-        };
-        if wins_out {
-            6 + base
-        } else if want_make {
-            3 + base
-        } else {
-            base
-        }
-    };
-
-    let eval_team = |team: usize,
-                     st: &mut TeamClinchState,
-                     pass_kind: u8| {
-        let mut ask = |target: ClinchTarget,
-                       want_make: bool,
-                       wins_out: bool,
-                       cap: Option<Duration>|
-         -> (Option<bool>, bool) {
-            let sl = slot_of(target, want_make, wins_out);
-            let req_ms = cap.map(|d| d.as_millis()).unwrap_or(u128::MAX);
-            let prev = st.cache[sl];
-            if prev.done && (prev.found.is_some() || prev.tried_ms.unwrap_or(0) >= req_ms) {
-                return (prev.found, prev.by_solver);
-            }
-            if let Some(end) = run_end
-                && Instant::now() >= end
-            {
-                return (None, false);
-            }
-            if let Some(ans) =
-                quick_points_bound(&idx, &baseline, rules, team, target, want_make, wins_out)
-            {
-                st.cache[sl] = CachedAns {
-                    tried_ms: Some(u128::MAX),
-                    done: true,
-                    found: Some(ans),
-                    by_solver: false,
-                };
-                return (Some(ans), false);
-            }
-            // The question has no clock of its own: it is stopped when its pass, or the run, is over.
-            let stop_at = match (cap.map(|c| Instant::now() + c), run_end) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
-            let mode = if wins_out { Mode::WinsOut } else { Mode::Plain };
-            let options = AskOptions { stop_at, cut_at: run_end, ..AskOptions::default() };
-            let mut asker = Asker::new(&idx, &baseline, rules, team, target, want_make, mode, &[], options);
-            let answer = match asker.ask(&[]) {
-                Ok(Answer::Possible { .. }) => Ok((true, false)),
-                Ok(Answer::Impossible { by: Method::Search, .. }) => Ok((false, false)),
-                // An "impossible" of the solver settles a status only with its second proof, as for a kept way.
-                Ok(Answer::Impossible { by: Method::Solver, .. }) => {
-                    asker.second_proof(&[]).map(|proof| (false, proof != Proof::Search))
-                }
-                Err(stop) => Err(stop),
-            };
-            let (res, by_sol, tried_ms) = match answer {
-                Ok((found, by_solver)) => (Some(found), by_solver, req_ms),
-                Err(Stop::Stopped) => (None, false, req_ms),
-                // The engine contradicted itself: the status stays open and the question is not asked again.
-                Err(Stop::Fault(why)) => {
-                    st.faults.push(format!("{} {target:?}: {why}", idx.team_ids[team]));
-                    st.faulted[slot_of(target, false, false)] = true;
-                    (None, false, u128::MAX)
-                }
-            };
-            st.cache[sl] = CachedAns {
-                tried_ms: Some(tried_ms),
-                done: true,
-                found: res,
-                by_solver: by_sol,
-            };
-            (res, by_sol)
-        };
-
-        let lim_for = |target: ClinchTarget, want_make: bool| -> Option<Duration> {
-            match pass_kind {
-                0 => first_limit,
-                1 => {
-                    if target == ClinchTarget::TopSeed && want_make {
-                        first_limit
-                    } else {
-                        long_limit
-                    }
-                }
-                _ => long_limit,
-            }
-        };
-
-        // Nested target exploitation (TopSeed -> Division -> Playoffs)
-        let (mut miss_div, mut miss_div_sol) =
-            ask(ClinchTarget::Division, false, false, lim_for(ClinchTarget::Division, false));
-        let (mut miss_po, mut miss_po_sol) = if miss_div == Some(false) {
-            (Some(false), miss_div_sol)
-        } else {
-            ask(ClinchTarget::Playoffs, false, false, lim_for(ClinchTarget::Playoffs, false))
-        };
-        let (mut miss_top, miss_top_sol) = if rules.byes == 0 {
-            (Some(true), false)
-        } else if miss_div == Some(true) || miss_po == Some(true) {
-            (Some(true), false)
-        } else {
-            ask(ClinchTarget::TopSeed, false, false, lim_for(ClinchTarget::TopSeed, false))
-        };
-        if miss_top == Some(false) {
-            if miss_div != Some(false) {
-                miss_div = Some(false);
-                miss_div_sol = miss_top_sol;
-            }
-            if miss_po != Some(false) {
-                miss_po = Some(false);
-                miss_po_sol = miss_top_sol;
-            }
-        }
-
-        let (mut make_div, mut make_div_sol) = if miss_div == Some(false) {
-            (Some(true), false)
-        } else {
-            ask(ClinchTarget::Division, true, false, lim_for(ClinchTarget::Division, true))
-        };
-        let (mut make_po, make_po_sol) = if miss_po == Some(false) || make_div == Some(true) {
-            (Some(true), false)
-        } else {
-            ask(ClinchTarget::Playoffs, true, false, lim_for(ClinchTarget::Playoffs, true))
-        };
-        if make_po == Some(false) {
-            make_div_sol = if make_div == Some(false) {
-                make_div_sol && make_po_sol
-            } else {
-                make_po_sol
-            };
-            make_div = Some(false);
-        }
-        let (make_top, make_top_sol) = if rules.byes == 0 {
-            (Some(false), false)
-        } else if miss_top == Some(false) {
-            (Some(true), false)
-        } else if make_div == Some(false) {
-            (Some(false), make_div_sol)
-        } else {
-            ask(ClinchTarget::TopSeed, true, false, lim_for(ClinchTarget::TopSeed, true))
-        };
-        if make_top == Some(true) {
-            make_div = Some(true);
-            make_po = Some(true);
-        }
-        if rules.byes == 0 {
-            miss_top = Some(true);
-        }
-
-        let get_miss = |t: ClinchTarget| match t {
-            ClinchTarget::Division => (miss_div, miss_div_sol),
-            ClinchTarget::Playoffs => (miss_po, miss_po_sol),
-            ClinchTarget::TopSeed => (miss_top, miss_top_sol),
-        };
-        let get_make = |t: ClinchTarget| match t {
-            ClinchTarget::Division => (make_div, make_div_sol),
-            ClinchTarget::Playoffs => (make_po, make_po_sol),
-            ClinchTarget::TopSeed => (make_top, make_top_sol),
-        };
-        let status_of = |t: ClinchTarget| -> ClinchState {
-            if get_miss(t).0 == Some(false) {
-                ClinchState::Clinched
-            } else if get_make(t).0 == Some(false) {
-                ClinchState::Eliminated
-            } else {
-                ClinchState::Alive
-            }
-        };
-
-        // "Controls its own destiny": no completion in which the team wins out misses the target. Each answer comes
-        // with the mark of resting on the solver; a "yes" taken from another target's answer takes that mark along.
-        let mut dest_div: (Option<bool>, bool) = (None, false);
-        let mut dest_po: (Option<bool>, bool) = (None, false);
-        let mut dest_top: (Option<bool>, bool) = (None, false);
-
-        if opts.destiny {
-            let mut controls = |target: ClinchTarget| -> (Option<bool>, bool) {
-                let (can_miss, by_solver) = ask(target, false, true, dest_limit);
-                (can_miss.map(|miss| !miss), by_solver)
-            };
-            let st_div = status_of(ClinchTarget::Division);
-            if st_div == ClinchState::Alive {
-                dest_div = controls(ClinchTarget::Division);
-            }
-            let wins_out_div = st_div == ClinchState::Clinched || dest_div.0 == Some(true);
-            let wins_out_div_by_solver = if st_div == ClinchState::Clinched { miss_div_sol } else { dest_div.1 };
-            let cant_win_out_div = st_div == ClinchState::Eliminated || dest_div.0 == Some(false);
-
-            let st_po = status_of(ClinchTarget::Playoffs);
-            if st_po == ClinchState::Alive {
-                dest_po = if wins_out_div {
-                    (Some(true), wins_out_div_by_solver)
-                } else {
-                    controls(ClinchTarget::Playoffs)
-                };
-            }
-
-            if rules.byes > 0 {
-                let st_top = status_of(ClinchTarget::TopSeed);
-                if st_top == ClinchState::Alive {
-                    dest_top = if cant_win_out_div || dest_po.0 == Some(false) {
-                        (Some(false), false)
-                    } else {
-                        controls(ClinchTarget::TopSeed)
-                    };
-                    if dest_top.0 == Some(true) {
-                        if st_div == ClinchState::Alive && dest_div.0.is_none() {
-                            dest_div = dest_top;
-                        }
-                        if st_po == ClinchState::Alive && dest_po.0.is_none() {
-                            dest_po = dest_top;
-                        }
-                    }
-                }
-            }
-        }
-
-        let mut team_out = Vec::with_capacity(targets.len());
-        let mut any_open = false;
-        for &t in &targets {
-            // A target with a fault in one of its questions stays open, whatever the other targets imply for it.
-            if st.faulted[slot_of(t, false, false)] {
-                team_out.push(ClinchStatus {
-                    team: idx.team_ids[team].clone(),
-                    target: t,
-                    status: ClinchState::Alive,
-                    controls_destiny: None,
-                    timed_out: true,
-                    by_solver: false,
-                    destiny_by_solver: false,
-                });
-                continue;
-            }
-            let (miss, miss_sol) = get_miss(t);
-            let (make, make_sol) = get_make(t);
-            let status = status_of(t);
-            let undecided = status == ClinchState::Alive && (miss.is_none() || make.is_none());
-            if undecided {
-                any_open = true;
-            }
-            let (controls_destiny, destiny_by_solver) = if status == ClinchState::Alive && opts.destiny {
-                match t {
-                    ClinchTarget::Division => dest_div,
-                    ClinchTarget::Playoffs => dest_po,
-                    ClinchTarget::TopSeed => dest_top,
-                }
-            } else {
-                (None, false)
-            };
-            let timed_out = undecided
-                || (status == ClinchState::Alive && opts.destiny && controls_destiny.is_none());
-            let by_solver = match status {
-                ClinchState::Clinched => miss_sol,
-                ClinchState::Eliminated => make_sol,
-                ClinchState::Alive => false,
-            };
-
-            team_out.push(ClinchStatus {
-                team: idx.team_ids[team].clone(),
-                target: t,
-                status,
-                controls_destiny,
-                timed_out,
-                by_solver,
-                destiny_by_solver: destiny_by_solver && controls_destiny == Some(true),
-            });
-        }
-        st.statuses = team_out;
-        st.open = any_open;
-    };
-
-    let mut states: Vec<TeamClinchState> = (0..idx.n)
-        .map(|_| TeamClinchState {
-            cache: [CachedAns::default(); 9],
-            statuses: Vec::new(),
-            open: true,
-            faults: Vec::new(),
-            faulted: [false; 3],
-        })
-        .collect();
-
-    let need_multi_pass = match (first_limit, long_limit) {
-        (Some(f), Some(l)) => l > f,
-        (Some(_), None) => true,
-        _ => false,
-    };
-    let passes: &[u8] = if need_multi_pass { &[0, 1, 2] } else { &[2] };
-
-    let pool = if opts.workers > 1 && idx.n > 1 {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(opts.workers)
-            .build()
-            .ok()
-    } else {
-        None
-    };
-
-    for &pk in passes {
-        if run_end.is_some_and(|end| Instant::now() >= end) {
-            break;
-        }
-        if let Some(ref p) = pool {
-            p.install(|| {
-                states
-                    .par_iter_mut()
-                    .with_max_len(1)
-                    .enumerate()
-                    .for_each(|(team, st)| {
-                        if st.open {
-                            eval_team(team, st, pk);
-                        }
-                    });
-            });
-        } else {
-            for (team, st) in states.iter_mut().enumerate() {
-                if st.open {
-                    eval_team(team, st, pk);
-                }
-            }
-        }
-    }
-
-    let faults: Vec<String> = states.iter().flat_map(|s| s.faults.iter().cloned()).collect();
-    let statuses: Vec<ClinchStatus> = states.into_iter().flat_map(|s| s.statuses).collect();
+    // The statuses of each team are a task of their own and take their turns at the workers (`turns`), so a team
+    // with a hard question does not keep a worker from the others.
+    let stop_at = opts.total_time_limit.map(|d| started + d);
+    let workers = Workers::new(opts.workers, idx.n);
+    let teams: Vec<TeamStatuses> = thread::scope(|scope| {
+        let threads: Vec<_> = (0..idx.n)
+            .map(|team| {
+                let (workers, idx, baseline, targets) = (&workers, &idx, &baseline, &targets);
+                scope.spawn(move || workers.run(team, || team_statuses(idx, baseline, rules, targets, team, opts.destiny, stop_at)))
+            })
+            .collect();
+        threads.into_iter().map(|thread| thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
+    });
+    let faults: Vec<String> = teams.iter().flat_map(|team| team.faults.iter().cloned()).collect();
+    let statuses: Vec<ClinchStatus> = teams.into_iter().flat_map(|team| team.statuses).collect();
 
     Ok(ClinchOutput {
         schema: "clinch-output/1".to_string(),
@@ -763,11 +670,9 @@ pub struct ScenarioOptions {
     pub statuses: Option<Vec<ClinchStatus>>,
     pub teams: Option<Vec<String>>,
     pub earlier: Option<Vec<EarlierScenarios>>,
-    pub question_time_limit: Option<Duration>,
     pub total_time_limit: Option<Duration>,
     pub started_at: Option<Instant>,
     pub workers: usize,
-    pub uncapped: bool,
     /// How many of the regions that a list found possible go into the output, spread over the run of the list.
     /// None unless a test run asks for them.
     pub regions: usize,
@@ -843,22 +748,6 @@ pub fn compute_scenarios(
         targets.push(ClinchTarget::TopSeed);
     }
 
-    // Statuses that are not handed in are part of this run: they use its time, and a fault in them is its fault.
-    let mut status_faults: Vec<String> = Vec::new();
-    let statuses = match &opts.statuses {
-        Some(st) => st.clone(),
-        None => {
-            let mut clinch_opts = ClinchOptions::default();
-            if let Some(limit) = opts.total_time_limit {
-                let left = limit.saturating_sub(started.elapsed());
-                clinch_opts.total_time_limit = Some(clinch_opts.total_time_limit.map_or(left, |own| own.min(left)));
-            }
-            let clinch = compute_clinch(input, &clinch_opts)?;
-            status_faults = clinch.faults;
-            clinch.statuses
-        }
-    };
-
     let earlier_res = opts.earlier.as_ref().map(|ear| {
         earlier_ways(
             ear,
@@ -871,26 +760,16 @@ pub fn compute_scenarios(
         )
     });
 
-    let is_open = |team_id: &str, target: ClinchTarget| -> bool {
-        statuses
-            .iter()
-            .find(|s| s.team == team_id && s.target == target)
-            .map(|s| s.status == ClinchState::Alive)
-            .unwrap_or(true)
-    };
-
     let only_teams: Option<HashSet<&str>> = opts
         .teams
         .as_ref()
         .map(|ts| ts.iter().map(|s| s.as_str()).collect());
 
-    let deadline = opts.total_time_limit.map(|d| {
-        if !opts.uncapped && d >= Duration::from_secs(10) {
-            started + d - Duration::from_millis(1_000)
-        } else {
-            started + d
-        }
-    });
+    // The run's stop, where it has one: one time for everything the run does, the statuses it works out itself
+    // and its lists. Nothing is kept back before it. What is left to do at the stop is to write: every list that
+    // is not complete writes the ways it holds. (A list that is complete by then merges its ways without a limit,
+    // so the time a run is given is where its work stops, not a promise of when it ends.)
+    let deadline = opts.total_time_limit.map(|d| started + d);
 
     let active_teams: Vec<usize> = if week_games.is_empty() {
         Vec::new()
@@ -903,93 +782,41 @@ pub fn compute_scenarios(
             .collect()
     };
 
-    struct TeamWork {
-        team: usize,
-        clinch_targets: Vec<ClinchTarget>,
-        clinch_scenarios: Vec<Scenario>,
-        top_clinch: Proven,
-        div_clinch: Proven,
-        elim_non_top: Vec<ClinchTarget>,
-        elim_non_top_scenarios: Vec<Scenario>,
-        playoffs_elim: Proven,
-        div_elim: Proven,
-        open_top_elim: bool,
-        top_elim_scenario: Option<Scenario>,
+    /// One list of a team: a claim, and whether the list is of the ways to clinch it or to lose it.
+    struct ListJob {
+        target: ClinchTarget,
+        outcome: ScenarioOutcome,
+        /// The lists this one starts from, by their place among the lists of the team.
+        lenders: Vec<usize>,
     }
 
-    let mut team_works: Vec<TeamWork> = active_teams
-        .iter()
-        .map(|&team| {
-            let tid = &idx.team_ids[team];
-            let clinch_targets: Vec<ClinchTarget> = [
-                ClinchTarget::TopSeed,
-                ClinchTarget::Division,
-                ClinchTarget::Playoffs,
-            ]
-            .into_iter()
-            .filter(|t| targets.contains(t) && is_open(tid, *t))
-            .collect();
-            let elim_non_top: Vec<ClinchTarget> =
-                [ClinchTarget::Playoffs, ClinchTarget::Division]
-                    .into_iter()
-                    .filter(|t| targets.contains(t) && is_open(tid, *t))
-                    .collect();
-            let open_top_elim =
-                targets.contains(&ClinchTarget::TopSeed) && is_open(tid, ClinchTarget::TopSeed);
-            TeamWork {
-                team,
-                clinch_targets,
-                clinch_scenarios: Vec::new(),
-                top_clinch: Proven::default(),
-                div_clinch: Proven::default(),
-                elim_non_top,
-                elim_non_top_scenarios: Vec::new(),
-                playoffs_elim: Proven::default(),
-                div_elim: Proven::default(),
-                open_top_elim,
-                top_elim_scenario: None,
-            }
-        })
-        .collect();
+    // A list for a weaker claim starts from the ways of the lists for the stronger claims of the same team: what
+    // clinches the top seed clinches the division, and what clinches the division clinches a playoff place; what
+    // rules a team out of the playoffs rules it out of its division, and what rules it out of its division rules it
+    // out of the top seed. So each list here lends to the lists after it that have its outcome. This is also the
+    // order in which a team's lists are written.
+    const ORDER: [(ClinchTarget, ScenarioOutcome); 6] = [
+        (ClinchTarget::TopSeed, ScenarioOutcome::Clinch),
+        (ClinchTarget::Division, ScenarioOutcome::Clinch),
+        (ClinchTarget::Playoffs, ScenarioOutcome::Clinch),
+        (ClinchTarget::Playoffs, ScenarioOutcome::Eliminate),
+        (ClinchTarget::Division, ScenarioOutcome::Eliminate),
+        (ClinchTarget::TopSeed, ScenarioOutcome::Eliminate),
+    ];
+    /// The tasks a team can have: its statuses, where the run works them out, and its lists.
+    const TASKS_OF_A_TEAM: usize = 1 + ORDER.len();
 
     // The ways a list starts from out of an earlier run, with those of them that do not rest on the solver.
     let carried_for = |key: &(String, ClinchTarget, ScenarioOutcome)| -> Proven {
         let of = |map: &std::collections::HashMap<(String, ClinchTarget, ScenarioOutcome), Vec<Cube>>| map.get(key).cloned().unwrap_or_default();
         earlier_res.as_ref().map_or_else(Proven::default, |er| Proven { ways: of(&er.ways), by_search: of(&er.by_search) })
     };
-    let pool = if opts.workers > 1 && team_works.len() > 1 {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(opts.workers)
-            .build()
-            .ok()
-    } else {
-        None
-    };
-
-    let run_par = |works: &mut [TeamWork], f: &(dyn Fn(&mut TeamWork) + Sync)| {
-        if let Some(ref p) = pool {
-            p.install(|| {
-                works.par_iter_mut().with_max_len(1).for_each(f);
-            });
-        } else {
-            works.iter_mut().for_each(f);
-        }
-    };
-
-    let fast_cap = Duration::from_millis(1_500);
-    let use_two_pass = !opts.uncapped
-        && team_works.len() > 1
-        && opts.question_time_limit.is_none_or(|d| d > fast_cap);
-    let first_q_limit = if use_two_pass {
-        Some(fast_cap)
-    } else {
-        opts.question_time_limit
-    };
 
     let merge_inherited = |a: &Proven, b: &Proven| -> Proven {
         let merge = |a: &[Cube], b: &[Cube]| -> Vec<Cube> {
             let mut out: Vec<Cube> = a.to_vec();
             for c in b {
+                turns::breathe();
                 if !out.iter().any(|x| covers(x, c)) {
                     out.push(c.clone());
                 }
@@ -999,176 +826,168 @@ pub fn compute_scenarios(
         Proven { ways: merge(&a.ways, &b.ways), by_search: merge(&a.by_search, &b.by_search) }
     };
 
-    // Phase 1: Clinch lists across all teams (`TopSeed => Division => Playoffs`).
-    let run_clinch_team = |tw: &mut TeamWork, q_lim: Option<Duration>, retry_only: bool| {
-        let last_pass = retry_only || !use_two_pass;
-        let team = tw.team;
-        let team_id = &idx.team_ids[team];
-        for (pos, &target) in tw.clinch_targets.iter().enumerate() {
-            if retry_only && (tw.clinch_scenarios[pos].complete || tw.clinch_scenarios[pos].fault.is_some()) {
-                continue;
-            }
-            let borrowed = match target {
-                ClinchTarget::TopSeed => Proven::default(),
-                ClinchTarget::Division => tw.top_clinch.clone(),
-                ClinchTarget::Playoffs => merge_inherited(&tw.top_clinch, &tw.div_clinch),
-            };
-            let carried = carried_for(&(team_id.clone(), target, ScenarioOutcome::Clinch));
-            let sc = solve_scenario_list(
-                &idx,
-                &baseline,
-                rules,
-                team,
-                target,
-                ScenarioOutcome::Clinch,
-                &week_games,
-                &borrowed,
-                &carried,
-                q_lim,
-                deadline,
-                opts.regions,
-            );
-            // A list lends its ways only once it is final: complete, or not to be tried again. A list that is tried
-            // again can end in a fault, and what it lent before would stay in the lists that finished with it.
-            let lends = sc.scenario.fault.is_none() && (sc.scenario.complete || last_pass);
-            let lent = if lends { sc.kept } else { Proven::default() };
-            match target {
-                ClinchTarget::TopSeed => tw.top_clinch = lent,
-                ClinchTarget::Division => tw.div_clinch = lent,
-                ClinchTarget::Playoffs => {}
-            }
-            if retry_only {
-                tw.clinch_scenarios[pos] = sc.scenario;
-            } else {
-                tw.clinch_scenarios.push(sc.scenario);
-            }
-        }
-    };
-
-    // Phase 2: Eliminate (`Playoffs => Division => TopSeed` ONLY — never reverse!).
-    let run_elim_non_top = |tw: &mut TeamWork, q_lim: Option<Duration>, retry_only: bool| {
-        let last_pass = retry_only || !use_two_pass;
-        let team = tw.team;
-        let team_id = &idx.team_ids[team];
-        for (pos, &target) in tw.elim_non_top.iter().enumerate() {
-            if retry_only && (tw.elim_non_top_scenarios[pos].complete || tw.elim_non_top_scenarios[pos].fault.is_some()) {
-                continue;
-            }
-            let borrowed = match target {
-                ClinchTarget::Playoffs => Proven::default(),
-                ClinchTarget::Division => tw.playoffs_elim.clone(),
-                ClinchTarget::TopSeed => unreachable!(),
-            };
-            let carried = carried_for(&(team_id.clone(), target, ScenarioOutcome::Eliminate));
-            let sc = solve_scenario_list(
-                &idx,
-                &baseline,
-                rules,
-                team,
-                target,
-                ScenarioOutcome::Eliminate,
-                &week_games,
-                &borrowed,
-                &carried,
-                q_lim,
-                deadline,
-                opts.regions,
-            );
-            // A list lends its ways only once it is final: complete, or not to be tried again. A list that is tried
-            // again can end in a fault, and what it lent before would stay in the lists that finished with it.
-            let lends = sc.scenario.fault.is_none() && (sc.scenario.complete || last_pass);
-            let lent = if lends { sc.kept } else { Proven::default() };
-            match target {
-                ClinchTarget::Playoffs => tw.playoffs_elim = lent,
-                ClinchTarget::Division => tw.div_elim = lent,
-                ClinchTarget::TopSeed => unreachable!(),
-            }
-            if retry_only {
-                tw.elim_non_top_scenarios[pos] = sc.scenario;
-            } else {
-                tw.elim_non_top_scenarios.push(sc.scenario);
-            }
-        }
-    };
-
-    let run_top_elim = |tw: &mut TeamWork, q_lim: Option<Duration>| {
-        if !tw.open_top_elim {
-            return;
-        }
-        if tw.top_elim_scenario.as_ref().is_some_and(|s| s.complete || s.fault.is_some()) {
-            return;
-        }
-        let team = tw.team;
-        let team_id = &idx.team_ids[team];
-        let borrowed = merge_inherited(&tw.playoffs_elim, &tw.div_elim);
-        let carried = carried_for(&(team_id.clone(), ClinchTarget::TopSeed, ScenarioOutcome::Eliminate));
-        let sc = solve_scenario_list(
-            &idx,
-            &baseline,
-            rules,
-            team,
-            ClinchTarget::TopSeed,
-            ScenarioOutcome::Eliminate,
-            &week_games,
-            &borrowed,
-            &carried,
-            q_lim,
-            deadline,
-            opts.regions,
-        );
-        tw.top_elim_scenario = Some(sc.scenario);
-    };
-
-    // Pass 1 (`3s` fast pass across all 3 phases upfront so quick `Eliminate` / `TopSeed` lists never starve!).
-    run_par(&mut team_works, &|tw| run_clinch_team(tw, first_q_limit, false));
-    if deadline.is_none_or(|dl| Instant::now() < dl) {
-        run_par(&mut team_works, &|tw| run_elim_non_top(tw, first_q_limit, false));
-    } else {
-        for tw in &mut team_works {
-            run_elim_non_top(tw, Some(Duration::ZERO), false);
-        }
+    /// What a list has for the lists that start from its ways.
+    enum Lends {
+        /// Not known yet: the list has not ended, and it is not a long one so far.
+        Open,
+        /// Nothing: the list became a long one before it ended, or it ended in a fault.
+        Nothing,
+        /// The ways the list held when it ended.
+        Ways(Arc<Proven>),
     }
-    if deadline.is_none_or(|dl| Instant::now() < dl) {
-        run_par(&mut team_works, &|tw| run_top_elim(tw, first_q_limit));
-    } else {
-        for tw in &mut team_works {
-            run_top_elim(tw, Some(Duration::ZERO));
+
+    /// What the lists of one team lend each other.
+    struct Board {
+        lends: Mutex<Vec<Lends>>,
+        changed: Condvar,
+    }
+
+    impl Board {
+        /// Says what the list at `at` lends. What was said first stands.
+        fn post(&self, at: usize, what: Lends) {
+            let mut lends = self.lends.lock().unwrap_or_else(PoisonError::into_inner);
+            if matches!(lends[at], Lends::Open) {
+                lends[at] = what;
+                self.changed.notify_all();
+            }
         }
     }
 
-    // Pass 2 (deep pass on remaining incomplete lists, `Clinch -> Playoffs/Div Eliminate -> TopSeed Eliminate`).
-    if use_two_pass {
-        if deadline.is_none_or(|dl| Instant::now() < dl) {
-            run_par(&mut team_works, &|tw| {
-                if tw.clinch_scenarios.iter().any(|s| !s.complete) {
-                    run_clinch_team(tw, opts.question_time_limit, true);
-                }
-            });
-        }
-        if deadline.is_none_or(|dl| Instant::now() < dl) {
-            run_par(&mut team_works, &|tw| {
-                if tw.elim_non_top_scenarios.iter().any(|s| !s.complete) {
-                    run_elim_non_top(tw, opts.question_time_limit, true);
-                }
-            });
-        }
-        if deadline.is_none_or(|dl| Instant::now() < dl) {
-            run_par(&mut team_works, &|tw| {
-                if tw.open_top_elim && tw.top_elim_scenario.as_ref().is_some_and(|s| !s.complete) {
-                    run_top_elim(tw, opts.question_time_limit);
-                }
-            });
+    /// Says that a list lends nothing when its thread ends without a word, as it does when it panics: the lists
+    /// that wait for it are not to wait for ever.
+    struct NothingUnlessSaid<'b>(&'b Board, usize);
+
+    impl Drop for NothingUnlessSaid<'_> {
+        fn drop(&mut self) {
+            self.0.post(self.1, Lends::Nothing);
         }
     }
+
+    /// What the run has of one team: its lists, and the faults in its statuses where the run worked those out.
+    struct TeamLists {
+        lists: Vec<Scenario>,
+        status_faults: Vec<String>,
+    }
+
+    // The run goes team by team, every team at once. A team's statuses come first: those that were handed in, or,
+    // where none were, the team's own, worked out here as a task of the run. They say which of its lists there are.
+    // So a team whose statuses are hard holds back its own lists and no other team's.
+    //
+    // Every list is then a task of its own and takes its turns at the workers (`turns`). There are no passes and
+    // no limit for one list: a list works until it is complete or the run is stopped.
+    //
+    // A list waits, before it starts, for each list it borrows from: until that list has ended, or has become a
+    // long one (`turns::tell_when_long`), whichever comes first. It takes the ways of the lists that ended without
+    // having become long. Whether a list is long is a count of that list's own work, so what a list starts from is
+    // the same in every run, whatever the number of workers and the load of the machine; and with that so is
+    // everything a list does until it is complete. Waiting without that limit would keep a quick list behind a
+    // slow one of its team; not waiting at all would make what a list starts from a matter of timing.
+    //
+    // The wait has no eye on the run's stop. A list that the stop finds waiting is written with what it was given,
+    // and what it is given from a lender that was stopped too is there only once that lender has written. It holds
+    // no worker while it waits, and the lender it waits for is one the run waits for anyway.
+    let workers = Workers::new(opts.workers, active_teams.len() * TASKS_OF_A_TEAM);
+    let handed_in = opts.statuses.as_deref();
+    let per_team: Vec<TeamLists> = thread::scope(|scope| {
+        let threads: Vec<_> = active_teams
+            .iter()
+            .enumerate()
+            .map(|(place, &team)| {
+                let (workers, idx, baseline, week_games, targets) = (&workers, &idx, &baseline, &week_games, &targets);
+                let (carried_for, merge_inherited) = (&carried_for, &merge_inherited);
+                scope.spawn(move || {
+                    let team_id = &idx.team_ids[team];
+                    let first_task = place * TASKS_OF_A_TEAM;
+                    // Statuses that are not handed in are part of this run: they use its time and its workers, and
+                    // a fault in them is its fault.
+                    let own = match handed_in {
+                        Some(_) => None,
+                        None => Some(workers.run(first_task, || team_statuses(idx, baseline, rules, targets, team, false, deadline))),
+                    };
+                    let statuses: &[ClinchStatus] = match (&own, handed_in) {
+                        (Some(own), _) => &own.statuses,
+                        (None, handed_in) => handed_in.unwrap_or_default(),
+                    };
+                    // A list is there for a claim that is still open. A claim without a status counts as open.
+                    let is_open = |target: ClinchTarget| {
+                        targets.contains(&target)
+                            && statuses.iter().find(|s| &s.team == team_id && s.target == target).is_none_or(|s| s.status == ClinchState::Alive)
+                    };
+                    let mut jobs: Vec<ListJob> = Vec::new();
+                    for (target, outcome) in ORDER {
+                        if is_open(target) {
+                            let lenders = (0..jobs.len()).filter(|&lender| jobs[lender].outcome == outcome).collect();
+                            jobs.push(ListJob { target, outcome, lenders });
+                        }
+                    }
+
+                    let board = Arc::new(Board { lends: Mutex::new(jobs.iter().map(|_| Lends::Open).collect()), changed: Condvar::new() });
+                    let lists: Vec<Scenario> = thread::scope(|scope| {
+                        let threads: Vec<_> = jobs
+                            .iter()
+                            .enumerate()
+                            .map(|(at, job)| {
+                                let board = &board;
+                                scope.spawn(move || {
+                                    let _unless_said = NothingUnlessSaid(board, at);
+                                    // What the lenders that ended lend is taken as it stands on the board. It is
+                                    // put together where the list has a worker.
+                                    let lent: Vec<Arc<Proven>> = {
+                                        let mut lends = board.lends.lock().unwrap_or_else(PoisonError::into_inner);
+                                        while job.lenders.iter().any(|&lender| matches!(lends[lender], Lends::Open)) {
+                                            lends = board.changed.wait(lends).unwrap_or_else(PoisonError::into_inner);
+                                        }
+                                        job.lenders
+                                            .iter()
+                                            .filter_map(|&lender| match &lends[lender] {
+                                                Lends::Ways(ways) => Some(Arc::clone(ways)),
+                                                _ => None,
+                                            })
+                                            .collect()
+                                    };
+                                    let solved = workers.run(first_task + 1 + at, || {
+                                        // From here the work of the list is counted, and the lists that wait for
+                                        // its ways hear when it has become a long one.
+                                        let heard_on = Arc::clone(board);
+                                        turns::tell_when_long(Box::new(move || heard_on.post(at, Lends::Nothing)));
+                                        let borrowed = lent.iter().fold(Proven::default(), |all, ways| merge_inherited(&all, ways));
+                                        let carried = carried_for(&(team_id.clone(), job.target, job.outcome));
+                                        solve_scenario_list(
+                                            idx,
+                                            baseline,
+                                            rules,
+                                            team,
+                                            job.target,
+                                            job.outcome,
+                                            week_games,
+                                            &borrowed,
+                                            &carried,
+                                            deadline,
+                                            opts.regions,
+                                        )
+                                    });
+                                    // A list that ended in a fault lends nothing: one of its answers is wrong, and
+                                    // its ways are not written either.
+                                    board.post(at, if solved.scenario.fault.is_none() { Lends::Ways(Arc::new(solved.kept)) } else { Lends::Nothing });
+                                    solved.scenario
+                                })
+                            })
+                            .collect();
+                        threads.into_iter().map(|thread| thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
+                    });
+                    TeamLists { lists, status_faults: own.map_or_else(Vec::new, |own| own.faults) }
+                })
+            })
+            .collect();
+        threads.into_iter().map(|thread| thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
+    });
 
     let mut scenarios_out = Vec::new();
-    let mut faults: Vec<String> = status_faults.into_iter().map(|fault| format!("status of {fault}")).collect();
-    for tw in team_works {
-        for list in tw.clinch_scenarios.into_iter().chain(tw.elim_non_top_scenarios).chain(tw.top_elim_scenario) {
-            match &list.fault {
-                Some(why) => faults.push(format!("{} {:?} {:?}: {why}", list.team, list.target, list.outcome)),
-                None => scenarios_out.push(list),
-            }
+    let mut faults: Vec<String> = per_team.iter().flat_map(|team| &team.status_faults).map(|fault| format!("status of {fault}")).collect();
+    for list in per_team.into_iter().flat_map(|team| team.lists) {
+        match &list.fault {
+            Some(why) => faults.push(format!("{} {:?} {:?}: {why}", list.team, list.target, list.outcome)),
+            None => scenarios_out.push(list),
         }
     }
 
@@ -1256,7 +1075,6 @@ fn solve_scenario_list(
     week_games: &[usize],
     borrowed: &Proven,
     carried: &Proven,
-    question_limit: Option<Duration>,
     run_deadline: Option<Instant>,
     regions_wanted: usize,
 ) -> ListSolveResult {
@@ -1268,26 +1086,10 @@ fn solve_scenario_list(
         .iter()
         .position(|&g| idx.home[g] == team || idx.away[g] == team);
 
-    // Reserve a confirmation + prime-implicant window before `run_deadline` so verification
-    // never starves at `total_ms` and `total_ms` stays a strict hard ceiling!
-    let explore_run_cap = run_deadline.map(|rd| {
-        let rem = rd.saturating_duration_since(started);
-        if rem >= Duration::from_secs(25) {
-            rd - Duration::from_secs(10)
-        } else if rem >= Duration::from_secs(6) {
-            rd - (rem / 5)
-        } else {
-            rd
-        }
-    });
-    let own_limit = question_limit.map(|d| started + d);
-    let mut list_deadline = earliest(own_limit, explore_run_cap);
-    let mut clock = ListClock {
-        own_limit,
-        questions_cap: explore_run_cap,
-        proofs_stop: earliest(list_deadline.map(|dl| dl + SECOND_PROOF_TIME), run_deadline),
-        in_proofs: Duration::ZERO,
-    };
+    // The list has no clock of its own. It is stopped where the run is: its questions, its second proofs and what
+    // it does between them look at that one time. A list that is stopped writes the ways it holds, which takes no
+    // time to speak of; a list that is complete merges them first, however long that takes.
+    let list_deadline = run_deadline;
 
     let earlier_ways_opt = if earlier_carried.is_empty() {
         None
@@ -1450,7 +1252,6 @@ fn solve_scenario_list(
             .and_then(|way| {
                 let by_solver = prove_to_keep(
                     &mut asker,
-                    &mut clock,
                     &way,
                     &mut search_proven,
                     &kept_by_search,
@@ -1460,7 +1261,6 @@ fn solve_scenario_list(
                 )?;
                 Ok((way, by_solver))
             });
-            list_deadline = clock.questions_stop();
             match widened {
                 Ok((way, by_solver)) => (way, !by_solver),
                 Err(Stop::Stopped) => {
@@ -2017,7 +1817,6 @@ fn solve_scenario_list(
                             }
                             let proven = prove_to_keep(
                                 &mut asker,
-                                &mut clock,
                                 &prime,
                                 &mut search_proven,
                                 &kept_by_search,
@@ -2025,7 +1824,6 @@ fn solve_scenario_list(
                                 &seen_sat_points,
                                 &possible_regions.ways,
                             );
-                            list_deadline = clock.questions_stop();
                             match proven {
                                 Ok(true) => {}
                                 Ok(false) => kept_by_search.push(prime.clone()),
@@ -2346,7 +2144,6 @@ fn solve_scenario_list(
                 };
                 let proven = prove_to_keep(
                     &mut asker,
-                    &mut clock,
                     &prime,
                     &mut search_proven,
                     &kept_by_search,
@@ -2354,7 +2151,6 @@ fn solve_scenario_list(
                     &seen_sat_points,
                     &possible_regions.ways,
                 );
-                list_deadline = clock.questions_stop();
                 match proven {
                     Ok(true) => {}
                     Ok(false) => kept_by_search.push(prime.clone()),
@@ -2422,6 +2218,10 @@ fn solve_scenario_list(
     }
     }
 
+    // The questions are over. The merge and the check of what is written can take long as well, so a list that has
+    // become long says so before them, and the lists that wait for its ways do not wait through them.
+    turns::say_if_long();
+
     // Every kept way was proven as it stands when it was kept, so only proven ways are written, merged or not.
     let written = if fault.is_some() {
         Written::default()
@@ -2465,7 +2265,7 @@ fn solve_scenario_list(
             complete,
             cegar_cuts: asker.corrections(),
             cubes: cubes_examined,
-            runtime_ms: started.elapsed().as_millis() as u64,
+            runtime_ms: turns::held().unwrap_or_else(|| started.elapsed()).as_millis() as u64,
             earlier_ways: earlier_ways_opt,
             by_solver: written.ways_by_solver.contains(&true),
             alternatives: written.alternatives,
@@ -2540,6 +2340,7 @@ fn write_list(
         .map_err(|why| format!("the ways as they were written are not the ways the list holds: {why}"))?;
 
     let proven_by_search: Vec<&[u8]> = by_search.iter().map(Vec::as_slice).collect();
+    // Asked of every written and every kept way; the worker can go to another task inside (`inside_union`).
     let rests_on_solver = |way: &Cube| !inside_union(way, &proven_by_search);
     let mut ways_by_solver: Vec<bool> = read_back.iter().map(rests_on_solver).collect();
     let by_solver = ways_by_solver.contains(&true);
@@ -3342,39 +3143,6 @@ fn note_impossible(
     Ok(())
 }
 
-/// The time the second proofs of one list may take in all beyond the list's own limit.
-const SECOND_PROOF_TIME: Duration = Duration::from_secs(60);
-
-/// The stop times of one list, for as long as a list has clock limits. A second proof may run until a minute past the
-/// list's own limit, as it could when the second proofs came after the questions. The questions stop at the list's
-/// limit plus the time the second proofs have taken, of which at most a minute counts: what the proofs take beyond
-/// a minute comes out of the time for questions. So the list ends where it ended before, and the questions and the
-/// proofs share the time before that.
-struct ListClock {
-    /// Where the questions stop while no second proof has taken any time.
-    own_limit: Option<Instant>,
-    /// Where the questions stop at the latest: the run's stop, less the time kept for the merge.
-    questions_cap: Option<Instant>,
-    /// Where a second proof stops.
-    proofs_stop: Option<Instant>,
-    /// The time the second proofs have taken so far.
-    in_proofs: Duration,
-}
-
-impl ListClock {
-    fn questions_stop(&self) -> Option<Instant> {
-        earliest(self.own_limit.map(|at| at + self.in_proofs.min(SECOND_PROOF_TIME)), self.questions_cap)
-    }
-}
-
-fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
-    match (a, b) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, None) => a,
-        (None, b) => b,
-    }
-}
-
 /// Proves a way as it stands, which a list does before it keeps the way. The way can be wider than any question that
 /// was answered: the solver may prove more than it was asked, and the widening takes a step without a question where
 /// ways already known cover the wider way. A way inside one that a search proved is proven by search: one that a
@@ -3391,7 +3159,6 @@ fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
 /// others.
 fn prove_to_keep(
     asker: &mut Asker<'_>,
-    clock: &mut ListClock,
     way: &Cube,
     search_proven: &mut Vec<Cube>,
     by_search: &[Cube],
@@ -3411,12 +3178,7 @@ fn prove_to_keep(
     if proven[0].iter().chain(proven[1]).any(|proven| covers(proven, way)) {
         return Ok(true);
     }
-    asker.set_stop_at(clock.proofs_stop);
-    let began = Instant::now();
-    let proof = asker.second_proof(way);
-    clock.in_proofs += began.elapsed();
-    asker.set_stop_at(clock.questions_stop());
-    match proof? {
+    match asker.second_proof(way)? {
         Proof::Search => {
             record_known_unsat(search_proven, way);
             Ok(false)
@@ -5263,7 +5025,7 @@ mod tests {
         let by_search = Proven { ways: vec![every_result.clone()], by_search: vec![every_result.clone()] };
         let list = |borrowed: &Proven| {
             let target = ClinchTarget::Division;
-            solve_scenario_list(&idx, &baseline, rules, 0, target, ScenarioOutcome::Eliminate, &week_games, borrowed, &by_solver, None, None, 0)
+            solve_scenario_list(&idx, &baseline, rules, 0, target, ScenarioOutcome::Eliminate, &week_games, borrowed, &by_solver, None, 0)
         };
 
         let alone = list(&Proven::default());
@@ -5291,7 +5053,6 @@ mod tests {
         assert!(w > 0);
         let (team, target) = (0, ClinchTarget::Playoffs);
         let mut asker = Asker::new(&idx, &baseline, rules, team, target, true, Mode::Plain, &week_games, AskOptions::default());
-        let mut clock = ListClock { own_limit: None, questions_cap: None, proofs_stop: None, in_proofs: Duration::ZERO };
 
         // One condition, a way that covers it, and one combination of results inside both.
         let every_result: Cube = vec![MASK_ANY; w];
@@ -5303,13 +5064,13 @@ mod tests {
         // A way inside a kept way is proven as that way is: by search, or resting on the solver. Not when the list
         // found a combination inside it possible.
         let kept = vec![every_result.clone()];
-        let proven = prove_to_keep(&mut asker, &mut clock, &way, &mut search_proven, &kept, [&kept, &[]], &[], &[]);
+        let proven = prove_to_keep(&mut asker, &way, &mut search_proven, &kept, [&kept, &[]], &[], &[]);
         assert!(matches!(proven, Ok(false)), "{proven:?}");
-        let proven = prove_to_keep(&mut asker, &mut clock, &way, &mut search_proven, &[], [&kept, &[]], &[], &[]);
+        let proven = prove_to_keep(&mut asker, &way, &mut search_proven, &[], [&kept, &[]], &[], &[]);
         assert!(matches!(proven, Ok(true)), "{proven:?}");
-        let proven = prove_to_keep(&mut asker, &mut clock, &way, &mut search_proven, &[], [&[], &kept], &[], &[]);
+        let proven = prove_to_keep(&mut asker, &way, &mut search_proven, &[], [&[], &kept], &[], &[]);
         assert!(matches!(proven, Ok(true)), "{proven:?}");
-        let proven = prove_to_keep(&mut asker, &mut clock, &way, &mut search_proven, &kept, [&kept, &[]], &found_possible, &[]);
+        let proven = prove_to_keep(&mut asker, &way, &mut search_proven, &kept, [&kept, &[]], &found_possible, &[]);
         assert!(matches!(proven, Err(Stop::Fault(_))), "{proven:?}");
 
         // The widening takes a step on a way already known; not when that way holds such a combination.
@@ -5362,9 +5123,9 @@ mod tests {
         let held_with = vec![Outcome::HomeWin; idx.game_ids.len()];
         let mut regions = Regions { ways: Vec::new(), later: Some(Vec::new()) };
         assert!(note_region(&mut regions, &region, &held_with, &[], &[], &asker).is_ok());
-        let proven = prove_to_keep(&mut asker, &mut clock, &way, &mut search_proven, &kept, [&kept, &[]], &[], &regions.ways);
+        let proven = prove_to_keep(&mut asker, &way, &mut search_proven, &kept, [&kept, &[]], &[], &regions.ways);
         assert!(matches!(proven, Err(Stop::Fault(_))), "{proven:?}");
-        let proven = prove_to_keep(&mut asker, &mut clock, &apart, &mut search_proven, &kept, [&kept, &[]], &[], &regions.ways);
+        let proven = prove_to_keep(&mut asker, &apart, &mut search_proven, &kept, [&kept, &[]], &[], &regions.ways);
         assert!(matches!(proven, Ok(false)), "{proven:?}");
         assert!(note_region(&mut regions, &region, &held_with, std::slice::from_ref(&way), &[], &asker).is_err());
         assert!(note_region(&mut regions, &region, &held_with, &[], std::slice::from_ref(&way), &asker).is_err());

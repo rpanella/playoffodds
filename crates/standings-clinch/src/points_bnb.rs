@@ -208,6 +208,9 @@ pub fn points_branch_and_bound_settled(
 }
 
 const MAX_STACK_GAMES: usize = 640;
+/// What 512 nodes of the bound on points count as, in the steps a task counts of its searches (`turns::steps`). A
+/// node of the bound moves a few counters; a step of the other searches can seed a season.
+const BOUND_STEPS: u64 = 32;
 
 #[inline]
 fn apply_pts_only(
@@ -532,6 +535,9 @@ pub fn points_branch_and_bound_with_status(
             return false;
         }
         *nodes += 1;
+        if (*nodes & 511) == 0 {
+            crate::turns::breathe_after(BOUND_STEPS);
+        }
         if *nodes > node_limit
             || ((*nodes & 511) == 0 && deadline.is_some_and(|dl| Instant::now() >= dl))
         {
@@ -1420,6 +1426,10 @@ fn exact_combinatorial_search_inner(
     }
 
     fn dfs(ctx: &mut Ctx<'_>, state: &mut SeasonState) -> ExactSearchOutcome {
+        // A long search is where a list holds its worker longest, so the worker can go to another task here.
+        if (ctx.nodes & 63) == 0 {
+            crate::turns::breathe_after(64);
+        }
         if ctx.nodes >= ctx.node_limit
             || ctx.nodes >= ctx.attempt_limit
             || ((ctx.nodes & 63) == 0 && ctx.deadline.is_some_and(|dl| Instant::now() >= dl))

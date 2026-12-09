@@ -6,6 +6,8 @@
 
 use std::collections::HashSet;
 
+use crate::turns::breathe;
+
 pub const MASK_HOME: u8 = 1;
 pub const MASK_AWAY: u8 = 2;
 pub const MASK_TIE: u8 = 4;
@@ -61,6 +63,7 @@ pub fn absorb(cubes: &[Cube]) -> Vec<Cube> {
 
     let mut kept: Vec<Cube> = Vec::new();
     for (_, _, c) in ranked {
+        breathe();
         if !kept.iter().any(|x| covers(x, c)) {
             kept.push(c.clone());
         }
@@ -83,6 +86,7 @@ fn by_consensus(cubes: &[Cube]) -> Vec<Cube> {
     let mut queue: Vec<Cube> = cubes.to_vec();
     let mut list: Vec<Cube> = Vec::new();
     while let Some(c) = queue.pop() {
+        breathe();
         if list.iter().any(|x| covers(x, &c)) {
             continue;
         }
@@ -116,6 +120,7 @@ fn intersect(a: &[Cube], b: &[Cube]) -> Vec<Cube> {
     };
 
     for x in a {
+        breathe();
         if b.iter().any(|y| covers(y, x)) {
             push(x.clone());
             continue;
@@ -146,6 +151,7 @@ fn intersect(a: &[Cube], b: &[Cube]) -> Vec<Cube> {
 /// plan. By splitting on one game: the ways for each of its results, and for two or three of its results the ways
 /// common to those of each.
 pub fn prime_implicants(cubes: &[Cube]) -> Vec<Cube> {
+    breathe();
     let clean = absorb(cubes);
     if clean.len() <= 1 {
         return clean;

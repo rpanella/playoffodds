@@ -491,9 +491,6 @@ fn matches_unreduced_brute_force_oracle_across_all_19_random_seasons() {
         let clinch_out = compute_clinch(
             &input,
             &ClinchOptions {
-                first_pass_limit: None,
-                per_search_limit: None,
-                destiny_limit: None,
                 total_time_limit: None,
                 destiny: true,
                 workers: 1,
@@ -674,7 +671,6 @@ fn fmt_ways(
 #[test]
 #[ignore = "asserts run times, trimmed lists and at-least ways of the engine before the question path; the gate checks these weeks"]
 fn solves_2024_week18_and_week17_lar_sov_and_2020_2025_soundness() {
-    use std::time::Duration;
     let root = repo_root();
 
     // 1. 2024 Week 18 official league scenarios
@@ -741,7 +737,6 @@ fn solves_2024_week18_and_week17_lar_sov_and_2020_2025_soundness() {
         &ScenarioOptions {
             statuses: Some(Vec::new()),
             teams: Some(vec!["nfl-lar".to_string()]),
-            question_time_limit: Some(Duration::from_secs(5)),
             ..Default::default()
         },
     )
@@ -792,7 +787,6 @@ fn solves_2024_week18_and_week17_lar_sov_and_2020_2025_soundness() {
                 input: w17_2024.clone(),
                 output: out_lar.clone(),
             }]),
-            question_time_limit: Some(Duration::from_secs(5)),
             ..Default::default()
         },
     )
@@ -876,8 +870,6 @@ fn solves_2024_week18_and_week17_lar_sov_and_2020_2025_soundness() {
             let cl = compute_clinch(
                 &slice,
                 &ClinchOptions {
-                    first_pass_limit: Some(Duration::from_millis(50)),
-                    per_search_limit: Some(Duration::from_millis(50)),
                     destiny: false,
                     ..Default::default()
                 },
@@ -933,7 +925,6 @@ fn bench_2026_week13_snapshot() {
         &snap_input,
         &ScenarioOptions {
             statuses: Some(clinch_2026_w13.statuses.clone()),
-            question_time_limit: Some(std::time::Duration::from_secs(180)),
             total_time_limit: Some(std::time::Duration::from_millis(240_000)),
             workers: 2,
             ..Default::default()
@@ -1097,7 +1088,6 @@ fn bench_2025_nyj_sov_and_d85_cases() {
                 },
             ]),
             teams: Some(vec!["nfl-nyj".to_string()]),
-            question_time_limit: Some(std::time::Duration::from_secs(5)),
             ..Default::default()
         },
     )
@@ -1208,7 +1198,6 @@ fn verifies_gate_clinch_w12_and_6_regression_lists() {
             &ScenarioOptions {
                 statuses: Some(cl.statuses),
                 teams: Some(vec![team_id.to_string()]),
-                question_time_limit: Some(Duration::from_secs(180)),
                 ..Default::default()
             },
         )
@@ -1251,7 +1240,6 @@ fn verifies_gate_clinch_w12_and_6_regression_lists() {
             &inp,
             &ScenarioOptions {
                 statuses: Some(cl.statuses),
-                question_time_limit: Some(Duration::from_secs(120)),
                 total_time_limit: Some(Duration::from_secs(240)),
                 workers: 4,
                 ..Default::default()
@@ -1434,7 +1422,7 @@ fn verifies_round2_5_false_list_regressions_and_2024w17_speed() {
             &ScenarioOptions {
                 statuses: Some(cl_base.statuses),
                 teams: Some(team_group.iter().map(|s| (*s).to_string()).collect()),
-                question_time_limit: Some(q_cap),
+                total_time_limit: Some(q_cap),
                 workers: 2,
                 ..Default::default()
             },
@@ -1510,7 +1498,6 @@ fn verifies_round2_5_false_list_regressions_and_2024w17_speed() {
             &inp17,
             &ScenarioOptions {
                 statuses: Some(cl17.statuses),
-                question_time_limit: Some(Duration::from_secs(180)),
                 total_time_limit: Some(Duration::from_secs(240)),
                 workers: 2,
                 ..Default::default()
@@ -1544,7 +1531,6 @@ fn verifies_round2_5_false_list_regressions_and_2024w17_speed() {
             &inp25w13,
             &ScenarioOptions {
                 statuses: Some(cl25w13.statuses),
-                question_time_limit: Some(Duration::from_secs(180)),
                 total_time_limit: Some(Duration::from_secs(240)),
                 workers: 4,
                 ..Default::default()

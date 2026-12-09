@@ -33,6 +33,7 @@
 //! is an error wherever it stands.
 
 use crate::implicants::{Cube, MASK_ANY, covers, games_set, meets};
+use crate::turns::breathe;
 
 /// The pairs of written ways that (3) looks at in a run: every pair of a list of up to 3,162 ways, and this many
 /// pairs of a larger one.
@@ -45,13 +46,24 @@ pub fn check_written(written: &[Cube], kept: &[Cube], complete: bool, most_pairs
     no_empty_way(kept)?;
     if !complete {
         // Not merged: the kept ways, each once, but for those that lie inside another.
-        if let Some(way) = written.iter().find(|way| !kept.contains(way)) {
+        let is_kept = |way: &&Cube| {
+            breathe();
+            kept.contains(way)
+        };
+        if let Some(way) = written.iter().find(|way| !is_kept(way)) {
             return Err(format!("an incomplete list wrote the way {}, which is none of its kept ways", show(way)));
         }
-        if let Some(way) = kept.iter().find(|way| !written.iter().any(|w| covers(w, way))) {
+        let is_written = |way: &&Cube| {
+            breathe();
+            written.iter().any(|w| covers(w, way))
+        };
+        if let Some(way) = kept.iter().find(|way| !is_written(way)) {
             return Err(format!("an incomplete list did not write its kept way {}", show(way)));
         }
-        let twice = written.iter().enumerate().find(|&(i, way)| written.iter().enumerate().any(|(j, other)| j != i && covers(other, way)));
+        let twice = written.iter().enumerate().find(|&(i, way)| {
+            breathe();
+            written.iter().enumerate().any(|(j, other)| j != i && covers(other, way))
+        });
         return match twice {
             Some((_, way)) => Err(format!("the way {} lies inside another written way, or is written twice", show(way))),
             None => Ok(()),
@@ -59,6 +71,8 @@ pub fn check_written(written: &[Cube], kept: &[Cube], complete: bool, most_pairs
     }
     let all_written: Vec<&[u8]> = written.iter().map(Vec::as_slice).collect();
     let all_kept: Vec<&[u8]> = kept.iter().map(Vec::as_slice).collect();
+    // The loops over a list's ways can be long, so each gives up its worker where another task waits: here inside
+    // `inside_union`, elsewhere by a `breathe` of its own.
     if let Some(way) = kept.iter().find(|way| !inside_union(way, &all_written)) {
         return Err(format!("the kept way {} is not inside the written ways", show(way)));
     }
@@ -80,6 +94,7 @@ pub fn check_full(written: &[Cube], most_pairs: usize) -> Result<(), String> {
     let no_more_than = |count: usize| conditions.partition_point(|&c| c <= count);
 
     for (i, way) in by_conditions.iter().enumerate() {
+        breathe();
         let wide_enough = &by_conditions[..no_more_than(conditions[i])];
         if wide_enough.iter().enumerate().any(|(j, other)| j != i && covers(other, way)) {
             return Err(format!("the way {} lies inside another written way, or is written twice", show(way)));
@@ -126,6 +141,7 @@ pub fn check_full(written: &[Cube], most_pairs: usize) -> Result<(), String> {
     // A pair is looked at each time the wanted pairs, counted up pair by pair, fill the count of all pairs.
     let mut filled = 0u64;
     for i in 0..n {
+        breathe();
         for j in i + 1..n {
             filled += wanted;
             if filled >= pairs {
@@ -185,6 +201,7 @@ pub fn check_proof_records(
     if solver_kept.is_empty() {
         return Err("a list that rests on the solver has no kept way to prove again".to_string());
     }
+    // These loops go over every way of a list as well, and breathe as those of `check_written` do.
     let proven: Vec<&[u8]> = search_kept.iter().map(Vec::as_slice).collect();
     for (way, &flag) in written.iter().zip(flags) {
         if flag == inside_union(way, &proven) {
@@ -208,10 +225,14 @@ pub fn check_proof_records(
     }
     if !complete {
         let with_a_flag: Vec<&Cube> = written.iter().zip(flags).filter(|&(_, &flag)| flag).map(|(way, _)| way).collect();
-        if let Some(kept) = solver_kept.iter().find(|kept| !with_a_flag.contains(kept)) {
+        let breathing = |found: bool| {
+            breathe();
+            found
+        };
+        if let Some(kept) = solver_kept.iter().find(|kept| breathing(!with_a_flag.contains(kept))) {
             return Err(format!("a list that is not complete has the kept way {} to prove again, which is none of its written ways that rest on the solver", show(kept)));
         }
-        if let Some(way) = with_a_flag.iter().find(|way| !solver_kept.contains(way)) {
+        if let Some(way) = with_a_flag.iter().find(|way| breathing(!solver_kept.contains(way))) {
             return Err(format!("a list that is not complete wrote the way {} as resting on the solver, and it is none of the kept ways to prove again", show(way)));
         }
     }
@@ -228,7 +249,11 @@ fn no_empty_way(ways: &[Cube]) -> Result<(), String> {
 /// Whether every combination of results inside `way` lies inside one of `cubes`. One cube that meets the way
 /// covers the part of the way inside it; what is left of the way outside that cube is at most one way for each
 /// game, and each of those is looked at with the cubes that are left.
+///
+/// With thousands of cubes that overlap, one way can take seconds, so the worker can go to another task at each
+/// part of the way that is looked at (`breathe`), and not only between one way and the next.
 pub(crate) fn inside_union(way: &[u8], cubes: &[&[u8]]) -> bool {
+    breathe();
     let meeting: Vec<&[u8]> = cubes.iter().copied().filter(|cube| meets(cube, way)).collect();
     let Some(&first) = meeting.first() else {
         return false;

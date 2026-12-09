@@ -2358,6 +2358,9 @@ impl<'a> HighsCegarBackend<'a> {
         let mut vals = vec![0i32; self.open_games.len()];
         let mut trace: Vec<StepDecision> = Vec::new();
         let turn = loop {
+            // Between two solves of a turn the worker can go to another task: a turn with many rejected candidates
+            // is many solves.
+            crate::turns::breathe();
             let left = allowance - (self.effort - start);
             let seconds = cut_at.map(|at| at.saturating_duration_since(Instant::now()).as_secs_f64());
             if left <= 0.0 || seconds.is_some_and(|s| s <= 0.0) {
@@ -2368,7 +2371,11 @@ impl<'a> HighsCegarBackend<'a> {
             let before = self.model.effort_used;
             let result =
                 self.model.solve(SolveLimits { effort: Some(left), seconds }, presolve, &mut self.sol_buf);
-            self.effort += self.model.effort_used - before + SOLVE_CHARGE;
+            let spent = self.model.effort_used - before + SOLVE_CHARGE;
+            self.effort += spent;
+            // The effort of a solve is work of the list as a task, and is counted before the next solve can wait
+            // for a worker.
+            crate::turns::worked(spent);
             for (col, asked) in pinned {
                 self.model.set_temp_col_bounds(col, asked.0, asked.1);
             }

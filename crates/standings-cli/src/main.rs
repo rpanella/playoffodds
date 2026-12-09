@@ -1,7 +1,7 @@
 //! Native `standings` CLI binary replacing `packages/cli/dist/standings.mjs`:
 //! - `standings [--trace]`
 //! - `clinch [--workers N]`
-//! - `scenarios [--workers N] [--uncapped] [--total-ms MS]`
+//! - `scenarios [--workers N] [--total-ms MS]`
 //! - `reprove`
 //! Supports `--in FILE` and `--out FILE` across all subcommands.
 
@@ -377,7 +377,6 @@ fn run_cli() -> Result<(), CliError> {
         Some("scenarios") => {
             let workers = flag_count(flags, "--workers", 2)? as usize;
             let total_ms = flag_count(flags, "--total-ms", 240_000)?;
-            let uncapped = flags.iter().any(|f| f == "--uncapped");
             // For the gate's region test: so many of the regions each list found possible go into the output.
             let regions = flag_count(flags, "--regions", 0)? as usize;
 
@@ -405,12 +404,6 @@ fn run_cli() -> Result<(), CliError> {
                 None
             };
 
-            let question_limit = if uncapped {
-                None
-            } else {
-                Some(Duration::from_millis(total_ms.min(180_000)))
-            };
-
             let mut out = {
                 let quiet = SilenceCStdoutGuard::new()?;
                 let res = compute_scenarios(
@@ -419,11 +412,9 @@ fn run_cli() -> Result<(), CliError> {
                         statuses: cli_in.clinch_statuses,
                         teams: None,
                         earlier: earlier_opt,
-                        question_time_limit: question_limit,
                         total_time_limit: Some(Duration::from_millis(total_ms)),
                         started_at: Some(cli_started),
                         workers,
-                        uncapped,
                         regions,
                     },
                 )?;

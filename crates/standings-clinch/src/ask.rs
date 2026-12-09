@@ -26,6 +26,7 @@ use crate::highs_cegar::{HighsCegarBackend, ModelOptions, Turn};
 use crate::implicants::{MASK_ANY, MASK_AWAY, MASK_HOME, MASK_TIE};
 use crate::points_bnb::{exact_combinatorial_search, exact_combinatorial_search_game_only, points_branch_and_bound};
 use crate::status_search::{status_first_search, status_first_search_counted, status_first_search_takes};
+use crate::turns::{breathe, worked};
 use crate::witness::WitnessSearch;
 
 /// Which completions count.
@@ -160,7 +161,8 @@ const EXACT_NODES: usize = 2_000;
 // The first round's allowances; each later round has four times the one before.
 const TURN_NODES: usize = 32_000;
 const TURN_EFFORT: f64 = 0.05;
-/// Search nodes that count as much as one unit of solver effort, for `Balance::LessUsedFirst`.
+/// Search nodes that count as much as one unit of solver effort: for `Balance::LessUsedFirst`, and in the work of
+/// the list as a task (`turns::work`), to which the nodes of each of the search's turns are reported.
 const NODES_PER_EFFORT: f64 = 100_000.0;
 /// Rounds after which the allowances are beyond any use, and a question that is still open is a fault.
 const MOST_ROUNDS: u32 = 20;
@@ -339,12 +341,6 @@ impl<'a> Asker<'a> {
         self.options.stop_at
     }
 
-    /// Moves the time at which the run is stopped and a turn in progress is cut.
-    pub fn set_stop_at(&mut self, stop_at: Option<Instant>) {
-        self.options.stop_at = stop_at;
-        self.options.cut_at = stop_at;
-    }
-
     /// The candidates of the solver loop that the seeding code rejected on this list.
     pub fn corrections(&self) -> usize {
         self.model.as_ref().map_or(0, |model| model.total_cuts_added)
@@ -390,6 +386,7 @@ impl<'a> Asker<'a> {
     /// may depend on the answer of a probe; a way that a probe did not settle simply stays as it is.
     pub fn probe(&mut self, way: &[u8], rounds: u32) -> Result<Option<Answer>, Stop> {
         assert_eq!(way.len(), self.week_games.len(), "a way has a result set for each game of the week");
+        breathe();
         self.stopped()?;
         self.stats.questions += 1;
 
@@ -491,6 +488,7 @@ impl<'a> Asker<'a> {
     /// replayed through the seeding code.
     pub fn second_proof_or_counterexample(&mut self, way: &[u8]) -> Result<Result<Proof, Vec<Outcome>>, Stop> {
         assert_eq!(way.len(), self.week_games.len(), "a way has a result set for each game of the week");
+        breathe();
         self.stopped()?;
         let Ok(asked) = self.in_mode(way) else {
             return Ok(Ok(Proof::Search));
@@ -517,6 +515,8 @@ impl<'a> Asker<'a> {
                 status_first_search_takes(self.idx, &self.base, self.team, self.target, &self.week_games, &asked);
             let mut found = None;
             for round in 0..turns {
+                breathe();
+                self.stopped()?;
                 let nodes = TURN_NODES.saturating_mul(4usize.saturating_pow(round));
                 found = self.search_turn(&asked, nodes, &mut status_first)?;
                 if found.is_some() {
@@ -578,9 +578,7 @@ impl<'a> Asker<'a> {
             let Some(mut model) = model else {
                 return Err(Stop::Fault(format!("a model of the second proof could not be built ({})", self.describe(&asked))));
             };
-            let before = model.effort();
             let outcome = self.second_proof_on(&mut model, &asked, turns);
-            self.stats.solver_effort += model.effort() - before;
             if kept {
                 self.second_models[slot] = Some(model);
             }
@@ -609,15 +607,24 @@ impl<'a> Asker<'a> {
         turns: u32,
     ) -> Result<Option<Result<(), Vec<Outcome>>>, Stop> {
         for round in 0..turns {
+            breathe();
+            self.stopped()?;
             let effort = TURN_EFFORT * 4usize.saturating_pow(round) as f64;
-            let mut turn = model.turn(asked, effort, true, self.options.cut_at);
+            // The effort of each turn is counted as soon as the turn is over: it is part of the list's work.
+            let mut one_turn = |asker: &mut Self, presolve: bool| {
+                let before = model.effort();
+                let turn = model.turn(asked, effort, presolve, asker.options.cut_at);
+                asker.stats.solver_effort += model.effort() - before;
+                turn
+            };
+            let mut turn = one_turn(self, true);
             let mut proven_with_presolve = false;
             if let Turn::Impossible(proven) = &turn {
                 if !contains(proven, asked) {
                     return Err(self.proved_another_way(asked));
                 }
                 proven_with_presolve = true;
-                turn = model.turn(asked, effort, false, self.options.cut_at);
+                turn = one_turn(self, false);
             }
             match turn {
                 Turn::Impossible(proven) => {
@@ -835,6 +842,8 @@ impl<'a> Asker<'a> {
         let mut status_first = status_first_search_takes(self.idx, &self.base, self.team, self.target, &self.week_games, way);
 
         for round in 0..rounds.min(MOST_ROUNDS) {
+            breathe();
+            self.stopped()?;
             self.stats.rounds += 1;
             self.stats.most_rounds = self.stats.most_rounds.max(round + 1);
             let grown = 4usize.saturating_pow(round);
@@ -842,8 +851,12 @@ impl<'a> Asker<'a> {
                 Balance::SolverFirst => true,
                 Balance::LessUsedFirst => self.weighted_use(Method::Solver) <= self.weighted_use(Method::Search),
             };
-            for method in if solver_first { [Method::Solver, Method::Search] } else { [Method::Search, Method::Solver] } {
-                self.stopped()?;
+            for (turn, method) in (if solver_first { [Method::Solver, Method::Search] } else { [Method::Search, Method::Solver] }).into_iter().enumerate() {
+                // Between the two turns of a round the worker can go to another task as well.
+                if turn > 0 {
+                    breathe();
+                    self.stopped()?;
+                }
                 let answer = match method {
                     Method::Solver if solver_on => self.solver_turn(way, TURN_EFFORT * grown as f64)?,
                     Method::Search if search_on => self.search_turn(way, TURN_NODES.saturating_mul(grown), &mut status_first)?,
@@ -881,6 +894,7 @@ impl<'a> Asker<'a> {
                 idx, &self.base, rules, team, target, want_make, true, &self.week_games, way, nodes, self.options.cut_at,
             );
             self.stats.search_nodes = self.stats.search_nodes.saturating_add(work.nodes as u64);
+            worked(work.nodes as f64 / NODES_PER_EFFORT);
             if found.is_none() {
                 // A search that was cut says nothing about the way, and nothing about itself either.
                 self.stopped()?;
@@ -896,6 +910,7 @@ impl<'a> Asker<'a> {
             None => {
                 // This search does not say how many nodes it used; its turn counts as the whole allowance.
                 self.stats.search_nodes = self.stats.search_nodes.saturating_add(nodes as u64);
+                worked(nodes as f64 / NODES_PER_EFFORT);
                 let found = exact_combinatorial_search_game_only(
                     idx, &self.base, rules, team, target, want_make, false, &self.week_games, way, nodes, self.options.cut_at,
                 );

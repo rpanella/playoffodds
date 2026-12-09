@@ -39,7 +39,6 @@ fn without_the_solver_the_engine_claims_nothing_false() {
         let season = load_season(&name).unwrap();
         let input = read_input(&input_path(&name).unwrap()).unwrap();
         let options = ScenarioOptions {
-            question_time_limit: Some(Duration::from_secs(60)),
             total_time_limit: Some(Duration::from_secs(60)),
             started_at: Some(Instant::now()),
             workers: 2,

@@ -17,6 +17,14 @@ use standings_gate::regions::{RegionOptions, check_regions};
 use standings_gate::rows::{RowOptions, replay, row_test};
 use standings_gate::{Season, data_dir, data_names, input_path, load_season, mask_of, parse_results, read_input, read_text};
 
+/// The options of a run that is stopped before any of its lists starts: every list is written with what it was
+/// given. The statuses are worked out first, as a run with time has them; a run without time would leave every
+/// status open.
+fn stopped_at_once(input: &StandingsInput, options: ScenarioOptions) -> ScenarioOptions {
+    let statuses = compute_clinch(input, &ClinchOptions::default()).unwrap().statuses;
+    ScenarioOptions { statuses: Some(statuses), total_time_limit: Some(Duration::ZERO), started_at: Some(Instant::now()), ..options }
+}
+
 fn false_lists() -> Vec<Value> {
     let names = data_names("false-lists", ".json");
     assert_eq!(names.len(), 5, "the five false lists of gate round 2");
@@ -200,6 +208,36 @@ fn a_way_against_winning_out_is_impossible() {
     assert_eq!(asker.stats.came_to_turns, 0);
 }
 
+/// The work of a list is counted where it is done (`turns::work`): the effort of each solve of its solver, and what
+/// its searches count. A question that is answered without a search or a solve is no work. The lists that would
+/// start from a list's ways stop waiting for it when that work makes it a long one, so the count has to be there
+/// for the question code that does the work, whichever method it uses.
+#[test]
+fn the_work_of_a_list_is_counted_where_it_is_done() {
+    use standings_clinch::ask::Methods;
+    use standings_clinch::turns;
+    let season = load_season("wildcard-three-clubs-sweep").unwrap();
+    let idx = &season.idx;
+    let way = vec![MASK_ANY; season.week.len()];
+    turns::tell_when_long(Box::new(|| {}));
+    assert_eq!(turns::work(), 0.0);
+
+    // A question against winning out with a tie in the team's own game is answered at once.
+    let team = (0..idx.n).find(|&team| season.week.iter().any(|&g| idx.home[g] == team || idx.away[g] == team)).expect("a club plays this week");
+    let own = season.week.iter().position(|&g| idx.home[g] == team || idx.away[g] == team).unwrap();
+    let mut tied = way.clone();
+    tied[own] = MASK_TIE;
+    let mut asker = Asker::new(idx, &season.baseline, season.rules, team, ClinchTarget::Playoffs, false, Mode::WinsOut, &season.week, AskOptions::default());
+    assert!(matches!(asker.ask(&tied), Ok(Answer::Impossible { .. })));
+    assert_eq!(turns::work(), 0.0);
+
+    // A question put to the solver alone is at least one solve, and each solve is counted as it ends.
+    let options = AskOptions { methods: Methods::SolverOnly, ..AskOptions::default() };
+    let mut asker = Asker::new(idx, &season.baseline, season.rules, team, ClinchTarget::Playoffs, false, Mode::Plain, &season.week, options);
+    assert!(asker.ask(&way).is_ok());
+    assert!(turns::work() > 0.0 && turns::work() >= asker.stats.solver_effort, "{} of {}", turns::work(), asker.stats.solver_effort);
+}
+
 #[test]
 fn the_row_test_flags_a_wrong_row() {
     let opts = RowOptions { samples: 40, seed: 1, learned: false, team: Some("T".to_string()), keep_per_list: 0, wrong_row: true };
@@ -254,8 +292,7 @@ fn an_earlier_output_of_another_method_is_not_carried() {
                 statuses: Some(Vec::new()),
                 teams: Some(vec!["nfl-lac".to_string()]),
                 earlier: Some(vec![serde_json::from_value(earlier).unwrap()]),
-                question_time_limit: Some(Duration::ZERO),
-                total_time_limit: Some(Duration::from_secs(30)),
+                total_time_limit: Some(Duration::ZERO),
                 started_at: Some(Instant::now()),
                 workers: 1,
                 ..ScenarioOptions::default()
@@ -289,7 +326,6 @@ fn the_engine_matches_the_reference_on_two_late_weeks() {
         let scenarios = compute_scenarios(
             &input,
             &ScenarioOptions {
-                question_time_limit: Some(Duration::from_secs(120)),
                 total_time_limit: Some(Duration::from_secs(120)),
                 started_at: Some(Instant::now()),
                 workers: 2,
@@ -323,7 +359,6 @@ fn the_region_test_finds_a_region_that_is_not_possible() {
         &input,
         &ScenarioOptions {
             teams: Some(vec!["nfl-pit".to_string(), "nfl-lac".to_string()]),
-            question_time_limit: Some(Duration::from_secs(120)),
             total_time_limit: Some(Duration::from_secs(120)),
             started_at: Some(Instant::now()),
             workers: 2,
@@ -387,15 +422,7 @@ fn the_region_test_finds_a_region_that_is_not_possible() {
     assert!(check_regions(&season, &output, &RegionOptions { points: 10, seed: 1, team: Some("nfl-pitt".to_string()) }).unwrap_err().contains("no team"));
     let no_time = compute_scenarios(
         &input,
-        &ScenarioOptions {
-            teams: Some(vec!["nfl-pit".to_string()]),
-            question_time_limit: Some(Duration::ZERO),
-            total_time_limit: Some(Duration::from_secs(120)),
-            started_at: Some(Instant::now()),
-            workers: 1,
-            regions: 12,
-            ..ScenarioOptions::default()
-        },
+        &stopped_at_once(&input, ScenarioOptions { teams: Some(vec!["nfl-pit".to_string()]), workers: 1, regions: 12, ..ScenarioOptions::default() }),
     )
     .unwrap();
     let found = check_regions(&season, &serde_json::to_value(&no_time).unwrap(), &opts).unwrap();
@@ -409,7 +436,6 @@ fn the_region_test_finds_a_region_that_is_not_possible() {
     let out = compute_scenarios(
         &input,
         &ScenarioOptions {
-            question_time_limit: Some(Duration::from_secs(120)),
             total_time_limit: Some(Duration::from_secs(120)),
             started_at: Some(Instant::now()),
             workers: 2,
@@ -639,7 +665,6 @@ fn a_second_run_writes_the_same_lists() {
                 &input,
                 &ScenarioOptions {
                     earlier,
-                    question_time_limit: Some(Duration::from_secs(120)),
                     total_time_limit: Some(Duration::from_secs(120)),
                     started_at: Some(Instant::now()),
                     workers,
@@ -814,7 +839,6 @@ fn ways_carried_past_a_played_game_give_the_same_lists() {
             &ScenarioOptions {
                 teams: Some(vec!["nfl-pit".to_string(), "nfl-lac".to_string(), "nfl-no".to_string()]),
                 earlier,
-                question_time_limit: Some(Duration::from_secs(120)),
                 total_time_limit: Some(Duration::from_secs(120)),
                 started_at: Some(Instant::now()),
                 workers: 2,
@@ -883,20 +907,17 @@ fn ways_carried_past_a_played_game_give_the_same_lists() {
 #[test]
 fn a_list_stopped_before_it_starts_keeps_what_it_borrows() {
     let input = read_input(&input_path("2022w17").unwrap()).unwrap();
-    let run = |earlier: Option<Vec<EarlierScenarios>>, question_limit: Duration| {
-        let out = compute_scenarios(
-            &input,
-            &ScenarioOptions {
-                teams: Some(vec!["nfl-car".to_string()]),
-                earlier,
-                question_time_limit: Some(question_limit),
-                total_time_limit: Some(Duration::from_secs(120)),
-                started_at: Some(Instant::now()),
-                workers: 1,
-                ..ScenarioOptions::default()
-            },
-        )
-        .unwrap();
+    let run = |earlier: Option<Vec<EarlierScenarios>>, stopped: bool| {
+        let options = ScenarioOptions {
+            teams: Some(vec!["nfl-car".to_string()]),
+            earlier,
+            total_time_limit: Some(Duration::from_secs(120)),
+            started_at: Some(Instant::now()),
+            workers: 1,
+            ..ScenarioOptions::default()
+        };
+        let options = if stopped { stopped_at_once(&input, options) } else { options };
+        let out = compute_scenarios(&input, &options).unwrap();
         assert!(out.faults.is_empty(), "{:?}", out.faults);
         out
     };
@@ -920,13 +941,13 @@ fn a_list_stopped_before_it_starts_keeps_what_it_borrows() {
     };
 
     // An earlier run that holds the playoff list only.
-    let mut first = run(None, Duration::from_secs(120));
+    let mut first = run(None, false);
     first.scenarios.retain(|l| l.target == ClinchTarget::Playoffs && l.outcome == standings_clinch::ScenarioOutcome::Eliminate);
     let playoffs = ways(&first, ClinchTarget::Playoffs).unwrap();
     assert!(!playoffs.is_empty(), "Carolina can be put out of the playoffs this week");
 
     let earlier = EarlierScenarios { id: Some("playoffs only".to_string()), input: input.clone(), output: first };
-    let stopped = run(Some(vec![earlier]), Duration::ZERO);
+    let stopped = run(Some(vec![earlier]), true);
     assert!(stopped.scenarios.iter().all(|l| !l.complete), "no list had time for a question");
     assert_eq!(ways(&stopped, ClinchTarget::Playoffs).unwrap(), playoffs, "the playoff list keeps the earlier run's ways");
     let division = ways(&stopped, ClinchTarget::Division).expect("Carolina's division title is open");
@@ -946,7 +967,6 @@ fn a_counterexample_inside_a_kept_way_is_a_fault() {
         statuses: Some(Vec::new()),
         teams: Some(vec!["nfl-pit".to_string()]),
         earlier,
-        question_time_limit: Some(Duration::from_secs(60)),
         total_time_limit: Some(Duration::from_secs(120)),
         started_at: Some(Instant::now()),
         workers: 1,
@@ -1071,7 +1091,6 @@ fn how_a_way_was_proven_goes_with_it() {
             &ScenarioOptions {
                 teams: Some(vec!["nfl-ari".to_string(), "nfl-car".to_string()]),
                 earlier,
-                question_time_limit: Some(Duration::from_secs(120)),
                 total_time_limit: Some(Duration::from_secs(240)),
                 started_at: Some(Instant::now()),
                 workers: 2,
@@ -1217,19 +1236,8 @@ fn the_checker_flags_a_list_whose_flags_do_not_fit() {
 fn a_stopped_list_is_carried_as_it_was_written() {
     let input = read_input(&input_path("2021w18").unwrap()).unwrap();
     let run = |earlier: Option<Vec<EarlierScenarios>>| {
-        compute_scenarios(
-            &input,
-            &ScenarioOptions {
-                teams: Some(vec!["nfl-pit".to_string()]),
-                earlier,
-                question_time_limit: Some(Duration::ZERO),
-                total_time_limit: Some(Duration::from_secs(120)),
-                started_at: Some(Instant::now()),
-                workers: 1,
-                ..ScenarioOptions::default()
-            },
-        )
-        .unwrap()
+        let options = ScenarioOptions { teams: Some(vec!["nfl-pit".to_string()]), earlier, workers: 1, ..ScenarioOptions::default() };
+        compute_scenarios(&input, &stopped_at_once(&input, options)).unwrap()
     };
     let is_the_list = |l: &Scenario| l.team == "nfl-pit" && l.target == ClinchTarget::Playoffs && l.outcome == standings_clinch::ScenarioOutcome::Eliminate;
     let empty = run(None);
@@ -1311,7 +1319,6 @@ fn the_carry_takes_the_proof_records_through_a_played_game() {
             &ScenarioOptions {
                 teams: Some(vec!["nfl-pit".to_string()]),
                 earlier,
-                question_time_limit: Some(Duration::from_secs(120)),
                 total_time_limit: Some(Duration::from_secs(120)),
                 started_at: Some(Instant::now()),
                 workers: 1,

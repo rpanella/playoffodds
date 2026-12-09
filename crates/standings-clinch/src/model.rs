@@ -549,6 +549,58 @@ mod tests {
         }
     }
 
+    /// A list works at whichever worker is free when its turn comes, so its model is solved by one helper after
+    /// another. A helper gets the whole model when it first solves it; when the model comes back to it, it gets what
+    /// the model has gained since and the bounds that are no longer as it has them. A model that is dropped is
+    /// dropped by every helper that has it, each with its next solve.
+    #[test]
+    fn a_model_goes_from_helper_to_helper() {
+        assert!(cpsat::solver_available(), "the CP-SAT helper must start (set STANDINGS_PYTHON)");
+        let mut sol = Vec::new();
+        let mut m = IntModel::new();
+        let x = m.add_int_var(0, 5);
+        let y = m.add_int_var(0, 5);
+        let mut sum = MipExpr::var(x, 1);
+        sum.add_term(y, 1);
+        m.add_ge(&sum, 7);
+        assert_eq!(m.solve(SolveLimits::default(), true, &mut sol), SolveResult::Feasible);
+
+        // The thread leaves its worker, and solves next at one whose helper has not seen the model. In between the
+        // model gains a row, and a bound is set for one solve.
+        let first = cpsat::hand_back();
+        assert!(cpsat::still_to_drop(&first).is_some(), "the first solve started a helper");
+        m.add_le(&MipExpr::var(x, 1), 2);
+        m.set_temp_col_bounds(y, 0, 4);
+        assert_eq!(m.solve(SolveLimits::default(), true, &mut sol), SolveResult::Infeasible);
+        let second = cpsat::hand_back();
+
+        // Back at the first helper, which has neither the row nor the bound.
+        cpsat::take_over(first);
+        assert_eq!(m.solve(SolveLimits::default(), true, &mut sol), SolveResult::Infeasible);
+        m.set_temp_col_bounds(y, 0, 5);
+        assert_eq!(m.solve(SolveLimits::default(), true, &mut sol), SolveResult::Feasible);
+        assert_eq!((sol[x as usize], sol[y as usize]), (2, 5));
+        let first = cpsat::hand_back();
+
+        // And at the second again, which has the bound as it was for its last solve.
+        cpsat::take_over(second);
+        assert_eq!(m.solve(SolveLimits::default(), true, &mut sol), SolveResult::Feasible);
+        assert_eq!((sol[x as usize], sol[y as usize]), (2, 5));
+
+        // Both helpers hold the model. Each is told to drop it with its next solve.
+        drop(m);
+        let second = cpsat::hand_back();
+        assert_eq!((cpsat::still_to_drop(&first), cpsat::still_to_drop(&second)), (Some(1), Some(1)));
+        cpsat::take_over(second);
+        let mut other = IntModel::new();
+        let z = other.add_int_var(3, 3);
+        other.add_ge(&MipExpr::var(z, 1), 0);
+        assert_eq!(other.solve(SolveLimits::default(), true, &mut sol), SolveResult::Feasible);
+        assert_eq!(sol, vec![3]);
+        let second = cpsat::hand_back();
+        assert_eq!((cpsat::still_to_drop(&first), cpsat::still_to_drop(&second)), (Some(1), Some(0)));
+    }
+
     #[test]
     fn the_pinned_version_is_the_one_in_the_requirements_file() {
         assert_eq!(include_str!("../requirements.txt").trim(), format!("ortools=={}", cpsat::ORTOOLS_VERSION));

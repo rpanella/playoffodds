@@ -156,6 +156,10 @@ impl<'a> StatusCtx<'a> {
             return true;
         }
         self.nodes += 1;
+        // A long search is where a list holds its worker longest, so the worker can go to another task here.
+        if (self.nodes & 63) == 0 {
+            crate::turns::breathe_after(64);
+        }
         if self.nodes > self.node_limit
             || ((self.nodes & 63) == 0 && self.deadline.is_some_and(|dl| Instant::now() >= dl))
         {
