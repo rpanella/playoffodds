@@ -43,20 +43,21 @@ struct ScenariosCliInput {
     base: StandingsInput,
     #[serde(default)]
     clinch_statuses: Option<Vec<ClinchStatus>>,
+    /// Each earlier run as the text it came in, read for itself (`read_earlier`).
     #[serde(default)]
-    earlier_scenarios: Option<Vec<EarlierSource>>,
+    earlier_scenarios: Option<Vec<Box<serde_json::value::RawValue>>>,
 }
 
 #[derive(Deserialize)]
 struct EarlierSource {
     #[serde(default)]
     id: Option<String>,
+    /// The input and the output are kept as the text they came in and parsed for their own source
+    /// (`load_earlier`), as those in files are: a source that cannot be read is one source that is not used, not
+    /// an input that is refused. The text is kept and not a parsed value, because a parsed value has already lost
+    /// what makes an output unreadable: of a field that is given twice it keeps the last.
     #[serde(default)]
-    input: Option<StandingsInput>,
-    /// Kept as the text it came in and parsed for its own source (`load_earlier`), as an output in a file is: an
-    /// output that cannot be read is one source that is not used, not an input that is refused. The text is kept
-    /// and not a parsed value, because a parsed value has already lost what makes an output unreadable: of a field
-    /// that is given twice it keeps the last.
+    input: Option<Box<serde_json::value::RawValue>>,
     #[serde(default)]
     output: Option<Box<serde_json::value::RawValue>>,
     #[serde(default)]
@@ -327,9 +328,32 @@ fn read_json_file<T: DeserializeOwned>(path: &str) -> Result<T, CliError> {
     serde_json::from_str(&text).map_err(|e| CliError::Input(format!("can't read {path}: {e}")))
 }
 
+/// One of the earlier runs a run is handed, read for itself: its entry, and the input and the output that stand in
+/// it or in the files it names. An entry that cannot be read is an error of that source and of no other, as an
+/// input or an output inside it is: the run reports the source as not used and reads the next. With the result
+/// comes the name the entry gives itself, where it can be told, for that report.
+fn read_earlier(entry: &serde_json::value::RawValue) -> (Option<String>, Result<EarlierScenarios, CliError>) {
+    match serde_json::from_str::<EarlierSource>(entry.get()) {
+        Ok(source) => (source.id.clone(), load_earlier(source)),
+        Err(e) => {
+            // Its name alone, read as strictly as the rest: an entry that gives itself two names has none.
+            #[derive(Deserialize)]
+            struct Named {
+                #[serde(default)]
+                id: Option<String>,
+            }
+            let id = serde_json::from_str::<Named>(entry.get()).ok().and_then(|named| named.id);
+            (id, Err(CliError::Input(format!("it can't be read: {e}"))))
+        }
+    }
+}
+
 fn load_earlier(src: EarlierSource) -> Result<EarlierScenarios, CliError> {
     let input = match (src.input, src.input_file) {
-        (Some(inp), _) => Some(inp),
+        (Some(inp), _) => Some(
+            serde_json::from_str::<StandingsInput>(inp.get())
+                .map_err(|e| CliError::Input(format!("its input can't be read: {e}")))?,
+        ),
         (None, Some(ref p)) => Some(read_json_file::<StandingsInput>(p)?),
         (None, None) => None,
     };
@@ -438,18 +462,11 @@ fn run_cli() -> Result<(), CliError> {
             let mut unread: Vec<EarlierReport> = Vec::new();
             let earlier_opt = if let Some(raw_list) = cli_in.earlier_scenarios {
                 let mut loaded = Vec::with_capacity(raw_list.len());
-                for item in raw_list {
-                    let id_copy = item.id.clone();
-                    match load_earlier(item) {
-                        Ok(es) => loaded.push(es),
-                        Err(CliError::Input(msg) | CliError::Internal(msg)) => {
-                            unread.push(EarlierReport {
-                                id: id_copy,
-                                as_of: None,
-                                used: false,
-                                reason: Some(msg),
-                                ways: 0,
-                            });
+                for entry in raw_list {
+                    match read_earlier(&entry) {
+                        (_, Ok(es)) => loaded.push(es),
+                        (id, Err(CliError::Input(msg) | CliError::Internal(msg))) => {
+                            unread.push(EarlierReport { id, as_of: None, used: false, reason: Some(msg), ways: 0 });
                         }
                     }
                 }
@@ -596,7 +613,7 @@ mod tests {
             .earlier_scenarios
             .unwrap()
             .into_iter()
-            .map(|source| match load_earlier(source) {
+            .map(|source| match read_earlier(&source).1 {
                 Ok(_) => true,
                 Err(CliError::Input(why)) => {
                     assert!(why.contains("output"), "{why}");
@@ -606,6 +623,51 @@ mod tests {
             })
             .collect();
         assert_eq!(loaded, [true, false, false, false]);
+
+        // The same holds for the input a source comes with: one that cannot be read (a score as text) is an error
+        // of that source, and the source after it is read.
+        let bad_input = season.replacen(r#""home_score": "#, r#""home_score": "7", "was": "#, 1);
+        assert_ne!(bad_input, season);
+        let sources = [&bad_input[..], season].map(|input| format!(r#"{{"id": "earlier", "input": {input}, "output": {}}}"#, output(conditions[0])));
+        let text = format!(r#"{fields}, "earlier_scenarios": [{}]}}"#, sources.join(","));
+        let input: ScenariosCliInput = serde_json::from_str(&text).expect("the input is read, whatever its earlier inputs hold");
+        let loaded: Vec<Result<(), String>> = input
+            .earlier_scenarios
+            .unwrap()
+            .into_iter()
+            .map(|source| match read_earlier(&source).1 {
+                Ok(_) => Ok(()),
+                Err(CliError::Input(why)) => Err(why),
+                Err(_) => panic!("an input that cannot be read is an error of the input"),
+            })
+            .collect();
+        assert!(loaded[0].as_ref().is_err_and(|why| why.contains("its input can't be read")) && loaded[1].is_ok(), "{loaded:?}");
+
+        // And for an entry that cannot be read as a source at all: its input given twice, a number where the name
+        // of a file belongs. Each is reported under its own name, and the source after them is read.
+        let good = format!(r#"{{"id": "good", "input": {season}, "output": {}}}"#, output(conditions[0]));
+        let twice = format!(r#"{{"id": "twice", "input": {season}, "input": {season}, "output": {}}}"#, output(conditions[0]));
+        let no_name = r#"{"id": "a number", "input_file": 7, "output_file": "out.json"}"#;
+        // An entry with two names is reported under neither.
+        let two_names = r#"{"id": "one", "id": "other", "input_file": "in.json", "output_file": "out.json"}"#;
+        let (id, read) = read_earlier(&serde_json::value::RawValue::from_string(two_names.to_string()).unwrap());
+        assert!(id.is_none() && read.is_err());
+        let text = format!(r#"{fields}, "earlier_scenarios": [{twice}, {no_name}, {good}]}}"#);
+        let input: ScenariosCliInput = serde_json::from_str(&text).expect("the input is read, whatever its earlier runs are");
+        let read: Vec<(Option<String>, Result<(), String>)> = input
+            .earlier_scenarios
+            .unwrap()
+            .iter()
+            .map(|entry| match read_earlier(entry) {
+                (id, Ok(_)) => (id, Ok(())),
+                (id, Err(CliError::Input(why))) => (id, Err(why)),
+                (_, Err(_)) => panic!("an entry that cannot be read is an error of the input"),
+            })
+            .collect();
+        let ids: Vec<&str> = read.iter().map(|(id, _)| id.as_deref().unwrap()).collect();
+        assert_eq!(ids, ["twice", "a number", "good"]);
+        assert!(read[0].1.as_ref().is_err_and(|why| why.contains("it can't be read")) && read[1].1.as_ref().is_err_and(|why| why.contains("it can't be read")), "{read:?}");
+        assert!(read[2].1.is_ok(), "{read:?}");
     }
 
     /// A command takes the flags it has and no others. A flag it does not know is refused, and so is `--uncapped`,

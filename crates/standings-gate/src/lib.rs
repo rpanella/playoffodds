@@ -28,6 +28,8 @@ pub struct Season {
     pub idx: SeasonIndex,
     pub baseline: SeasonState,
     pub week: Vec<usize>,
+    /// The digest of the input the season was read from (`input_digest`).
+    pub digest: String,
 }
 
 impl Season {
@@ -40,7 +42,18 @@ impl Season {
         let (idx, baseline) =
             prepare_season(input, Some(rules.conferences)).map_err(|e| format!("{name}: {}", e.0))?;
         let (_, week, _) = select_this_week(&idx, &baseline).map_err(|e| format!("{name}: {}", e.0))?;
-        Ok(Self { name: name.to_string(), rules, idx, baseline, week })
+        Ok(Self { name: name.to_string(), rules, idx, baseline, week, digest: standings_clinch::input_digest(input) })
+    }
+
+    /// Whether a scenarios output was made from this season's input, as the output itself says. A check of an
+    /// output against another season would pass or fail by what that season makes of the ways, and say nothing
+    /// of the run that wrote them.
+    pub fn made(&self, output: &serde_json::Value) -> Result<(), String> {
+        match output["input_digest"].as_str().filter(|digest| !digest.is_empty()) {
+            None => Err(format!("{}: the output does not say which input it was made from", self.name)),
+            Some(digest) if digest != self.digest => Err(format!("{}: the output was not made from this season's input", self.name)),
+            Some(_) => Ok(()),
+        }
     }
 
     pub fn open_games(&self) -> Vec<usize> {

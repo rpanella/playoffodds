@@ -28,6 +28,7 @@ use standings_core::{
 };
 
 use crate::ask::{Answer, AskOptions, Asker, Method, Mode, Proof, Stop};
+use crate::digest::input_digest;
 use crate::earlier::{EarlierReport, EarlierScenarios, earlier_ways, results_to_mask};
 use crate::fullset::{PAIRS_IN_A_RUN, check_proof_records, check_written, inside_union};
 use crate::cpsat::solver_available;
@@ -226,6 +227,11 @@ pub struct ScenariosOutput {
     pub league: String,
     pub season: i32,
     pub as_of: Option<String>,
+    /// The digest of the input this output was made from (`digest::input_digest`). A later run starts from an
+    /// output only together with that input (`earlier`). An output that does not say is not used: it was written
+    /// before outputs said so.
+    #[serde(default)]
+    pub input_digest: String,
     pub week: Option<i32>,
     pub games: Vec<String>,
     #[serde(default)]
@@ -1080,6 +1086,7 @@ pub fn compute_scenarios(
         league: input.league.clone(),
         season: input.season,
         as_of: input.as_of.clone(),
+        input_digest: input_digest(input),
         week,
         games: week_games.iter().map(|&g| idx.game_ids[g].clone()).collect(),
         carried: carried.iter().map(|&g| idx.game_ids[g].clone()).collect(),

@@ -8,6 +8,7 @@ use standings_core::{
     prepare_season,
 };
 
+use crate::digest::input_digest;
 use crate::fullset::check_proof_records;
 use crate::implicants::{Cube, MASK_ANY, MASK_AWAY, MASK_HOME, MASK_TIE};
 use crate::scenarios::{GameResult, ScenarioOutcome, ScenariosOutput, select_this_week, ways_of_conditions};
@@ -214,6 +215,15 @@ fn unusable(
         || output.season != input.season
     {
         return Some("another league or season".to_string());
+    }
+    // The output was made from the input it comes with. Its ways were proven on the results of that input, and
+    // what follows only holds that input against the current one: an output made from other results would pass
+    // it with ways that are false here.
+    if output.input_digest.is_empty() {
+        return Some("it does not say which input it was made from".to_string());
+    }
+    if output.input_digest != input_digest(before) {
+        return Some("it was not made from the input it comes with".to_string());
     }
     let (a_idx, a_base) = match prepare_season(before, None) {
         Ok(pair) => pair,

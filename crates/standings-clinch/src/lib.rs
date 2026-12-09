@@ -1,5 +1,6 @@
 pub mod ask;
 pub mod cpsat;
+pub mod digest;
 pub mod earlier;
 pub mod fullset;
 pub mod highs_cegar;
@@ -13,6 +14,7 @@ pub mod status_search;
 pub mod turns;
 mod witness;
 
+pub use digest::input_digest;
 pub use earlier::{EarlierReport, EarlierScenarios, earlier_ways};
 pub use cpsat::{solver_available, solver_version};
 pub use reprove::{

@@ -155,6 +155,7 @@ impl SeasonIndex {
         let mut scheduled_games_count = [0u16; MAX_TEAMS];
         let mut scheduled_div_games_count = [0u16; MAX_TEAMS];
         let mut scheduled_conf_games_count = [0u16; MAX_TEAMS];
+        let mut meetings = vec![0u32; n * n];
 
         for (i, g) in regular.into_iter().enumerate() {
             let Some(&h) = team_index.get(&g.home) else {
@@ -173,6 +174,19 @@ impl SeasonIndex {
                 return Err(InputError(format!(
                     "game {} has the same team on both sides",
                     g.id
+                )));
+            }
+            // The seeding code counts the games between two clubs in a byte (`SeasonState::h2h_w` and the two
+            // beside it), and a release build wraps such a counter without a word. With no more clubs than
+            // `MAX_TEAMS` this also keeps a club's games, at most 63 times 255, within its sixteen-bit counters.
+            let pair = h.min(a) * n + h.max(a);
+            meetings[pair] += 1;
+            if meetings[pair] > u32::from(u8::MAX) {
+                return Err(InputError(format!(
+                    "{} and {} meet more than {} times",
+                    g.home,
+                    g.away,
+                    u8::MAX
                 )));
             }
             let is_div = div_of[h] == div_of[a];
@@ -559,4 +573,45 @@ pub fn prepare_season(
     }
 
     Ok((idx, baseline))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{GameInput, GameStatus, SeasonType, StandingsInput, TeamInput};
+
+    /// Two clubs can meet as often as the seeding code can count, and a season in which they meet once more is
+    /// refused, whichever of the two is at home.
+    #[test]
+    fn a_season_with_more_meetings_than_can_be_counted_is_refused() {
+        let team = |id: &str| TeamInput { id: id.to_string(), name: None, conference: "C".to_string(), division: "D".to_string() };
+        let season = |meetings: usize| StandingsInput {
+            schema: None,
+            league: "nfl".to_string(),
+            season: 2026,
+            as_of: None,
+            teams: vec![team("a"), team("b"), team("c")],
+            games: (0..meetings)
+                .map(|i| {
+                    let (home, away) = if i % 2 == 0 { ("a", "b") } else { ("b", "a") };
+                    GameInput {
+                        id: format!("g{i}"),
+                        week: Some(1),
+                        start: None,
+                        season_type: SeasonType::Regular,
+                        home: home.to_string(),
+                        away: away.to_string(),
+                        neutral: None,
+                        status: GameStatus::Final,
+                        home_score: Some(3),
+                        away_score: Some(0),
+                    }
+                })
+                .collect(),
+        };
+        let (_, state) = prepare_season(&season(255), None).unwrap();
+        assert_eq!((state.w[0], state.w[1], state.played_opp_count[1]), (128, 127, 255));
+        let refused = prepare_season(&season(256), None).unwrap_err();
+        assert!(refused.0.contains("meet more than 255 times"), "{}", refused.0);
+    }
 }

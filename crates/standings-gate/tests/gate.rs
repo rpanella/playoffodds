@@ -280,6 +280,7 @@ fn an_earlier_output_of_another_method_is_not_carried() {
                 "league": input.league,
                 "season": input.season,
                 "as_of": input.as_of,
+                "input_digest": standings_clinch::input_digest(&input),
                 "week": 15,
                 "games": stored["games"],
                 "scenarios": [list],
@@ -826,6 +827,67 @@ fn the_re_proof_confirms_a_true_claim_and_contradicts_a_false_one() {
     assert!(reprove_claims(&input, &twice, &ReproveOptions::default()).unwrap_err().0.contains("twice"));
     let no_result = [with(vec![condition(Vec::new())])];
     assert!(reprove_claims(&input, &no_result, &ReproveOptions::default()).unwrap_err().0.contains("no result"));
+}
+
+/// An earlier output is used only with the input it was made from. Codex's pair: the season with a three-club
+/// wild-card tie and its decider open, and the same season with one earlier result reversed (T wins at N1 in week 1
+/// where it lost). In the first season a tie in the decider eliminates T; in the second T is in with it. The first
+/// season's output, handed over with the second season's input, was once taken for a run of that input, since the
+/// input it came with fits the current one. An output names the input it was made from, so it is refused, and the
+/// lists are those of a run that started from nothing.
+#[test]
+fn an_earlier_output_is_used_only_with_the_input_it_was_made_from() {
+    let old = read_input(&input_path("wildcard-three-clubs-sweep-open-decider").unwrap()).unwrap();
+    let mut new = old.clone();
+    let game = new.games.iter_mut().find(|g| g.id == "g1").unwrap();
+    assert_eq!((game.home.as_str(), game.away.as_str(), game.home_score, game.away_score), ("N1", "T", Some(7), Some(0)));
+    (game.home_score, game.away_score) = (game.away_score, game.home_score);
+
+    let run = |input: &StandingsInput, earlier: Option<Vec<EarlierScenarios>>| {
+        let out = compute_scenarios(input, &ScenarioOptions { earlier, workers: 2, ..ScenarioOptions::default() }).unwrap();
+        assert!(out.faults.is_empty(), "{:?}", out.faults);
+        out
+    };
+    let lists = |out: &ScenariosOutput| -> Vec<Value> { out.scenarios.iter().map(|l| json!([l.team, l.target, l.outcome, l.complete, l.alternatives])).collect() };
+    let (first, fresh) = (run(&old, None), run(&new, None));
+    assert_eq!(first.input_digest, standings_clinch::input_digest(&old));
+    assert_ne!(first.input_digest, fresh.input_digest);
+    // What the pair would do: the first season's way out of the playoffs has the tie, which is false in the second.
+    let out_with_a_tie = |out: &ScenariosOutput| {
+        let list = out.scenarios.iter().find(|l| l.team == "T" && l.target == ClinchTarget::Playoffs && l.outcome == standings_clinch::ScenarioOutcome::Eliminate).unwrap();
+        assert!(list.complete && list.alternatives.len() == 1 && list.alternatives[0].len() == 1, "{:?}", list.alternatives);
+        list.alternatives[0][0].results.iter().any(|result| matches!(result, GameResult::Tie))
+    };
+    assert!(out_with_a_tie(&first) && !out_with_a_tie(&fresh));
+
+    let handed = |input: &StandingsInput, output: &ScenariosOutput| Some(vec![EarlierScenarios { id: Some("before".to_string()), input: input.clone(), output: output.clone() }]);
+    // With its own input the output is used.
+    let own = run(&old, handed(&old, &first));
+    let report = &own.earlier.as_ref().unwrap()[0];
+    assert!(report.used && report.ways > 0, "{report:?}");
+    assert_eq!(lists(&own), lists(&first));
+    // With the other season's input it is refused, either way round, and nothing of it is in the lists.
+    for (input, output, expected) in [(&new, &first, &fresh), (&old, &fresh, &first)] {
+        let out = run(input, handed(input, output));
+        let report = &out.earlier.as_ref().unwrap()[0];
+        assert!(!report.used && report.ways == 0 && report.reason.as_deref().is_some_and(|why| why.contains("not made from the input")), "{report:?}");
+        assert_eq!(lists(&out), lists(expected));
+    }
+    // An output that does not say what it was made from is refused as well: so reads one written before outputs
+    // said so.
+    let mut text = serde_json::to_value(&first).unwrap();
+    assert!(text.as_object_mut().unwrap().remove("input_digest").is_some());
+    let silent: ScenariosOutput = serde_json::from_value(text).unwrap();
+    let out = run(&old, handed(&old, &silent));
+    let report = &out.earlier.as_ref().unwrap()[0];
+    assert!(!report.used && report.reason.as_deref().is_some_and(|why| why.contains("does not say which input")), "{report:?}");
+
+    // The gate holds an output it is given to check against its season in the same way.
+    let (old_season, new_season) = (Season::from_input("old", &old).unwrap(), Season::from_input("new", &new).unwrap());
+    let saved = serde_json::to_value(&first).unwrap();
+    assert!(old_season.made(&saved).is_ok());
+    assert!(new_season.made(&saved).is_err_and(|why| why.contains("not made from this season's input")));
+    assert!(old_season.made(&serde_json::to_value(&silent).unwrap()).is_err_and(|why| why.contains("does not say which input")));
 }
 
 /// Ways are carried from a run before a game was played into a run after it. The lists that start from carried

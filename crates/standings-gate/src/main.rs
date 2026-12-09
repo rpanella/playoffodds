@@ -332,6 +332,7 @@ fn check(args: &Args) -> Result<bool, String> {
     let text = read_text(Path::new(output))?;
     // The engine's output is the first line; a solver library may print after it.
     let doc: Value = strict_output(text.lines().next().unwrap_or("")).map_err(|e| format!("{output}: {e}"))?;
+    season.made(&doc)?;
     let full = args.has("--full");
     let opts = CheckOptions {
         max_ways: if full { 0 } else { args.number("--ways", 200) as usize },
@@ -482,6 +483,8 @@ fn one_week(name: &str, args: &Args) -> Result<WeekResult, String> {
     };
     let parsed = |kind: &str, text: &str| -> Result<Value, String> { strict_output(text).map_err(|e| format!("{name}: the {kind} output: {e}")) };
     let (clinch, scenarios) = (parsed("clinch", &clinch_text)?, parsed("scenarios", &scenarios_text)?);
+    // Also where the run was made here: an output kept from an earlier run may be of another input by now.
+    season.made(&scenarios)?;
     if let Some(dir) = args.value("--keep") {
         std::fs::create_dir_all(dir).map_err(|e| format!("{dir}: {e}"))?;
         for (kind, text) in [("clinch", &clinch_text), ("scenarios", &scenarios_text)] {
