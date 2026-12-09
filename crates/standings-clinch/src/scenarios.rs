@@ -32,7 +32,7 @@ use crate::cpsat::solver_available;
 use crate::implicants::{
     Cube, MASK_ANY, MASK_AWAY, MASK_HOME, MASK_TIE, absorb, allowed_count, covers, games_set, meets, prime_implicants,
 };
-use crate::points_bnb::exact_combinatorial_search_with_ties;
+use crate::points_bnb::{exact_combinatorial_search_game_only, exact_combinatorial_search_with_ties};
 
 pub const CLINCH_METHOD: &str = "exact-tiebreaks@1";
 /// The method of the lists. An output of another method is not carried into a run: its ways were not proven under
@@ -1713,21 +1713,18 @@ fn solve_scenario_list(
             }
         };
 
-        let widen_ruled_out = |cube: &[u8], later_st: &SeasonState, dl_opt: Option<Instant>| -> Cube {
+        // A region that holds with these later games, widened one condition at a time for as long as it still
+        // holds with them. Nothing ends it early but the stop of the list.
+        let widen_ruled_out = |cube: &[u8], later_st: &SeasonState, stop: Option<Instant>| -> Cube {
             let mut wide = cube.to_vec();
             let mut ord: Vec<usize> = (0..w).filter(|&v| wide[v] != MASK_ANY).collect();
             ord.sort_by(|&a, &b| weights[a].cmp(&weights[b]).then_with(|| b.cmp(&a)));
-            let cap_end = Instant::now() + Duration::from_millis(60);
-            let end_dl = Some(dl_opt.map_or(cap_end, |d| d.min(cap_end)));
             for v in ord {
-                if end_dl.is_some_and(|d| Instant::now() >= d) {
+                if stop.is_some_and(|at| Instant::now() >= at) {
                     break;
                 }
                 let prev = wide[v];
                 wide[v] = MASK_ANY;
-                let step_dl = Some(
-                    (Instant::now() + Duration::from_millis(12)).min(end_dl.unwrap()),
-                );
                 if !later_state_holds_for_region(
                     idx,
                     later_st,
@@ -1738,7 +1735,7 @@ fn solve_scenario_list(
                     week_games,
                     &wide,
                     8_192,
-                    step_dl,
+                    stop,
                 ) {
                     wide[v] = prev;
                 }
@@ -1757,13 +1754,15 @@ fn solve_scenario_list(
                 complete = false;
                 break 'topdown;
             }
-            if stack.len() > 50_000 {
-                complete = false;
-                break 'topdown;
-            }
             cubes_examined += 1;
 
             'examine: loop {
+                // A way is looked at again after a new region inside it, and each look asks the map, which has no
+                // limit of its own. So the stop of the list is looked at here as well.
+                if list_deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    complete = false;
+                    break 'topdown;
+                }
                 if kept_cubes.iter().any(|kc| covers(kc, &cube)) {
                     break 'examine;
                 }
@@ -1775,7 +1774,8 @@ fn solve_scenario_list(
                     break 'examine;
                 }
 
-                let mut probe_pt_opt: Option<Cube> = None;
+                // A combination of results inside the way that is still open on the map.
+                let probe_pt: Cube;
                 {
                     if map_exhausted {
                         break 'examine;
@@ -1795,12 +1795,7 @@ fn solve_scenario_list(
                     ) {
                         SatisfactionResultUnderAssumptions::Satisfiable(sat) => {
                             let sol = sat.solution();
-                            probe_pt_opt = Some(
-                                m_vars
-                                    .iter()
-                                    .map(|&mv| pts_to_mask(sol.get_integer_value(mv)))
-                                    .collect(),
-                            );
+                            probe_pt = m_vars.iter().map(|&mv| pts_to_mask(sol.get_integer_value(mv))).collect();
                         }
                         SatisfactionResultUnderAssumptions::UnsatisfiableUnderAssumptions(_) => {
                             break 'examine;
@@ -1809,7 +1804,11 @@ fn solve_scenario_list(
                             map_exhausted = true;
                             break 'examine;
                         }
-                        SatisfactionResultUnderAssumptions::Unknown(_) => {}
+                        SatisfactionResultUnderAssumptions::Unknown(_) => {
+                            fault = Some(no_answer_from_the_map(&asker, &cube));
+                            complete = false;
+                            break 'topdown;
+                        }
                     }
                 }
 
@@ -1828,8 +1827,6 @@ fn solve_scenario_list(
                 let mut ruled_out_hit = false;
                 for sw_idx in (0..saved_witnesses.len()).rev().take(4) {
                     build_later_from(&mut later_scratch, &saved_witnesses[sw_idx].results);
-                    let ro_cap = Instant::now() + Duration::from_millis(25);
-                    let ro_dl = Some(list_deadline.map_or(ro_cap, |d| d.min(ro_cap)));
                     if later_state_holds_for_region(
                         idx,
                         &later_scratch,
@@ -1840,7 +1837,7 @@ fn solve_scenario_list(
                         week_games,
                         &cube,
                         8_192,
-                        ro_dl,
+                        list_deadline,
                     ) {
                         if sw_idx + 1 < saved_witnesses.len() {
                             let hit_sw = saved_witnesses.remove(sw_idx);
@@ -1873,9 +1870,7 @@ fn solve_scenario_list(
                     // `transfer` (`scenarios.ts:824-835`): fix post-week games to saved witness and search ONLY `week_games`!
                     for sw_idx in (0..saved_witnesses.len()).rev().take(4) {
                         build_later_from(&mut later_scratch, &saved_witnesses[sw_idx].results);
-                        let tr_cap = Instant::now() + Duration::from_millis(20);
-                        let tr_dl = Some(list_deadline.map_or(tr_cap, |d| d.min(tr_cap)));
-                        if let Some((true, Some(w_res))) = exact_combinatorial_search_with_ties(
+                        if let Some((true, Some(w_res))) = exact_combinatorial_search_game_only(
                             idx,
                             &later_scratch,
                             rules,
@@ -1883,11 +1878,10 @@ fn solve_scenario_list(
                             target,
                             want_make,
                             false,
-                            false,
                             week_games,
                             &cube,
                             4_096,
-                            tr_dl,
+                            list_deadline,
                         ) {
                             found_witness = Some(w_res);
                             break;
@@ -1911,7 +1905,7 @@ fn solve_scenario_list(
                                 8,
                                 &mut scratch_adapt,
                             );
-                        } else if let Some(ref probe_pt) = probe_pt_opt {
+                        } else {
                             found_witness = try_adapt_saved_witnesses(
                                 idx,
                                 baseline,
@@ -1921,7 +1915,7 @@ fn solve_scenario_list(
                                 want_make,
                                 week_games,
                                 &post_non_team_open,
-                                probe_pt,
+                                &probe_pt,
                                 &saved_witnesses,
                                 6,
                                 12,
@@ -2009,6 +2003,7 @@ fn solve_scenario_list(
                                         &w_pt,
                                         &sw.results,
                                         None,
+                                        list_deadline,
                                         &mut scratch_generalize,
                                     );
                                     if let Err(why) = note_region(&mut possible_regions, &reg, &held_with, &known_unsat_cubes, &kept_cubes, &asker) {
@@ -2106,6 +2101,7 @@ fn solve_scenario_list(
                         &w_pt,
                         &witness_results,
                         Some(&relaxed_w),
+                        list_deadline,
                         &mut scratch_generalize,
                     );
                     let is_new_region =
@@ -2122,8 +2118,6 @@ fn solve_scenario_list(
                     }
                     if open_in_cube > 0 {
                         build_later_from(&mut later_scratch, &relaxed_w);
-                        let ro_cap = Instant::now() + Duration::from_millis(25);
-                        let ro_dl = Some(list_deadline.map_or(ro_cap, |d| d.min(ro_cap)));
                         if later_state_holds_for_region(
                             idx,
                             &later_scratch,
@@ -2134,7 +2128,7 @@ fn solve_scenario_list(
                             week_games,
                             &cube,
                             8_192,
-                            ro_dl,
+                            list_deadline,
                         ) {
                             let wide_reg = widen_ruled_out(&cube, &later_scratch, list_deadline);
                             if let Err(why) = note_region(&mut possible_regions, &wide_reg, &relaxed_w, &known_unsat_cubes, &kept_cubes, &asker) {
@@ -2172,6 +2166,12 @@ fn solve_scenario_list(
 
         let point_pts: Option<Vec<i32>> = loop {
             if map_exhausted {
+                break None;
+            }
+            // The map is asked again each time the number of games that may differ goes up, and it has no limit
+            // of its own. So the stop of the list is looked at before each time.
+            if list_deadline.is_some_and(|dl| Instant::now() >= dl) {
+                complete = false;
                 break None;
             }
             if cur_dev_bound < max_dev && bound_lit_cache[cur_dev_bound].is_none() {
@@ -2213,6 +2213,7 @@ fn solve_scenario_list(
                         break None;
                     }
                     SatisfactionResultUnderAssumptions::Unknown(_) => {
+                        fault = Some(no_answer_from_the_map(&asker, &vec![MASK_ANY; w]));
                         complete = false;
                         break None;
                     }
@@ -2230,6 +2231,7 @@ fn solve_scenario_list(
                         break None;
                     }
                     SatisfactionResult::Unknown(_, _, _) => {
+                        fault = Some(no_answer_from_the_map(&asker, &vec![MASK_ANY; w]));
                         complete = false;
                         break None;
                     }
@@ -2283,6 +2285,7 @@ fn solve_scenario_list(
                 &point_cube,
                 &adapted_witness,
                 None,
+                list_deadline,
                 &mut scratch_generalize,
             );
             if let Err(why) = note_region(&mut possible_regions, &alive_region, &held_with, &known_unsat_cubes, &kept_cubes, &asker) {
@@ -2404,6 +2407,7 @@ fn solve_scenario_list(
                     &point_cube,
                     &witness_results,
                     Some(&relaxed_w),
+                    list_deadline,
                     &mut scratch_generalize,
                 );
                 if let Err(why) = note_region(&mut possible_regions, &alive_region, &held_with, &known_unsat_cubes, &kept_cubes, &asker) {
@@ -3427,6 +3431,13 @@ fn contradiction(asker: &Asker<'_>, way: &[u8]) -> String {
     format!("a way that counts as impossible holds results the list found possible ({})", asker.describe(way))
 }
 
+/// The fault of a list whose map of the week's results gave no answer. The map is asked without a limit of steps or
+/// time, so it has an answer to every question: which results are still open inside a way, or that none are. A
+/// list that went on without one could leave results unasked and call itself complete.
+fn no_answer_from_the_map(asker: &Asker<'_>, way: &[u8]) -> String {
+    format!("the map of the week's results gave no answer ({})", asker.describe(way))
+}
+
 /// The fault of a list on which a region of results counts as possible and a way that shares a combination of
 /// results with it counts as impossible. One of the two is wrong, and the list cannot tell which.
 fn region_contradiction(asker: &Asker<'_>, region: &[u8], way: &[u8]) -> String {
@@ -3520,6 +3531,10 @@ fn widen(
         if wide[v] == MASK_ANY {
             continue;
         }
+        // A step can be taken without a question, and only a question looks at the stop of the list.
+        if asker.stop_at().is_some_and(|at| Instant::now() >= at) {
+            return Err(Stop::Stopped);
+        }
         let kept = wide[v];
         let mut masks: Vec<u8> = vec![MASK_ANY];
         if allowed_count(kept) == 1 && asker.solver_answers_lately() {
@@ -3541,7 +3556,11 @@ fn widen(
                 wide = cand;
                 break;
             }
-            // A counterexample that keeps the later games of one found before settles the wider way cheaply.
+            // A counterexample that keeps the later games of one found before settles the wider way cheaply. The
+            // search over the games has 4,096 nodes, and where it comes to no answer its fallback, a search by
+            // status with the same later games, has fixed numbers of nodes of its own. That fallback earns its
+            // place: without it one list of the benchmark weeks (BUF 2025 wk 17, top seed, eliminate) goes from
+            // 19 s to unfinished at 180 s, because each probe then becomes a question.
             for sw_idx in (0..saved_witnesses.len()).rev().take(6) {
                 later.copy_from(baseline);
                 for g in 0..idx.game_ids.len() {
@@ -3550,7 +3569,7 @@ fn widen(
                     }
                 }
                 if let Some((true, Some(results))) = exact_combinatorial_search_with_ties(
-                    idx, &later, rules, team, target, want_make, false, false, week_games, &cand, 4_096, None,
+                    idx, &later, rules, team, target, want_make, false, false, week_games, &cand, 4_096, asker.stop_at(),
                 ) {
                     asker.replayed(&cand, &results, SAVED_LATER_SEARCH).map_err(Stop::Fault)?;
                     note_possible(seen_sat_points, &to_point(&results), known_unsat_cubes, kept_cubes, asker).map_err(Stop::Fault)?;
@@ -4345,6 +4364,9 @@ fn drain_non_essential_ties(
 /// So every region that is returned holds with one set of later games, the set of the step that was taken last, and
 /// that set is returned beside it. The gate's region test puts combinations inside the region through the seeding
 /// code with exactly those later games.
+///
+/// The growth ends where the list is stopped (`stop`). What is returned then is the region as far as it was proven,
+/// with the later games it was proven with: at the least the point, with a completion that holds at it.
 #[allow(clippy::too_many_arguments)]
 fn generalize_witness_region(
     idx: &SeasonIndex,
@@ -4358,6 +4380,7 @@ fn generalize_witness_region(
     point_cube: &[u8],
     raw_witness_results: &[Outcome],
     pre_relaxed_witness: Option<&[Outcome]>,
+    stop: Option<Instant>,
     scratch: &mut SeasonState,
 ) -> (Cube, Vec<Outcome>) {
     let w = week_games.len();
@@ -4410,7 +4433,7 @@ fn generalize_witness_region(
     let relaxed_later: &SeasonState = scratch;
 
     // Whether every combination of results inside the region leaves the question open with these later games.
-    let holds = |later: &SeasonState, region: &[u8], nodes: usize, ms: u64| {
+    let holds = |later: &SeasonState, region: &[u8], nodes: usize| {
         later_state_holds_for_region(
             idx,
             later,
@@ -4421,15 +4444,16 @@ fn generalize_witness_region(
             week_games,
             region,
             nodes,
-            Some(Instant::now() + Duration::from_millis(ms)),
+            stop,
         )
     };
+    let stopped = || stop.is_some_and(|at| Instant::now() >= at);
 
     let all_any = vec![MASK_ANY; w];
-    if holds(relaxed_later, &all_any, 4_096, 12) {
+    if holds(relaxed_later, &all_any, 4_096) {
         return (all_any, witness_results.to_vec());
     }
-    if holds(&raw_later, &all_any, 4_096, 12) {
+    if holds(&raw_later, &all_any, 4_096) {
         return (all_any, raw_witness_results.to_vec());
     }
 
@@ -4457,13 +4481,13 @@ fn generalize_witness_region(
                 changed = true;
             }
         }
-        if !changed {
+        if !changed || stopped() {
             continue;
         }
-        if holds(relaxed_later, &fewer, 8_192, 15) {
+        if holds(relaxed_later, &fewer, 8_192) {
             region = fewer;
             with_raw = false;
-        } else if holds(&raw_later, &fewer, 8_192, 15) {
+        } else if holds(&raw_later, &fewer, 8_192) {
             region = fewer;
             with_raw = true;
         }
@@ -4473,13 +4497,16 @@ fn generalize_witness_region(
     order.sort_by(|&a, &b| weights[a].cmp(&weights[b]).then_with(|| b.cmp(&a)));
 
     for v in order {
+        if stopped() {
+            break;
+        }
         let prev = region[v];
         region[v] = MASK_ANY;
-        if holds(relaxed_later, &region, 8_192, 15) {
+        if holds(relaxed_later, &region, 8_192) {
             with_raw = false;
             continue;
         }
-        if holds(&raw_later, &region, 4_096, 10) {
+        if holds(&raw_later, &region, 4_096) {
             with_raw = true;
             continue;
         }
@@ -4490,7 +4517,7 @@ fn generalize_witness_region(
                 continue;
             }
             region[v] = prev | bit;
-            if holds(relaxed_later, &region, 8_192, 15) {
+            if holds(relaxed_later, &region, 8_192) {
                 with_raw = false;
                 break;
             }
@@ -4798,6 +4825,12 @@ fn augment_match_target_pts(
     changed
 }
 
+/// Whether every combination of results inside `region` leaves the list's question open with the later games as
+/// `later_state` has them: an exact search over the week's games, for a combination that decides the question,
+/// finds none. This is the one way a list accepts a region.
+///
+/// The search works within a number of nodes, and it can be stopped from outside (`stop`: the stop of the list).
+/// No clock of its own decides what it finds. Where it comes to no answer, the region is not accepted.
 #[allow(clippy::too_many_arguments)]
 fn later_state_holds_for_region(
     idx: &SeasonIndex,
@@ -4809,7 +4842,7 @@ fn later_state_holds_for_region(
     week_games: &[usize],
     region: &[u8],
     node_limit: usize,
-    deadline: Option<Instant>,
+    stop: Option<Instant>,
 ) -> bool {
     matches!(
         exact_combinatorial_search_with_ties(
@@ -4824,7 +4857,7 @@ fn later_state_holds_for_region(
             week_games,
             region,
             node_limit,
-            deadline,
+            stop,
         ),
         Some((false, _))
     )

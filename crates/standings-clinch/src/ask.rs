@@ -334,6 +334,11 @@ impl<'a> Asker<'a> {
         }
     }
 
+    /// The time at which the run is stopped, for what a list does between its questions.
+    pub fn stop_at(&self) -> Option<Instant> {
+        self.options.stop_at
+    }
+
     /// Moves the time at which the run is stopped and a turn in progress is cut.
     pub fn set_stop_at(&mut self, stop_at: Option<Instant>) {
         self.options.stop_at = stop_at;
