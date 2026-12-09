@@ -10,6 +10,7 @@ use standings_core::{
     ClinchTarget, InputError, Outcome, RulesModule, SeasonIndex, SeasonState, StandingsInput, prepare_season, select_rules, verify_completion,
 };
 
+use crate::digest::input_digest;
 use crate::earlier::{outcome_to_mask, results_to_mask};
 use crate::implicants::{MASK_ANY, MASK_AWAY, MASK_HOME};
 use crate::points_bnb::exact_combinatorial_search;
@@ -108,6 +109,10 @@ fn yes() -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReproveOutput {
     pub schema: String,
+    /// The digest of the input the claims were searched on (`digest::input_digest`): an answer holds for that input
+    /// and for no other.
+    #[serde(default)]
+    pub input_digest: String,
     pub results: Vec<ReproveResult>,
     pub runtime_ms: u64,
 }
@@ -346,6 +351,7 @@ pub fn reprove_claims(
 
     Ok(ReproveOutput {
         schema: "reprove-output/1".to_string(),
+        input_digest: input_digest(input),
         results,
         runtime_ms: started.elapsed().as_millis() as u64,
     })

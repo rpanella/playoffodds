@@ -80,6 +80,10 @@ pub struct ClinchOutput {
     pub league: String,
     pub season: i32,
     pub as_of: Option<String>,
+    /// The digest of the input these statuses were made from (`digest::input_digest`), as a scenarios output has
+    /// it: whoever is handed statuses and holds the input they should be about can hold the two against each other.
+    #[serde(default)]
+    pub input_digest: String,
     pub targets: Vec<ClinchTarget>,
     pub statuses: Vec<ClinchStatus>,
     pub solver: bool,
@@ -612,6 +616,7 @@ pub fn compute_clinch(
         league: input.league.clone(),
         season: input.season,
         as_of: input.as_of.clone(),
+        input_digest: input_digest(input),
         targets,
         statuses,
         solver: solver_available(),

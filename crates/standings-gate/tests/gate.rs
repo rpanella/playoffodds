@@ -327,6 +327,8 @@ fn the_engine_matches_the_reference_on_two_late_weeks() {
         let expected = load_expected(&season).unwrap();
         let input = read_input(&input_path(name).unwrap()).unwrap();
         let clinch = compute_clinch(&input, &ClinchOptions { destiny: true, workers: 2, ..ClinchOptions::default() }).unwrap();
+        // The statuses name the input they were made from, as the lists do.
+        assert_eq!(clinch.input_digest, standings_clinch::input_digest(&input));
         let scenarios = compute_scenarios(
             &input,
             &ScenarioOptions {
@@ -904,6 +906,8 @@ fn the_re_proof_confirms_a_true_claim_and_contradicts_a_false_one() {
     assert_eq!(out.results[0].answer, ReproveAnswer::Confirmed);
     assert_eq!(out.results[1].answer, ReproveAnswer::Contradicted);
     assert!(out.results.iter().all(|r| r.fault.is_none() && r.searched));
+    // The answers name the input they hold for.
+    assert_eq!(out.input_digest, standings_clinch::input_digest(&input));
 
     // A contradiction comes with the whole completion: every game that was still to play, with its result. Put
     // through the seeding code here, it is what it was found as. `finished` gives the season it ends, and whether
