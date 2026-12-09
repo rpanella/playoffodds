@@ -3,7 +3,13 @@
 //! - `clinch [--workers N] [--total-ms MS]`
 //! - `scenarios [--workers N] [--total-ms MS] [--regions N]`
 //! - `reprove`
-//! Supports `--in FILE` and `--out FILE` across all subcommands.
+//! - `identity`
+//! Supports `--in FILE` and `--out FILE` across all subcommands; `identity` reads nothing and has `--out` alone.
+//!
+//! `identity` says what the outputs of this binary on this machine are made by: the engine's version, the methods
+//! of the statuses and of the lists, and the OR-tools version of the solver, or that there is none. The helper
+//! script and the OR-tools version it accepts are built into the binary, so the binary and this answer together
+//! are everything an output depends on beside its input. Whoever keeps outputs for later runs keeps them by both.
 //!
 //! A command takes the flags it has and no others: a flag it does not know, a flag given twice and a flag without
 //! its value are errors of the input. A run of `clinch` or `scenarios` works until it is done unless `--total-ms`
@@ -20,6 +26,8 @@ use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use standings_clinch::standings_core::{InputError, StandingsInput, compute_standings};
 use standings_clinch::cpsat::notices;
+use standings_clinch::standings_core::STANDINGS_VERSION;
+use standings_clinch::{CLINCH_METHOD, SCENARIO_METHOD, solver_version};
 use standings_clinch::{
     ClinchOptions, ClinchStatus, EarlierReport, EarlierScenarios, ReproveClaim, ReproveOptions,
     ScenarioOptions, ScenariosOutput, compute_clinch, compute_scenarios, panics, reprove_claims,
@@ -99,6 +107,7 @@ fn flags_of(command: &str) -> Option<Vec<(&'static str, bool)>> {
         "clinch" => &[("--workers", true), ("--total-ms", true)],
         "scenarios" => &[("--workers", true), ("--total-ms", true), ("--regions", true)],
         "reprove" => &[],
+        "identity" => return Some(vec![("--out", true)]),
         _ => return None,
     };
     Some([("--in", true), ("--out", true)].into_iter().chain(own.iter().copied()).collect())
@@ -407,7 +416,7 @@ fn run_cli() -> Result<(), CliError> {
     let Some(known) = command.and_then(flags_of) else {
         let got = command.unwrap_or("(none)");
         return Err(CliError::Input(format!(
-            "unknown command: {got}; expected \"standings\", \"clinch\", \"scenarios\" or \"reprove\""
+            "unknown command: {got}; expected \"standings\", \"clinch\", \"scenarios\", \"reprove\" or \"identity\""
         )));
     };
     let flags = Flags::read(command.unwrap_or_default(), &known, &args[1..])?;
@@ -534,7 +543,19 @@ fn run_cli() -> Result<(), CliError> {
             };
             write_output(&out, &empty_summary, out_path)
         }
-        _ => unreachable!("a command with flags is one of the four"),
+        Some("identity") => {
+            let out = serde_json::json!({
+                "schema": "standings-identity/1",
+                "engine_version": STANDINGS_VERSION,
+                "clinch_method": CLINCH_METHOD,
+                "scenario_method": SCENARIO_METHOD,
+                // The version of the solver a run would use here, or null: a run without one answers by search
+                // alone, and the notice on stderr says why there is none.
+                "solver": solver_version(),
+            });
+            write_output(&out, &empty_summary, out_path)
+        }
+        _ => unreachable!("a command with flags is one of the five"),
     }
 }
 
@@ -700,6 +721,8 @@ mod tests {
         refused("scenarios", "--workers 2 --wokers 3", "no flag --wokers");
         refused("clinch", "--regions 3", "no flag --regions");
         refused("reprove", "--total-ms 5", "no flag --total-ms");
+        refused("identity", "--in a.json", "no flag --in");
+        assert_eq!(read("identity", "--out b.json").unwrap().text("--out"), Some("b.json"));
         refused("scenarios", "stray", "no flag stray");
         refused("scenarios", "--workers 2 --workers 3", "given twice");
         refused("scenarios", "--workers", "needs a value");

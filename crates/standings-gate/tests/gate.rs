@@ -283,6 +283,7 @@ fn an_earlier_output_of_another_method_is_not_carried() {
                 "season": input.season,
                 "as_of": input.as_of,
                 "input_digest": standings_clinch::input_digest(&input),
+                "solver": standings_clinch::solver_available(),
                 "week": 15,
                 "games": stored["games"],
                 "scenarios": [list],
@@ -1035,6 +1036,16 @@ fn an_earlier_output_is_used_only_with_the_input_it_was_made_from() {
     let out = run(&old, handed(&old, &silent));
     let report = &out.earlier.as_ref().unwrap()[0];
     assert!(!report.used && report.reason.as_deref().is_some_and(|why| why.contains("does not say which input")), "{report:?}");
+
+    // An output made with the solver is not taken by a run without one, nor the other way round: to the carry
+    // they are two engines.
+    let mut of_the_other = first.clone();
+    of_the_other.solver = !first.solver;
+    assert_eq!(first.solver, standings_clinch::solver_available());
+    let out = run(&old, handed(&old, &of_the_other));
+    let report = &out.earlier.as_ref().unwrap()[0];
+    assert!(!report.used && report.reason.as_deref().is_some_and(|why| why.contains("the solver, and this run has")), "{report:?}");
+    assert_eq!(lists(&out), lists(&first));
 
     // The gate holds an output it is given to check against its season in the same way.
     let (old_season, new_season) = (Season::from_input("old", &old).unwrap(), Season::from_input("new", &new).unwrap());

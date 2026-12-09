@@ -8,6 +8,7 @@ use standings_core::{
     prepare_season,
 };
 
+use crate::cpsat::solver_available;
 use crate::digest::input_digest;
 use crate::fullset::check_proof_records;
 use crate::implicants::{Cube, MASK_ANY, MASK_AWAY, MASK_HOME, MASK_TIE};
@@ -208,6 +209,18 @@ fn unusable(
             "made by another engine ({} {} {})",
             output.method, output.engine_version, output.rules_id
         ));
+    }
+    // A run with a solver and a run without one are two engines to the carry, as a run of another method is.
+    // Otherwise what an output says of itself would not hold of the output that takes its ways in: a run that
+    // says it had no solver, with ways in its lists that rest on one.
+    if output.solver != solver_available() {
+        let (made, has) = if output.solver { ("with", "none") } else { ("without", "one") };
+        return Some(format!("made {made} the solver, and this run has {has}"));
+    }
+    // And an output that says it had no solver has no way that rests on one. (An engine before this check took
+    // such ways from a run with the solver and wrote them under its own "no solver".)
+    if !output.solver && output.scenarios.iter().any(|list| list.by_solver || !list.solver_kept.is_empty() || list.ways_by_solver.contains(&true)) {
+        return Some("it says it was made without the solver, and has ways that rest on one".to_string());
     }
     if before.league != input.league
         || before.season != input.season

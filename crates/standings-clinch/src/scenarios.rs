@@ -39,7 +39,9 @@ use crate::points_bnb::{exact_combinatorial_search_game_only, exact_combinatoria
 use crate::panics;
 use crate::turns::{self, Workers};
 
-pub const CLINCH_METHOD: &str = "exact-tiebreaks@1";
+/// The method of the statuses. `@1` is the TypeScript engine: a row of statuses says by its method which of the
+/// two engines made it.
+pub const CLINCH_METHOD: &str = "exact-tiebreaks@2";
 /// The method of the lists. An output of another method is not carried into a run: its ways were not proven under
 /// this engine's rules (`@2` is the engine before every kept way had its second proof, and the TypeScript engine).
 pub const SCENARIO_METHOD: &str = "exact-scenarios@3";
