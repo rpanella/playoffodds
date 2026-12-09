@@ -93,6 +93,9 @@ struct ScenariosSummary {
     lists: usize,
     incomplete: usize,
     by_solver: usize,
+    /// Whether the run had its solver, as the output says (`solver`). Whoever keeps the output without reading it
+    /// has to know: an output made with the solver is not handed to a run without one, nor the other way round.
+    solver: bool,
     /// The lists that are not among `lists` because the engine contradicted itself on them or the work on them
     /// panicked, each named with what went wrong, as in the output.
     faults: Vec<String>,
@@ -388,6 +391,22 @@ fn load_earlier(src: EarlierSource) -> Result<EarlierScenarios, CliError> {
     })
 }
 
+/// What a scenarios run prints when its output goes to a file: what the output holds, for a caller that keeps the
+/// file and does not read it.
+fn summary_of(out: &ScenariosOutput) -> ScenariosSummary {
+    ScenariosSummary {
+        week: out.week,
+        games: out.games.len(),
+        lists: out.scenarios.len(),
+        incomplete: out.scenarios.iter().filter(|sc| !sc.complete).count(),
+        by_solver: out.scenarios.iter().filter(|sc| sc.by_solver).count(),
+        solver: out.solver,
+        faults: out.faults.clone(),
+        runtime_ms: out.runtime_ms,
+        earlier: out.earlier.clone().unwrap_or_default(),
+    }
+}
+
 fn write_output<T: Serialize, S: Serialize>(
     result: &T,
     summary: &S,
@@ -513,17 +532,7 @@ fn run_cli() -> Result<(), CliError> {
                 out.earlier = Some(combined);
             }
 
-            let summary = ScenariosSummary {
-                week: out.week,
-                games: out.games.len(),
-                lists: out.scenarios.len(),
-                incomplete: out.scenarios.iter().filter(|sc| !sc.complete).count(),
-                by_solver: out.scenarios.iter().filter(|sc| sc.by_solver).count(),
-                faults: out.faults.clone(),
-                runtime_ms: out.runtime_ms,
-                earlier: out.earlier.clone().unwrap_or_default(),
-            };
-            write_output(&out, &summary, out_path)
+            write_output(&out, &summary_of(&out), out_path)
         }
         Some("reprove") => {
             let cli_in: ReproveCliInput = read_input_json(in_path)?;
@@ -732,6 +741,23 @@ mod tests {
         assert!(matches!(read("scenarios", "--workers 0").unwrap().count("--workers"), Err(CliError::Input(_))));
         assert!(matches!(read("scenarios", "--total-ms soon").unwrap().count("--total-ms"), Err(CliError::Input(_))));
         assert!(flags_of("scenario").is_none());
+    }
+
+    #[test]
+    fn the_summary_says_whether_the_run_had_its_solver() {
+        let output = |solver: bool| -> ScenariosOutput {
+            serde_json::from_value(serde_json::json!({
+                "schema": "scenarios-output/1", "engine_version": "x", "rules_id": "x", "method": "x", "league": "nfl",
+                "season": 2024, "as_of": null, "input_digest": "x", "week": 17, "games": ["g1", "g2"], "carried": [],
+                "scenarios": [], "solver": solver, "faults": ["nfl-den Playoffs Clinch: why"], "runtime_ms": 5
+            }))
+            .expect("an output")
+        };
+        for solver in [false, true] {
+            let summary = serde_json::to_value(summary_of(&output(solver))).expect("a summary");
+            assert_eq!(summary["solver"], serde_json::json!(solver));
+            assert_eq!((summary["week"].as_i64(), summary["games"].as_u64(), summary["faults"].as_array().map(Vec::len)), (Some(17), Some(2), Some(1)));
+        }
     }
 
     #[test]
