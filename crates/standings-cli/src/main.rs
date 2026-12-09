@@ -3,8 +3,13 @@
 //! - `clinch [--workers N] [--total-ms MS]`
 //! - `scenarios [--workers N] [--total-ms MS] [--regions N]`
 //! - `reprove`
+//! - `digest`
 //! - `identity`
 //! Supports `--in FILE` and `--out FILE` across all subcommands; `identity` reads nothing and has `--out` alone.
+//!
+//! `digest` says the digest of an input as a scenarios output names the input it was made from (`input_digest`).
+//! Whoever is handed an output and holds the input it should be an answer to can ask for the input's digest and
+//! hold the two against each other, as the engine does with an earlier output it is handed.
 //!
 //! `identity` says what the outputs of this binary on this machine are made by: the engine's version, the methods
 //! of the statuses and of the lists, and the OR-tools version of the solver, or that there is none. The helper
@@ -27,7 +32,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use standings_clinch::standings_core::{InputError, StandingsInput, compute_standings};
 use standings_clinch::cpsat::notices;
 use standings_clinch::standings_core::STANDINGS_VERSION;
-use standings_clinch::{CLINCH_METHOD, SCENARIO_METHOD, solver_version};
+use standings_clinch::{CLINCH_METHOD, SCENARIO_METHOD, input_digest, solver_version};
 use standings_clinch::{
     ClinchOptions, ClinchStatus, EarlierReport, EarlierScenarios, ReproveClaim, ReproveOptions,
     ScenarioOptions, ScenariosOutput, compute_clinch, compute_scenarios, panics, reprove_claims,
@@ -88,6 +93,8 @@ struct ReproveCliInput {
 
 #[derive(Serialize)]
 struct ScenariosSummary {
+    /// The digest of the input the output was made from, as the output says it (`input_digest`).
+    input_digest: String,
     week: Option<i32>,
     games: usize,
     lists: usize,
@@ -110,6 +117,7 @@ fn flags_of(command: &str) -> Option<Vec<(&'static str, bool)>> {
         "clinch" => &[("--workers", true), ("--total-ms", true)],
         "scenarios" => &[("--workers", true), ("--total-ms", true), ("--regions", true)],
         "reprove" => &[],
+        "digest" => &[],
         "identity" => return Some(vec![("--out", true)]),
         _ => return None,
     };
@@ -395,6 +403,7 @@ fn load_earlier(src: EarlierSource) -> Result<EarlierScenarios, CliError> {
 /// file and does not read it.
 fn summary_of(out: &ScenariosOutput) -> ScenariosSummary {
     ScenariosSummary {
+        input_digest: out.input_digest.clone(),
         week: out.week,
         games: out.games.len(),
         lists: out.scenarios.len(),
@@ -437,7 +446,7 @@ fn run_cli() -> Result<(), CliError> {
     let Some(known) = command.and_then(flags_of) else {
         let got = command.unwrap_or("(none)");
         return Err(CliError::Input(format!(
-            "unknown command: {got}; expected \"standings\", \"clinch\", \"scenarios\", \"reprove\" or \"identity\""
+            "unknown command: {got}; expected \"standings\", \"clinch\", \"scenarios\", \"reprove\", \"digest\" or \"identity\""
         )));
     };
     let flags = Flags::read(command.unwrap_or_default(), &known, &args[1..])?;
@@ -554,6 +563,11 @@ fn run_cli() -> Result<(), CliError> {
             };
             write_output(&out, &empty_summary, out_path)
         }
+        Some("digest") => {
+            let input: StandingsInput = read_input_json(in_path)?;
+            let out = serde_json::json!({ "schema": "standings-digest/1", "input_digest": input_digest(&input) });
+            write_output(&out, &empty_summary, out_path)
+        }
         Some("identity") => {
             let out = serde_json::json!({
                 "schema": "standings-identity/1",
@@ -566,7 +580,7 @@ fn run_cli() -> Result<(), CliError> {
             });
             write_output(&out, &empty_summary, out_path)
         }
-        _ => unreachable!("a command with flags is one of the five"),
+        _ => unreachable!("a command with flags is one of the six"),
     }
 }
 
@@ -733,6 +747,8 @@ mod tests {
         refused("clinch", "--regions 3", "no flag --regions");
         refused("reprove", "--total-ms 5", "no flag --total-ms");
         refused("identity", "--in a.json", "no flag --in");
+        refused("digest", "--workers 2", "no flag --workers");
+        assert_eq!(read("digest", "--in a.json").unwrap().text("--in"), Some("a.json"));
         assert_eq!(read("identity", "--out b.json").unwrap().text("--out"), Some("b.json"));
         refused("scenarios", "stray", "no flag stray");
         refused("scenarios", "--workers 2 --workers 3", "given twice");
@@ -756,6 +772,7 @@ mod tests {
         for solver in [false, true] {
             let summary = serde_json::to_value(summary_of(&output(solver))).expect("a summary");
             assert_eq!(summary["solver"], serde_json::json!(solver));
+            assert_eq!(summary["input_digest"], serde_json::json!("x"));
             assert_eq!((summary["week"].as_i64(), summary["games"].as_u64(), summary["faults"].as_array().map(Vec::len)), (Some(17), Some(2), Some(1)));
         }
     }
