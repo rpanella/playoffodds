@@ -5,6 +5,7 @@
 //!     [--regions N] [--points N] <week>...
 //! gate regions [--regions N] [--points N] [--seed N] [--team ID] [--total-ms N] [--workers N] [--jobs N] <what>...
 //! gate repeat [--total-ms N] [--workers N] [--jobs N] <week>...
+//! gate resume [--stop-ms N] [--total-ms N] [--workers N] [--jobs N] [--from DIR] [--ways N] [--probes N] <week>...
 //!
 //! gate quick | full [--jobs N] [--workers N] [--total-ms N] [--keep DIR]
 //!
@@ -37,6 +38,18 @@
 //! compared nothing and fails. Wherever the gate reads an output of the engine it reads it strictly: no field
 //! twice.
 //!
+//! `resume` runs the engine on each week with a stop after `--stop-ms` (ten seconds unless told otherwise), then
+//! again from that run's output, handed over with the input as the site hands it over, and holds the run that went
+//! on against two others. Each run is handed the week's statuses, as a run on the site is. Against the stopped run: a list that was finished is written the same, and every way of
+//! a list that was not is still inside that list. Against a run that was never stopped (made here, or read from
+//! `--from DIR`; one that itself started from an earlier run is refused): as `repeat` compares two runs. The run
+//! that went on also has to say that it started from the stopped one, to report no fault, and to pass the checker
+//! as an output of `weeks --check` does, which holds what each list says of its proofs against its ways. A line
+//! says how many lists the stop found unfinished, how many of those held a way, and how many of those went on: the
+//! next run says it started the list from earlier ways, finished it, and wrote it as the run that was never stopped
+//! wrote it, finished. Only those have shown that a list goes on from what it held, so a command that has none of
+//! them in all its weeks fails: it has tested nothing of going on.
+//!
 //! The engine's solver runs in a helper under Python with the OR-tools version of `standings-clinch/requirements.txt`.
 //! Name that Python in `STANDINGS_PYTHON` unless `python3` or `python` on the path has it. Without it the row test
 //! reports every question as unanswered.
@@ -65,7 +78,9 @@ use standings_gate::asks::{AskCheckOptions, AskReport, ask_check};
 use standings_gate::check::{CheckOptions, check_output};
 use std::collections::HashMap;
 
-use standings_gate::lists::{ListReport, RepeatReport, compare_lists, compare_runs, compare_statuses, faults_of, load_expected, strict_output};
+use standings_gate::lists::{
+    ListReport, RepeatReport, ResumeReport, compare_lists, compare_resumed, compare_runs, compare_statuses, faults_of, load_expected, strict_output,
+};
 use standings_gate::regions::{RegionOptions, RegionReport, check_regions};
 use standings_gate::rows::{RowOptions, RowReport, replay, row_test};
 use standings_gate::{data_dir, data_names, input_path, load_input, load_season, read_text};
@@ -89,9 +104,9 @@ impl Args {
     }
 }
 
-const VALUE_FLAGS: [&str; 17] = [
+const VALUE_FLAGS: [&str; 18] = [
     "--samples", "--seed", "--team", "--jobs", "--fails", "--ways", "--probes", "--findings", "--total-ms", "--workers", "--from", "--keep",
-    "--keep-per-list", "--counterexamples", "--rounds", "--regions", "--points",
+    "--keep-per-list", "--counterexamples", "--rounds", "--regions", "--points", "--stop-ms",
 ];
 const PLAIN_FLAGS: [&str; 5] = ["--learned", "--full", "--check", "--less-used-first", "--every-pair"];
 
@@ -721,6 +736,124 @@ fn repeat_with(args: &Args, several: Option<&HashMap<String, String>>) -> Result
     Ok(!total.failed())
 }
 
+/// One week of `resume`: the run that went on, held against the stopped run it started from and against the run
+/// that was never stopped.
+fn one_resume(name: &str, args: &Args) -> Result<(ResumeReport, RepeatReport), String> {
+    let season = load_season(name)?;
+    let expected = load_expected(&season)?;
+    let input = read_text(&input_path(name)?)?;
+    let total_ms = args.number("--total-ms", 240_000);
+    let flags = |ms: u64| ["--workers".to_string(), args.number("--workers", 4).to_string(), "--total-ms".to_string(), ms.to_string()];
+    let read = |which: &str, text: &str| strict_output(text).map_err(|e| format!("{name}: the output of the run that {which}: {e}"));
+
+    // Each run is handed the statuses, as the site hands them to a run: a run that is stopped before it has worked
+    // them out itself writes a list for every team, target and outcome, most of which the week does not have.
+    let status_run = read("worked out the statuses", &engine_text("clinch", &input, &[])?)?;
+    if let Some(fault) = faults_of(&status_run).map_err(|why| format!("{name}: the status run: {why}"))?.first() {
+        return Err(format!("{name}: the status run reports a fault: {fault}"));
+    }
+    let statuses = status_run.get("statuses").filter(|statuses| statuses.is_array()).ok_or_else(|| format!("{name}: the status run has no statuses"))?.to_string();
+    let body = input.trim_end().strip_suffix('}').ok_or_else(|| format!("{name}: the input is not one JSON object"))?;
+    let with_statuses = format!("{body},\"clinch_statuses\":{statuses}}}");
+
+    // The run that was never stopped. One that started from an earlier run is no such run.
+    let whole = match args.value("--from") {
+        Some(dir) => kept_text(dir, name, "scenarios")?,
+        None => engine_text("scenarios", &with_statuses, &flags(total_ms))?,
+    };
+    let whole_doc = read("was never stopped", &whole)?;
+    season.made(&whole_doc)?;
+    if whole_doc["earlier"].as_array().is_some_and(|sources| sources.iter().any(|source| source["used"] == true)) {
+        return Err(format!("{name}: the run that is to stand for one that was never stopped started from an earlier run"));
+    }
+
+    // The stopped run goes over as the site hands a run over: the input it was made from and the output as it
+    // was printed, beside the input of the run that goes on.
+    let stopped = engine_text("scenarios", &with_statuses, &flags(args.number("--stop-ms", 10_000)))?;
+    let with_the_stopped_run = format!(
+        "{body},\"clinch_statuses\":{statuses},\"earlier_scenarios\":[{{\"id\":\"stopped\",\"input\":{},\"output\":{stopped}}}]}}",
+        input.trim_end()
+    );
+    let went_on = engine_text("scenarios", &with_the_stopped_run, &flags(total_ms))?;
+    let went_on_doc = read("went on", &went_on)?;
+
+    let mut kept = ResumeReport::default();
+    compare_resumed(&season, &expected, &stopped, &went_on, &whole, &mut kept)?;
+    let mut against_whole = RepeatReport::default();
+    compare_runs(&season, &expected, &whole, &went_on, &mut against_whole)?;
+    // A run that did not start from the stopped one has compared nothing of what this is about.
+    let said = &went_on_doc["earlier"];
+    if said[0]["id"] != "stopped" || said[0]["used"] != true {
+        kept.differences.push(format!("{name}: the run that was to go on did not start from the stopped run: {said}"));
+    }
+    // What each of its lists says of its proofs has to fit its ways, and its ways have to hold: the checker.
+    let opts = CheckOptions {
+        max_ways: args.number("--ways", 200) as usize,
+        max_probes: args.number("--probes", 300) as usize,
+        seed: args.number("--seed", 1),
+        team: None,
+        every_pair: false,
+    };
+    let checked = check_output(&season, &went_on_doc, &opts)?;
+    if checked.false_ways + checked.suspects + checked.badly_written > 0 {
+        kept.differences.push(format!(
+            "{name}: the checker on the run that went on: false ways {} suspects {} badly written {} ({})",
+            checked.false_ways,
+            checked.suspects,
+            checked.badly_written,
+            checked.findings.iter().take(3).cloned().collect::<Vec<_>>().join("; ")
+        ));
+    }
+    Ok((kept, against_whole))
+}
+
+fn resume(args: &Args) -> Result<bool, String> {
+    let names = expand(&args.rest);
+    if names.is_empty() {
+        return Err("resume: name weeks or single weeks".to_string());
+    }
+    let done = for_each_name(&names, args.number("--jobs", 2) as usize, |name| one_resume(name, args));
+    let words = |kept: &ResumeReport, whole: &RepeatReport| {
+        format!(
+            "the stop found {} lists unfinished, {} of them with ways, {} of those went on and were finished as in the whole run | against the whole run: lists {} complete in both {} the same {} not finished by the whole run {} by the run that went on {} by neither {} | differences {}",
+            kept.unfinished,
+            kept.with_ways,
+            kept.finished_from_ways,
+            whole.lists,
+            whole.compared,
+            whole.same,
+            whole.first_stopped,
+            whole.second_stopped,
+            whole.both_stopped,
+            kept.differences.len() + whole.differences.len()
+        )
+    };
+    let (mut total, mut total_whole) = (ResumeReport::default(), RepeatReport::default());
+    for (i, result) in done.into_iter().enumerate() {
+        let (kept, whole) = result?;
+        println!("resume {}: {}", names[i], words(&kept, &whole));
+        for line in kept.differences.iter().chain(&whole.differences).take(12) {
+            println!("  {}", line.chars().take(220).collect::<String>());
+        }
+        total.unfinished += kept.unfinished;
+        total.with_ways += kept.with_ways;
+        total.finished_from_ways += kept.finished_from_ways;
+        total.differences.extend(kept.differences);
+        total_whole.lists += whole.lists;
+        total_whole.compared += whole.compared;
+        total_whole.same += whole.same;
+        total_whole.first_stopped += whole.first_stopped;
+        total_whole.second_stopped += whole.second_stopped;
+        total_whole.both_stopped += whole.both_stopped;
+        total_whole.differences.extend(whole.differences);
+    }
+    println!("resume TOTAL: {}", words(&total, &total_whole));
+    if total.finished_from_ways == 0 {
+        println!("  no list that the stop left with ways went on and was finished as in the whole run: nothing of going on was tested (another --stop-ms?)");
+    }
+    Ok(total.differences.is_empty() && !total_whole.failed() && total.finished_from_ways > 0)
+}
+
 /// A tier of the gate: the row test, the question check, then the weeks with the checker and the region test, the
 /// weeks run again with one worker, and the region test on the small seasons. Each runs even when one before it
 /// finds something.
@@ -772,7 +905,7 @@ fn tier(full: bool, args: &Args) -> Result<bool, String> {
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let Some(command) = argv.first() else {
-        eprintln!("usage: gate rows|ask|check|weeks|repeat|regions|quick|full|input ... (see the head of crates/standings-gate/src/main.rs)");
+        eprintln!("usage: gate rows|ask|check|weeks|repeat|resume|regions|quick|full|input ... (see the head of crates/standings-gate/src/main.rs)");
         return ExitCode::from(2);
     };
     let result = parse(&argv[1..]).and_then(|args| match command.as_str() {
@@ -781,6 +914,7 @@ fn main() -> ExitCode {
         "check" => check(&args),
         "weeks" => weeks(&args),
         "repeat" => repeat(&args),
+        "resume" => resume(&args),
         "regions" => regions(&args),
         "quick" => tier(false, &args),
         "full" => tier(true, &args),

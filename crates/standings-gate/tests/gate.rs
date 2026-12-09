@@ -12,7 +12,9 @@ use standings_clinch::{
 use standings_gate::asks::{AskCheckOptions, ask_check};
 use standings_core::{ClinchTarget, GameStatus, Outcome, StandingsInput, verify_completion};
 use standings_gate::check::{CheckOptions, check_output};
-use standings_gate::lists::{ListReport, RepeatReport, all_inside, compare_lists, compare_runs, compare_statuses, load_expected, strict_output};
+use standings_gate::lists::{
+    ListReport, RepeatReport, ResumeReport, all_inside, compare_lists, compare_resumed, compare_runs, compare_statuses, load_expected, strict_output,
+};
 use standings_gate::regions::{RegionOptions, check_regions};
 use standings_gate::rows::{RowOptions, replay, row_test};
 use standings_gate::{Season, data_dir, data_names, input_path, load_season, mask_of, parse_results, read_input, read_text};
@@ -791,6 +793,96 @@ fn a_second_run_writes_the_same_lists() {
         assert!(serde_json::from_str::<Value>(&twice).is_ok(), "it is JSON");
         assert!(strict_output(&twice).unwrap_err().contains("twice") && compare(&first_text, &twice).is_err());
     }
+}
+
+/// What `gate resume` holds against the stopped run. Lists of 2021 week 18 stand for the runs: a list that the
+/// stopped run had finished has to be written the same by the run that went on; a list it had not finished keeps
+/// its ways, has to be started from them where it held any, and counts as one that went on only where the next run
+/// finished it as the run that was never stopped did; a fault of the stopped run is a finding.
+#[test]
+fn the_run_that_goes_on_is_held_against_the_stopped_run() {
+    let season = load_season("2021w18").unwrap();
+    let input = read_input(&input_path("2021w18").unwrap()).unwrap();
+    let options = ScenarioOptions { teams: Some(vec!["nfl-pit".to_string()]), total_time_limit: Some(Duration::from_secs(120)), workers: 2, ..ScenarioOptions::default() };
+    let whole = compute_scenarios(&input, &options).unwrap();
+    // The runs here are of Pittsburgh's lists alone, so those are the lists to expect.
+    let mut expected = load_expected(&season).unwrap();
+    expected.lists.retain(|list| list.key.starts_with("nfl-pit "));
+    assert_eq!(expected.lists.len(), whole.scenarios.len());
+    let at = whole.scenarios.iter().position(|l| l.complete && l.alternatives.len() > 1).expect("Pittsburgh has a list of several ways");
+    let printed = |out: &ScenariosOutput| serde_json::to_string(out).unwrap();
+    let held = |stopped: &ScenariosOutput, went_on: &ScenariosOutput, reference: &ScenariosOutput| {
+        let mut report = ResumeReport::default();
+        compare_resumed(&season, &expected, &printed(stopped), &printed(went_on), &printed(reference), &mut report).unwrap();
+        report
+    };
+    let changed = |change: &dyn Fn(&mut ScenariosOutput)| {
+        let mut other = whole.clone();
+        change(&mut other);
+        other
+    };
+    let counts = |report: &ResumeReport| (report.differences.len(), report.unfinished, report.with_ways, report.finished_from_ways);
+
+    // Nothing was stopped: every list is carried whole.
+    assert_eq!(counts(&held(&whole, &whole, &whole)), (0, 0, 0, 0));
+    // The stop found the list unfinished with one of its ways. The next run says it started the list from an
+    // earlier way and finished it as the whole run did: the list went on.
+    let with_one_way = changed(&|out| {
+        out.scenarios[at].complete = false;
+        out.scenarios[at].alternatives.truncate(1);
+    });
+    let went_on = changed(&|out| out.scenarios[at].earlier_ways = Some(1));
+    assert_eq!(counts(&held(&with_one_way, &went_on, &whole)), (0, 1, 1, 1));
+    // The next run does not say that it started the list from earlier ways: it started again, which is a finding.
+    let report = held(&with_one_way, &whole, &whole);
+    assert_eq!((report.unfinished, report.with_ways, report.finished_from_ways), (1, 1, 0));
+    assert!(report.differences.iter().any(|d| d.contains("did not start it from them")), "{:?}", report.differences);
+    // The whole run did not finish the list, so there is nothing to hold the list that went on against.
+    let unfinished_reference = changed(&|out| out.scenarios[at].complete = false);
+    assert_eq!(counts(&held(&with_one_way, &went_on, &unfinished_reference)), (0, 1, 1, 0));
+    // The stop found it without a way: it starts again, which shows nothing of going on and is no finding.
+    let without_a_way = changed(&|out| {
+        out.scenarios[at].complete = false;
+        out.scenarios[at].alternatives.clear();
+    });
+    assert_eq!(counts(&held(&without_a_way, &whole, &whole)), (0, 1, 0, 0));
+    // The next run did not finish the list either: it still has to hold the way.
+    let stopped_again = changed(&|out| {
+        out.scenarios[at].complete = false;
+        out.scenarios[at].alternatives.truncate(1);
+        out.scenarios[at].earlier_ways = Some(1);
+    });
+    assert_eq!(counts(&held(&with_one_way, &stopped_again, &whole)), (0, 1, 1, 0));
+    let lost_the_way = changed(&|out| {
+        out.scenarios[at].complete = false;
+        out.scenarios[at].alternatives.clear();
+        out.scenarios[at].earlier_ways = Some(1);
+    });
+    let report = held(&with_one_way, &lost_the_way, &whole);
+    assert!(report.differences.iter().any(|d| d.contains("is not inside the list of the run that went on")), "{:?}", report.differences);
+    // A finished list that the next run writes otherwise, or does not finish, or does not have.
+    for other in [changed(&|out| out.scenarios[at].alternatives.truncate(1)), with_one_way.clone()] {
+        let report = held(&whole, &other, &whole);
+        assert!(report.differences.iter().any(|d| d.contains("not written the same")), "{:?}", report.differences);
+    }
+    let report = held(&whole, &changed(&|out| drop(out.scenarios.remove(at))), &whole);
+    assert!(report.differences.iter().any(|d| d.contains("does not have")), "{:?}", report.differences);
+    // A fault of the stopped run.
+    let report = held(&changed(&|out| out.faults.push("a fault".to_string())), &whole, &whole);
+    assert!(report.differences.iter().any(|d| d.contains("the stopped run reports a fault")), "{:?}", report.differences);
+    // A stopped run without one of the lists, and one with a list twice: neither is the run the other went on from.
+    let report = held(&changed(&|out| drop(out.scenarios.remove(at))), &went_on, &whole);
+    assert!(report.differences.iter().any(|d| d.contains("that the stopped run does not have")), "{:?}", report.differences);
+    let twice = changed(&|out| {
+        let again = out.scenarios[at].clone();
+        out.scenarios.push(again);
+    });
+    let mut report = ResumeReport::default();
+    assert!(compare_resumed(&season, &expected, &printed(&twice), &printed(&went_on), &printed(&whole), &mut report).is_err_and(|why| why.contains("twice")));
+    // A list that every run leaves out: nothing would compare it, so it is held against what the week is to have.
+    let without = changed(&|out| drop(out.scenarios.remove(at)));
+    let report = held(&without, &without, &without);
+    assert!(report.differences.iter().any(|d| d.contains("a list the week is expected to have")), "{:?}", report.differences);
 }
 
 /// The re-proof that a solver-backed claim waits for, which only searches. At the start of 2021 week 18 the Giants

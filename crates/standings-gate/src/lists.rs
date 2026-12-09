@@ -5,7 +5,7 @@
 //! engine's list; where the prototype of the rebuild finished such a list, that list is kept too (`other`), marked as
 //! having no independent source.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use serde::de::{Deserialize, Deserializer, Error, MapAccess, SeqAccess, Visitor};
@@ -427,11 +427,100 @@ impl RepeatReport {
     }
 }
 
+/// What a run that went on from a stopped run kept of it.
+#[derive(Default)]
+pub struct ResumeReport {
+    /// The lists the stop found unfinished; of those, the lists that held a way by then; and of those, the lists
+    /// that went on from what they held and were finished as the run that was never stopped finished them. Only
+    /// the last show that a list goes on from what it held: a list without a way starts again, and a list that is
+    /// not finished, or has no finished list to be held against, shows nothing yet.
+    pub unfinished: usize,
+    pub with_ways: usize,
+    pub finished_from_ways: usize,
+    pub differences: Vec<String>,
+}
+
+/// Holds the output of a run that went on against the output of the stopped run it started from, each as the text
+/// the engine printed. A list the stopped run had finished is carried whole: it is written the same. A list the
+/// stop found unfinished keeps what it held: each of its ways lies inside the ways of the same list in the run that
+/// went on, whether that run finished the list or not, so that no way that was written is gone from the next
+/// output; and where it held a way, the run that went on has to say that it started the list from earlier ways
+/// (`earlier_ways`), or it started the list again. A fault that the stopped run reports is a finding, and so is a
+/// list that the run that went on does not have.
+///
+/// `whole` is the output of the run that was never stopped. It is not compared here (`compare_runs` does that); it
+/// decides which lists count as having gone on: those that the run that went on finished and wrote as the whole run
+/// wrote them, finished. The stopped run has to have the lists the week is expected to have, each once, and the run
+/// that went on the same lists.
+pub fn compare_resumed(season: &Season, expected: &Expected, stopped: &str, went_on: &str, whole: &str, report: &mut ResumeReport) -> Result<(), String> {
+    let name = &season.name;
+    let ((before, faults), (after, _), (reference, _)) = (lists_as_written(season, stopped)?, lists_as_written(season, went_on)?, lists_as_written(season, whole)?);
+    for fault in faults {
+        report.differences.push(format!("{name}: the stopped run reports a fault: {fault}"));
+    }
+    let mut of_after: HashMap<&str, &ListAsWritten> = HashMap::new();
+    for list in &after {
+        if of_after.insert(list.key.as_str(), list).is_some() {
+            return Err(format!("{name}: the run that went on has the list {} twice", list.key));
+        }
+    }
+    let of_reference: HashMap<&str, &ListAsWritten> = reference.iter().map(|list| (list.key.as_str(), list)).collect();
+    // The two runs were handed the same statuses, so they have the same lists, each once. A stopped run with a list
+    // twice or a list missing is not the run the other went on from, and nothing is counted on it.
+    let mut seen: HashSet<&str> = HashSet::new();
+    for list in &before {
+        if !seen.insert(list.key.as_str()) {
+            return Err(format!("{name}: the stopped run has the list {} twice", list.key));
+        }
+    }
+    for list in after.iter().filter(|list| !seen.contains(list.key.as_str())) {
+        report.differences.push(format!("{name} {}: a list of the run that went on that the stopped run does not have", list.key));
+    }
+    // And they are the week's lists: one that all the runs leave out would be compared nowhere.
+    for list in expected.lists.iter().filter(|list| !seen.contains(list.key.as_str())) {
+        report.differences.push(format!("{name} {}: a list the week is expected to have, which the stopped run does not have", list.key));
+    }
+    for x in &before {
+        let Some(&y) = of_after.get(x.key.as_str()) else {
+            report.differences.push(format!("{name} {}: a list of the stopped run that the run that went on does not have", x.key));
+            continue;
+        };
+        let (ways_x, ways_y) = match (&x.ways, &y.ways) {
+            (Ok(ways_x), Ok(ways_y)) => (ways_x, ways_y),
+            (Err(why), _) | (_, Err(why)) => {
+                report.differences.push(format!("{name} {}: {why}", x.key));
+                continue;
+            }
+        };
+        if x.complete {
+            if !y.complete || x.ways_text.get() != y.ways_text.get() {
+                report.differences.push(format!("{name} {}: finished by the stopped run, and not written the same by the run that went on", x.key));
+            }
+            continue;
+        }
+        report.unfinished += 1;
+        if !ways_x.is_empty() {
+            report.with_ways += 1;
+            if y.earlier_ways == 0 {
+                report.differences.push(format!("{name} {}: the stopped run held ways of the list, and the run that went on did not start it from them", x.key));
+            }
+            let as_the_whole_run = of_reference.get(x.key.as_str()).is_some_and(|w| w.complete && y.complete && w.ways_text.get() == y.ways_text.get());
+            report.finished_from_ways += usize::from(y.earlier_ways > 0 && as_the_whole_run);
+        }
+        if !all_inside(ways_x, ways_y) {
+            report.differences.push(format!("{name} {}: a way the stopped run had written is not inside the list of the run that went on", x.key));
+        }
+    }
+    Ok(())
+}
+
 /// A list as an output has it: its ways as the text the engine wrote, and as the results they stand for, or why
 /// they cannot be read as ways of this engine.
 struct ListAsWritten {
     key: String,
     complete: bool,
+    /// How many ways of earlier runs the list started from, as the run says; none where it says nothing.
+    earlier_ways: usize,
     ways_text: Box<RawValue>,
     ways: Result<Vec<Cube>, String>,
 }
@@ -459,7 +548,11 @@ fn lists_as_written(season: &Season, output: &str) -> Result<(Vec<ListAsWritten>
         let ways = serde_json::from_str::<Vec<Value>>(ways_text.get())
             .map_err(|_| "ways that are not a list".to_string())
             .and_then(|ways| ways.iter().map(|way| plain_way(season, way)).collect());
-        lists.push(ListAsWritten { key, complete, ways_text, ways });
+        let earlier_ways = match list.get("earlier_ways") {
+            Some(count) => serde_json::from_str(count.get()).map_err(|_| of_run(format!("{key}: `earlier_ways` is not a count")))?,
+            None => 0,
+        };
+        lists.push(ListAsWritten { key, complete, earlier_ways, ways_text, ways });
     }
     Ok((lists, faults))
 }
