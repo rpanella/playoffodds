@@ -10,18 +10,50 @@ writes is `ok <version>`, or `bad <reason>` and it stops. After that it reads re
                                     with status 0 (limit reached), 2 or 4 (a solution follows) or 3 (infeasible)
   D <model>                         forget the model
 
-Anything it cannot do is answered with `E <reason>`, and it stops. It also stops when stdin closes.
+Anything it cannot do is answered with `E <reason>`, and it stops.
+
+It also stops when stdin ends, at once, whatever it is doing: the requests are read by a thread of their own (`read`),
+which ends the process when the stream does. That is how the engine stops a helper, and it is what happens when the
+engine is gone, since the engine alone holds the other end. A solve does not look at stdin, so a helper that read its
+requests between solves would go on to the end of the solve it is in, for an engine that no longer wants the answer or
+is no longer there; and whatever stands between the engine and this process (a launcher, a wrapper) may be stopped by
+the engine without this process being stopped with it.
 """
+import os
+import queue
 import sys
+import threading
 
 
 def main():
     out = sys.stdout.buffer
-    inp = sys.stdin.buffer
+    requests = queue.Queue()
 
     def say(text):
         out.write(text.encode("utf-8", "replace") + b"\n")
         out.flush()
+
+    def read():
+        inp = sys.stdin.buffer
+        try:
+            while True:
+                line = inp.readline()
+                if not line:
+                    break
+                f = line.split()
+                text = None
+                if f and f[0] == b"A":
+                    text = inp.read(int(f[2]))
+                    if len(text) < int(f[2]):
+                        break
+                requests.put((f, text))
+        except Exception as error:
+            requests.put(error)
+            return
+        os._exit(0)
+
+    # Before anything that takes time: the engine may be gone while OR-tools is still loading.
+    threading.Thread(target=read, daemon=True).start()
 
     try:
         import ortools
@@ -44,10 +76,10 @@ def main():
 
     try:
         while True:
-            line = inp.readline()
-            if not line:
-                return
-            f = line.split()
+            request = requests.get()
+            if isinstance(request, Exception):
+                raise request
+            f, text = request
             op = f[0]
             if op == b"S":
                 m = model(f[1])
@@ -79,8 +111,7 @@ def main():
                     domain.clear()
                     domain.extend((int(f[i + 1]), int(f[i + 2])))
             elif op == b"A":
-                text = inp.read(int(f[2])).decode()
-                if not model(f[1]).merge_text_format(text):
+                if not model(f[1]).merge_text_format(text.decode()):
                     raise ValueError("the model text does not parse")
             elif op == b"D":
                 models.pop(f[1], None)
@@ -91,3 +122,7 @@ def main():
 
 
 main()
+# Not by returning: the thread that reads stdin is in the middle of a read, and Python does not end in good order
+# around a thread like that.
+sys.stdout.flush()
+os._exit(0)

@@ -395,7 +395,8 @@ impl IntModel {
                 self.effort_used += effort;
                 result
             }
-            Err(why) => {
+            Err((why, effort)) => {
+                self.effort_used += effort;
                 self.failure = Some(why);
                 SolveResult::Unknown
             }

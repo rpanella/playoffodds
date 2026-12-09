@@ -20,6 +20,7 @@ fn solve() -> (SolveResult, Option<String>) {
 #[test]
 fn a_helper_that_does_not_start_later_is_a_fault_of_its_solve() {
     assert!(solver_available(), "the CP-SAT helper must start (set STANDINGS_PYTHON)");
+    let python = std::env::var("STANDINGS_PYTHON").ok();
     // This thread takes the helper that the question started.
     assert_eq!(solve(), (SolveResult::Feasible, None));
 
@@ -34,4 +35,22 @@ fn a_helper_that_does_not_start_later_is_a_fault_of_its_solve() {
     assert!(solver_available());
     assert!(notices().is_empty(), "a run with a solver is not said to answer by search alone");
     assert_eq!(solve(), (SolveResult::Feasible, None), "the helper that runs goes on");
+
+    // A Python that fails as it starts says why on its own error stream. The engine reads that stream: what was
+    // written is in the reason, as much of it as a reason has room for, and none of it comes out on this process's
+    // error stream. Here the Python that helpers ran under is sent looking for its library where there is none.
+    let Some(python) = python else {
+        return;
+    };
+    // SAFETY: as above.
+    unsafe {
+        std::env::set_var("STANDINGS_PYTHON", python);
+        std::env::set_var("PYTHONHOME", "no-such-home");
+    }
+    let (result, failure) = std::thread::spawn(solve).join().unwrap();
+    let failure = failure.expect("a solve without a helper is a fault");
+    assert_eq!(result, SolveResult::Unknown);
+    assert!(failure.starts_with("the CP-SAT helper could not be started: ") && failure.contains("(it wrote: "), "{failure}");
+    assert!(failure.len() < 2400, "{} bytes", failure.len());
+    assert!(notices().is_empty(), "{:?}", notices());
 }
