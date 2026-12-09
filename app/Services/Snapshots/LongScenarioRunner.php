@@ -94,11 +94,13 @@ class LongScenarioRunner
             return;
         }
 
-        $earlier = $this->scenarios->earlier($snapshot, $input, $build);
+        // Read before anything is chosen to start from: a contradiction found from here on leaves this run's output
+        // behind it, as it does the outputs the run started from (`ScenarioOutputs`).
+        $epoch = ScenarioOutputs::epoch($snapshot);
+        $earlier = $this->scenarios->earlier($snapshot, $input, $build, $epoch);
         $output = $this->engine->scenariosLong(
             $input + ['clinch_statuses' => $this->scenarios->statuses($snapshot)] + ($earlier === [] ? [] : ['earlier_scenarios' => $earlier]),
             config()->integer('snapshots.scenarios.long.total_ms'),
-            config()->integer('snapshots.scenarios.long.memory_mb'),
             config()->integer('snapshots.scenarios.long.check_seconds'),
             $stopIf,
         );
@@ -107,9 +109,25 @@ class LongScenarioRunner
 
             return;
         }
-        ScenarioOutputs::put($snapshot, ScenarioOutputs::LONG, $output['json']);
-        // The engine's summary: week, games, lists, incomplete, by_solver, runtime_ms, earlier.
-        $this->settle($snapshot, Snapshot::LONG_SCENARIOS_DONE, $output['summary'] + ['standings_build' => $build]);
+        // Before anything of the run is kept: its output would be handed on under the build.
+        if (! $this->engine->madeBy($build, ($output['summary']['solver'] ?? false) === true)) {
+            throw new SnapshotException("The long scenarios run of snapshot {$snapshot->id} wasn't made by the standings build it was started under (the engine or its solver changed while it ran); its output isn't kept");
+        }
+        // Nor is an output kept that answers another input than this snapshot's: the engine names the input an
+        // output was made from, and a later run would be handed the two as a pair.
+        if (($output['summary']['input_digest'] ?? null) !== $this->engine->inputDigest($input)) {
+            throw new SnapshotException("The long scenarios run of snapshot {$snapshot->id} answers another input than the snapshot's; its output isn't kept");
+        }
+        // A list the engine contradicted itself on, or whose work failed: it isn't among the lists, and is a bug.
+        foreach ($output['summary']['faults'] ?? [] as $fault) {
+            report(new SnapshotException("The standings engine reports a fault in the long scenarios run of snapshot {$snapshot->id}: {$fault}"));
+        }
+        $kept = ScenarioOutputs::put($snapshot, ScenarioOutputs::LONG, $output['json'], $build, $epoch);
+        // The engine's summary (input_digest, week, games, lists, incomplete, by_solver, solver, faults, runtime_ms,
+        // earlier), and with it the record that makes the output the snapshot's.
+        if (! $this->settle($snapshot, Snapshot::LONG_SCENARIOS_DONE, $output['summary'] + $kept)) {
+            ScenarioOutputs::discard($kept['output_path']);
+        }
 
         // The current snapshot starts from it (unless one of its computations already did, or is still to finish:
         // that one asks again when it does).
@@ -170,19 +188,24 @@ class LongScenarioRunner
      *
      * @param  array<string, mixed>  $diagnostics
      * @param  list<string>  $from
+     * @return bool Whether it moved it.
      */
-    private function settle(Snapshot $snapshot, string $status, array $diagnostics, array $from = [Snapshot::LONG_SCENARIOS_RUNNING]): void
+    private function settle(Snapshot $snapshot, string $status, array $diagnostics, array $from = [Snapshot::LONG_SCENARIOS_RUNNING]): bool
     {
-        DB::transaction(function () use ($snapshot, $status, $diagnostics, $from): void {
+        $settled = DB::transaction(function () use ($snapshot, $status, $diagnostics, $from): bool {
             $locked = Snapshot::whereKey($snapshot->id)->lockForUpdate()->first();
             if ($locked === null || ! in_array($locked->long_scenarios_status, $from, true)) {
-                return;
+                return false;
             }
             $locked->update([
                 'long_scenarios_status' => $status,
                 'diagnostics' => array_merge($locked->diagnostics ?? [], ['long_scenarios' => $diagnostics]),
             ]);
+
+            return true;
         });
         $snapshot->refresh();
+
+        return $settled;
     }
 }

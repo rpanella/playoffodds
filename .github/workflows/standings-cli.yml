@@ -1,0 +1,114 @@
+# Builds the native standings engine (crates/) for the server and publishes it as a release named by a hash of the
+# sources it was built from (`node packages/cli/build.mjs --print-hash`). The deploy script downloads the release for
+# the commit it deploys (docs/deploy/forge.md), so the server never compiles Rust. A release that exists is never
+# built again: the same sources give the same name.
+#
+# Nothing is released that hasn't passed the quick tier of the gate (crates/standings-gate) as the binary to be
+# released: the row test, the question check, the checker and the region test on the weeks the engine finishes quickly
+# and on the small seasons, and the repeat-run check. The full tier, all 39 weeks, takes hours and is run on a
+# developer's machine before an engine change is pushed.
+name: Standings engine
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'crates/**'
+      - 'packages/cli/build.mjs'
+      - '.github/workflows/standings-cli.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: standings-engine
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build and release (linux-x86_64)
+    # The server's Ubuntu: a binary built here runs there.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Name the release by the sources
+        id: tree
+        run: |
+          set -euo pipefail
+          hash=$(node packages/cli/build.mjs --print-hash)
+          echo "hash=${hash}" >> "$GITHUB_OUTPUT"
+          echo "tag=standings-${hash}" >> "$GITHUB_OUTPUT"
+          if gh release view "standings-${hash}" > /dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.tree.outputs.exists != 'true'
+
+      - uses: Swatinem/rust-cache@v2
+        if: steps.tree.outputs.exists != 'true'
+        with:
+          workspaces: crates
+
+      - uses: actions/setup-python@v5
+        if: steps.tree.outputs.exists != 'true'
+        with:
+          python-version: '3.12'
+
+      # The solver's helper runs under this Python, with the one OR-tools version the engine accepts.
+      - name: Install the solver
+        if: steps.tree.outputs.exists != 'true'
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet -r crates/standings-clinch/requirements.txt
+          echo "STANDINGS_PYTHON=$(command -v python)" >> "$GITHUB_ENV"
+
+      - name: Test
+        if: steps.tree.outputs.exists != 'true'
+        working-directory: crates
+        run: cargo test --release --locked --workspace
+
+      - name: Build
+        if: steps.tree.outputs.exists != 'true'
+        working-directory: crates
+        run: cargo build --release --locked -p standings-cli -p standings-gate
+
+      # The gate runs the `standings` binary beside it, which is the one that is packaged below. It ends with a
+      # failure when any of its checks finds anything.
+      - name: Gate (quick tier)
+        if: steps.tree.outputs.exists != 'true'
+        working-directory: crates
+        run: ./target/release/gate quick --jobs 2 --workers 2
+
+      # The binary, a manifest that names the sources and the binary's sum (packages/cli/build.mjs checks it on the
+      # server), and the sums of both for the deploy script.
+      - name: Package
+        if: steps.tree.outputs.exists != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          cp crates/target/release/standings release/standings
+          chmod +x release/standings
+          sum=$(sha256sum release/standings | cut -d' ' -f1)
+          printf '{\n  "crates_hash": "%s",\n  "standings_sha256": "%s"\n}\n' "${{ steps.tree.outputs.hash }}" "${sum}" > release/standings-manifest.json
+          (cd release && sha256sum standings standings-manifest.json > SHA256SUMS)
+          # The engine says what it is, and that it has its solver.
+          ./release/standings identity | tee /dev/stderr | grep -q '"solver":"'
+          tar -czf standings-linux-x86_64.tar.gz -C release standings standings-manifest.json SHA256SUMS
+
+      - name: Release
+        if: steps.tree.outputs.exists != 'true'
+        run: |
+          set -euo pipefail
+          gh release create "${{ steps.tree.outputs.tag }}" standings-linux-x86_64.tar.gz \
+            --target "${GITHUB_SHA}" \
+            --title "Standings engine ${{ steps.tree.outputs.hash }}" \
+            --notes "The native standings engine built from the crates/ tree ${{ steps.tree.outputs.hash }} (commit ${GITHUB_SHA}), for linux-x86_64."

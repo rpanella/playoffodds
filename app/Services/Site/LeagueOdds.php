@@ -113,9 +113,10 @@ class LeagueOdds
                 'p_champion' => $o->p_champion,
                 'change_1d' => isset($before['1d'][$st->id]) ? $o->p_playoffs - $before['1d'][$st->id] : null,
                 'change_7d' => isset($before['7d'][$st->id]) ? $o->p_playoffs - $before['7d'][$st->id] : null,
+                // As they count now: a claim that rests on the solver is pending until a search has proved it.
                 'clinch' => $statuses->map(fn (ClinchStatus $c): array => [
-                    'status' => $c->status,
-                    'controls_destiny' => $sameResults ? $c->controls_destiny : null,
+                    'status' => $c->shownStatus(),
+                    'controls_destiny' => $sameResults ? $c->shownControlsDestiny() : null,
                 ])->all(),
                 'odds' => $o,
             ];
@@ -129,6 +130,11 @@ class LeagueOdds
      * in is out of date. Null while its job runs or if it failed. `carried` names the week before's last games
      * still to play when they're part of this week's scenarios (from Sunday evening on).
      *
+     * A way that rests on the solver is pending until a search has proved it: a list shows the ways that are proved,
+     * and counts as complete only once all of them are (`ClinchScenario::shownAlternatives`). A list for a target
+     * the team has clinched or is out of, as its statuses count now, is left out: it was computed while that was
+     * still pending.
+     *
      * @return array{week: int|null, carried: list<array{week: int|null, game: string}>, lists: list<array<string, mixed>>}|null
      */
     public function scenarios(Season $season, Snapshot $snapshot, ?SeasonTeam $team = null): ?array
@@ -137,12 +143,18 @@ class LeagueOdds
             return null;
         }
         $teams = $season->seasonTeams()->with('team')->get()->keyBy('id');
+        $settled = ClinchStatus::where('snapshot_id', $snapshot->id)
+            ->when($team !== null, fn ($q) => $q->where('season_team_id', $team?->id))
+            ->get()
+            ->filter(fn (ClinchStatus $c): bool => $c->shownStatus() !== ClinchStatus::ALIVE)
+            ->map(fn (ClinchStatus $c): string => "{$c->season_team_id}:{$c->target}");
         $rows = ClinchScenario::where('snapshot_id', $snapshot->id)
             ->when($team !== null, fn ($q) => $q->where('season_team_id', $team?->id))
             ->get()
+            ->reject(fn (ClinchScenario $sc): bool => $settled->contains("{$sc->season_team_id}:{$sc->target}"))
             // An empty complete list: it can't happen this week, which pages leave unsaid.
-            ->filter(fn (ClinchScenario $sc): bool => $sc->alternatives !== [] || ! $sc->complete);
-        $gameIds = $rows->flatMap(fn (ClinchScenario $sc): array => array_column(array_merge(...$sc->alternatives), 'game_id'))->unique()->values();
+            ->filter(fn (ClinchScenario $sc): bool => $sc->shownAlternatives() !== [] || ! $sc->shownComplete());
+        $gameIds = $rows->flatMap(fn (ClinchScenario $sc): array => array_column(array_merge(...$sc->shownAlternatives()), 'game_id'))->unique()->values();
         $games = Game::whereIn('id', $gameIds)->get()->keyBy('id');
         $targets = ['playoffs' => 0, 'division' => 1, 'top_seed' => 2];
         $carriedIds = $snapshot->diagnostics['scenarios']['carried'] ?? [];
@@ -163,13 +175,13 @@ class LeagueOdds
                     'outcome' => $sc->outcome,
                     'heading' => self::scenarioHeading($sc->outcome, $sc->target, $st->division),
                     'can' => self::scenarioHeading($sc->outcome, $sc->target, $st->division, after: 'can'),
-                    'complete' => $sc->complete,
+                    'complete' => $sc->shownComplete(),
                     // A carried game is flagged: its teams also play this week, so "ATL win" alone could be either.
                     'alternatives' => array_map(fn (array $alternative): array => array_map(fn (array $c): array => [
                         'text' => $teams[$c['season_team_id']]->team->abbreviation.' '.self::RESULT_WORDS[$c['result']],
                         'game' => self::gameLabel($games[$c['game_id']], $teams),
                         'carried' => in_array($c['game_id'], $carriedIds, true),
-                    ], $alternative), $sc->alternatives),
+                    ], $alternative), $sc->shownAlternatives()),
                 ];
             })->values()->all();
 

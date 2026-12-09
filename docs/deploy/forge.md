@@ -1,7 +1,8 @@
 # Deploying PlayoffOdds on Forge
 
-One AWS server managed by Forge runs everything: PHP, MySQL, Redis, Node (for the engine CLI), the queue
-worker and the scheduler (D28). Snapshot inputs live on the server's disk under `storage/app/private`.
+One AWS server managed by Forge runs everything: PHP, MySQL, Redis, Node (for the simulation), the standings
+engine with its Python helper, the queue workers and the scheduler (D28). Snapshot inputs live on the server's disk
+under `storage/app/private`.
 
 ## 1. Server
 
@@ -14,14 +15,35 @@ Create a server in Forge:
 | OS | Ubuntu 24.04 |
 | PHP | 8.5 |
 | Database | MySQL 8, with a database named `podds` |
-| Also | Redis and Node (Forge installs both; the engine needs Node 20 or later) |
+| Also | Redis and Node (Forge installs both; the simulation needs Node 20 or later), and Python 3 with `venv` |
 
 After it's provisioned, SSH in and check:
 
 ```bash
 node --version   # 20 or later
 which node       # use this path for NODE_BINARY below, usually /usr/bin/node
+python3 --version
 ```
+
+The standings engine (standings, clinch statuses, scenarios) is a native binary built from `crates/`. Its solver,
+OR-tools CP-SAT, runs in a helper under Python, and the engine accepts exactly one OR-tools version: the one in
+`crates/standings-clinch/requirements.txt`. Give it a virtual environment of its own, outside the releases, once:
+
+```bash
+sudo apt-get install -y python3-venv        # if `python3 -m venv` isn't there
+python3 -m venv /home/forge/standings-venv
+```
+
+The deploy script (section 4) installs the pinned version into it on every deploy, so a change of the pin arrives with
+the binary that asks for it. Without the helper the engine still answers, by search alone: slower, with more lists
+left incomplete and nothing wrong. `standings identity` says which it is (`"solver": "<version>"` or `null`).
+
+The binary itself is never compiled on the server. GitHub Actions builds it whenever `crates/` changes
+(`.github/workflows/standings-cli.yml`) and publishes it as the release `standings-<hash>`, named by a hash of the
+sources it was built from; the deploy script downloads the release for the commit it deploys and checks it. The
+workflow publishes nothing that hasn't passed the engine's tests and the quick tier of its gate
+(`crates/standings-gate`: the row test, the checker and the region test on the weeks the engine finishes quickly).
+The full tier, all 39 weeks, takes hours; run it before pushing a change to the engine (`gate full`).
 
 ## 2. Site
 
@@ -71,6 +93,10 @@ FILESYSTEM_DISK=local
 MAIL_MAILER=log
 
 NODE_BINARY=/usr/bin/node     # from `which node`
+STANDINGS_PYTHON=/home/forge/standings-venv/bin/python   # the Python of the standings engine's solver (section 1)
+# A fine-grained GitHub token with read-only Contents access to rpanella/playoffodds: the deploy script downloads
+# the standings engine's release with it.
+GITHUB_TOKEN=
 SNAPSHOT_SIMS=100000
 SNAPSHOT_AFTER_FINALS=game    # or `window`: one run per slate of games (D53)
 
@@ -85,7 +111,7 @@ SITE_BASIC_AUTH_PASSWORD=
 
 ## 4. Deploy script
 
-Forge's default zero-downtime Laravel script, with the SSR and engine builds added:
+Forge's default zero-downtime Laravel script, with the SSR build, the engine's tools and the solver's Python added:
 
 ```bash
 $CREATE_RELEASE()
@@ -96,7 +122,24 @@ $FORGE_COMPOSER install --no-dev --no-interaction --prefer-dist --optimize-autol
 
 npm ci
 npm run build:ssr      # the site's assets and the SSR bundle (Vite+); the Wayfinder plugin calls `php artisan`
-npm run build:cli      # the engine and standings CLIs into packages/cli/dist (gitignored)
+
+# The standings engine: the release built from this commit's crates/ (section 1), checked against its own list of
+# SHA-256 sums; then `build:cli` bundles the simulation and checks that the binary is the one for this tree.
+GITHUB_TOKEN=$(grep -E '^GITHUB_TOKEN=' .env | cut -d= -f2- | tr -d '"' | tr -d "'")
+CRATES_HASH=$(node packages/cli/build.mjs --print-hash)
+ASSET_URL=$(curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" \
+  "https://api.github.com/repos/rpanella/playoffodds/releases/tags/standings-${CRATES_HASH}" \
+  | $FORGE_PHP -r '$r = json_decode(stream_get_contents(STDIN), true); foreach ($r["assets"] ?? [] as $a) { if ($a["name"] === "standings-linux-x86_64.tar.gz") { echo $a["url"]; exit(0); } } exit(1);')
+mkdir -p packages/cli/dist
+curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/octet-stream" "$ASSET_URL" \
+  | tar -xz -C packages/cli/dist
+(cd packages/cli/dist && sha256sum -c SHA256SUMS)
+chmod +x packages/cli/dist/standings
+PODDS_SKIP_RUST_BUILD=1 npm run build:cli      # the tools into packages/cli/dist (gitignored)
+
+# The solver's Python, with the OR-tools version this binary asks for; then the engine has to say that it has it.
+/home/forge/standings-venv/bin/pip install --quiet -r crates/standings-clinch/requirements.txt
+STANDINGS_PYTHON=/home/forge/standings-venv/bin/python ./packages/cli/dist/standings identity | grep -q '"solver":"'
 
 $FORGE_PHP artisan optimize
 $FORGE_PHP artisan storage:link
@@ -114,6 +157,12 @@ $RESTART_QUEUES()
 `npm ci` alone, without Forge's `|| npm install` fallback, so a lockfile out of step with `package.json` fails the
 deploy instead of installing different versions.
 
+A deploy fails, before anything is activated, when the release for this commit's `crates/` isn't there yet (the
+workflow runs the gate's quick tier after a push that changes `crates/`, which takes a while; deploy again when it
+has finished), when the
+download isn't the file its sums name, when the binary isn't the one for this tree, and when the engine doesn't find
+its solver.
+
 ## 5. Scheduler and queue worker
 
 Set these up after the first deploy, once the site's `current` directory exists.
@@ -125,16 +174,19 @@ Set these up after the first deploy, once the site's `current` directory exists.
   connection `redis`:
   - queue `default`, timeout `600`: the after-finals checks queued by webhooks and polls, which publish odds and standings.
   - queue `clinch`, timeout `420`: the clinch searches queued after a publish with new results (02 §3 step 8), and
-    then that snapshot's clinching scenarios (step 9), then, when any of its eliminations rest on the HiGHS solver,
-    a search of those again without it (D73; a contradiction is logged as an error). Each takes up to about 3–4
-    minutes, so they have their own worker and never hold up an odds run. HiGHS comes from `npm ci` (a pinned
-    dependency, loaded at run time); the clinch diagnostics record `solver: false` if it failed to load. On the t3.small the two workers can run at once, one vCPU each; watch the
-    CPU credit balance on game days. A job that failed twice shows in `php artisan queue:failed`;
-    `php artisan queue:retry all` runs it again.
+    then that snapshot's clinching scenarios (step 9), then, when any of its claims rest on the engine's solver, a
+    search of those again without it (D73). Such a claim is pending until that search has confirmed it: pages show
+    nothing of it before, and a claim the search contradicts is never shown and is logged as an error. Each job takes
+    up to about 4–5 minutes, so they have their own worker and never hold up an odds run. The engine works on
+    `SNAPSHOT_ENGINE_WORKERS` lists at once (2 by default), each with a Python helper of its own for the solver; the
+    clinch and scenario diagnostics record `solver: false` when it ran without one. On the t3.small the two workers
+    can run at once; watch the CPU credit balance and the memory on game days. A job that failed twice shows in
+    `php artisan queue:failed`; `php artisan queue:retry all` runs it again.
   - connection `redis-long`, queue `scenarios-long`, timeout `45600`: the week's long scenarios run (D86), queued
     when a snapshot's scenarios job leaves a list incomplete, one a week. It runs the engine for up to 12 hours at the
-    lowest priority (`nice -n 19`) with a 1 GB heap (`SNAPSHOT_LONG_SCENARIOS_MEMORY_MB`), so the site and the other
-    workers come first, then has the clinch worker compute the current snapshot's lists again from it.
+    lowest priority (`nice -n 19`), so the site and the other workers come first, then has the clinch worker compute
+    the current snapshot's lists again from it. The engine has no memory limit of its own: its helpers and its lists
+    of ways take what they need, which on the 2 GB server has not been measured yet.
     `SNAPSHOT_LONG_SCENARIOS=false` turns it off. Its outcome is in the snapshot's `long_scenarios_status` and
     diagnostics (`long_scenarios`). One left `running` after a restart is queued again once by `snapshot:clinch`
     (after its limit and two hours), then marked failed; a failed one isn't retried, and the next snapshot with an
