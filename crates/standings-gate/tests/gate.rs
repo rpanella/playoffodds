@@ -902,11 +902,68 @@ fn the_re_proof_confirms_a_true_claim_and_contradicts_a_false_one() {
     assert_eq!(out.results.len(), claims.len());
     assert_eq!(out.results[0].answer, ReproveAnswer::Confirmed);
     assert_eq!(out.results[1].answer, ReproveAnswer::Contradicted);
+    assert!(out.results.iter().all(|r| r.fault.is_none() && r.searched));
+
+    // A contradiction comes with the whole completion: every game that was still to play, with its result. Put
+    // through the seeding code here, it is what it was found as. `finished` gives the season it ends, and whether
+    // the team won every game it had left.
+    let season = Season::from_input("2021w18", &input).unwrap();
+    let finished = |result: &standings_clinch::ReproveResult| {
+        let completion = result.results.as_ref().expect("a contradiction has its completion");
+        let team = season.idx.team_index[&result.team];
+        let mut state = season.baseline.clone();
+        let mut won_out = true;
+        for one in completion {
+            let g = season.idx.game_index[&one.game];
+            let (outcome, winner) = match one.result {
+                GameResult::Home => (Outcome::HomeWin, Some(season.idx.home[g])),
+                GameResult::Away => (Outcome::AwayWin, Some(season.idx.away[g])),
+                GameResult::Tie => (Outcome::Tie, None),
+            };
+            won_out &= (season.idx.home[g] != team && season.idx.away[g] != team) || winner == Some(team);
+            state.apply(&season.idx, g, outcome, None);
+        }
+        assert_eq!(completion.len(), season.open_games().len());
+        assert!(!state.result.contains(&Outcome::Unplayed), "every open game has a result");
+        (state, team, won_out)
+    };
+    let (state, lac, _) = finished(&out.results[1]);
+    assert!(verify_completion(&season.idx, &state, season.rules, lac, ClinchTarget::Playoffs, true, false, None), "the Chargers are in");
+
+    // A team that is alive and does not control its destiny: the claim that it does is contradicted by a
+    // completion in which it wins every game it has left and misses.
+    let statuses = compute_clinch(&input, &ClinchOptions { destiny: true, workers: 2, ..ClinchOptions::default() }).unwrap().statuses;
+    let not_its_own = statuses.iter().find(|s| s.target == ClinchTarget::Playoffs && s.controls_destiny == Some(false)).expect("a team that needs help");
+    let controls = ReproveClaim { team: not_its_own.team.clone(), target: ClinchTarget::Playoffs, question: Some(ClinchQuestion::ControlsDestiny), conditions: None };
+    let out = reprove_claims(&input, &[controls], &ReproveOptions::default()).unwrap();
+    assert_eq!(out.results[0].answer, ReproveAnswer::Contradicted, "{:?}", out.results[0].fault);
+    let (state, team, won_out) = finished(&out.results[0]);
+    assert!(won_out && verify_completion(&season.idx, &state, season.rules, team, ClinchTarget::Playoffs, false, false, None));
+
+    // The Chargers control their destiny: a win at Las Vegas puts them in. The claim with a condition on that game
+    // is asked with the win alone where the condition leaves it, and where the condition has them lose there is no
+    // completion in which they win out, so nothing contradicts the claim.
+    let at_las_vegas = input.games.iter().find(|g| g.week == Some(18) && g.home == "nfl-lv" && g.away == "nfl-lac").unwrap().id.clone();
+    let chargers_control = |results: Vec<GameResult>| ReproveClaim {
+        team: "nfl-lac".to_string(),
+        target: ClinchTarget::Playoffs,
+        question: Some(ClinchQuestion::ControlsDestiny),
+        conditions: Some(vec![ReproveGameCondition { game: at_las_vegas.clone(), results }]),
+    };
+    let claims = [chargers_control(vec![GameResult::Home]), chargers_control(vec![GameResult::Away, GameResult::Tie])];
+    let out = reprove_claims(&input, &claims, &ReproveOptions::default()).unwrap();
+    assert!(out.results.iter().all(|r| r.answer == ReproveAnswer::Confirmed && r.fault.is_none()), "{:?}", out.results);
 
     let no_time = ReproveOptions { search_time_limit: Some(Duration::ZERO), total_time_limit: Some(Duration::ZERO) };
     let out = reprove_claims(&input, &claims, &no_time).unwrap();
     assert_eq!(out.results.len(), claims.len());
     assert!(out.results.iter().all(|r| r.answer == ReproveAnswer::Undecided), "{:?}", out.results);
+    // And it says that it is undecided for want of time: the claim has not had its search.
+    assert!(out.results.iter().all(|r| !r.searched));
+    // A claim that is answered counts as searched, whatever time the run had left for it.
+    let short = ReproveOptions { search_time_limit: Some(Duration::from_secs(3600)), total_time_limit: Some(Duration::from_secs(60)) };
+    let out = reprove_claims(&input, &[eliminated("nfl-nyg")], &short).unwrap();
+    assert!(out.results[0].answer == ReproveAnswer::Confirmed && out.results[0].searched);
 
     // A claim that names a game twice can stand for no results at all, which nothing contradicts. It is refused,
     // as is a condition without a result.
@@ -915,6 +972,11 @@ fn the_re_proof_confirms_a_true_claim_and_contradicts_a_false_one() {
     let condition = |results: Vec<GameResult>| ReproveGameCondition { game: game.clone(), results };
     let once = reprove_claims(&input, &[with(vec![condition(vec![GameResult::Home])])], &ReproveOptions::default()).unwrap();
     assert_eq!(once.results[0].answer, ReproveAnswer::Contradicted);
+    // The completion lies inside the claim's condition.
+    let named = once.results[0].results.as_ref().unwrap().iter().find(|one| one.game == game).unwrap();
+    assert!(matches!(named.result, GameResult::Home));
+    let (state, lac, _) = finished(&once.results[0]);
+    assert!(verify_completion(&season.idx, &state, season.rules, lac, ClinchTarget::Playoffs, true, false, None));
     let twice = [with(vec![condition(vec![GameResult::Home]), condition(vec![GameResult::Away])])];
     assert!(reprove_claims(&input, &twice, &ReproveOptions::default()).unwrap_err().0.contains("twice"));
     let no_result = [with(vec![condition(Vec::new())])];
