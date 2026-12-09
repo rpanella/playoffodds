@@ -490,11 +490,7 @@ fn matches_unreduced_brute_force_oracle_across_all_19_random_seasons() {
         let input = random_season(seed, per_team, unplayed, nfc, same, now);
         let clinch_out = compute_clinch(
             &input,
-            &ClinchOptions {
-                total_time_limit: None,
-                destiny: true,
-                workers: 1,
-            },
+            &ClinchOptions { destiny: true, workers: 1, ..ClinchOptions::default() },
         )
         .unwrap();
         let sc_out = compute_scenarios(

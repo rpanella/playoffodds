@@ -72,9 +72,23 @@ pub(crate) fn take_over(parked: Parked) {
 }
 
 /// Takes the calling thread's helper from it, for the worker it leaves. A helper that still owes an answer is
-/// stopped and not handed on.
+/// stopped and not handed on. Neither is the helper of a thread that leaves its worker because its task panicked:
+/// the panic may have come while the next request was being put together, with the models to drop already taken
+/// off their list and the record of what the helper holds already brought up to date, and the helper would then
+/// hold what the engine no longer has on record for it. The worker's next task starts a helper of its own.
 pub(crate) fn hand_back() -> Parked {
-    Parked(HELPER.with(|cell| cell.borrow_mut().take()).filter(|helper| !helper.asked))
+    Parked(HELPER.with(|cell| cell.borrow_mut().take()).filter(|helper| !helper.asked && !std::thread::panicking()))
+}
+
+/// For a test: which helper the calling thread has, and whether a helper is still running.
+#[cfg(test)]
+pub(crate) fn helper_of_this_thread() -> Option<u64> {
+    HELPER.with(|cell| cell.borrow().as_ref().map(|helper| helper.uid))
+}
+
+#[cfg(test)]
+pub(crate) fn runs(helper: u64) -> bool {
+    dropped().contains_key(&helper)
 }
 
 /// For a test: how many dropped models the helper is still to be told of. `None`: there is no helper.
@@ -105,6 +119,15 @@ fn dropped() -> MutexGuard<'static, BTreeMap<u64, Vec<u32>>> {
     DROPPED.lock().unwrap_or_else(PoisonError::into_inner)
 }
 static AVAILABLE: OnceLock<bool> = OnceLock::new();
+/// What a program should tell whoever runs it, beside its output: that there is no solver, and why. It is not
+/// printed where it comes up. A command's error stream is read as one error when the command fails, so the
+/// command says these when it knows how it ended (`notices`).
+static NOTICES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// The notices that have come up since they were last asked for.
+pub fn notices() -> Vec<String> {
+    std::mem::take(&mut *NOTICES.lock().unwrap_or_else(PoisonError::into_inner))
+}
 
 /// Whether the solver can be used: a helper starts and has the right OR-tools version. Without it the engine
 /// answers by search alone.
@@ -113,10 +136,16 @@ pub fn solver_available() -> bool {
         if HELPER.with(|cell| cell.borrow().is_some()) {
             return true;
         }
-        let started = Helper::start();
-        let available = started.is_some();
-        *spare() = started;
-        available
+        match Helper::start() {
+            Ok(started) => {
+                *spare() = Some(started);
+                true
+            }
+            Err(why) => {
+                NOTICES.lock().unwrap_or_else(PoisonError::into_inner).push(format!("no solver, answering by search alone ({why})"));
+                false
+            }
+        }
     })
 }
 
@@ -133,7 +162,8 @@ pub fn solver_version() -> Option<&'static str> {
 }
 
 impl Helper {
-    fn start() -> Option<Self> {
+    /// Starts a helper. An error says what was tried and how each try ended.
+    fn start() -> Result<Self, String> {
         let named = std::env::var("STANDINGS_PYTHON").ok().filter(|p| !p.is_empty());
         let candidates: Vec<String> = match named {
             Some(python) => vec![python],
@@ -162,7 +192,7 @@ impl Helper {
             if stdout.read_line(&mut hello).is_ok() && hello.trim_end() == format!("ok {ORTOOLS_VERSION}") {
                 let uid = NEXT_UID.fetch_add(1, Ordering::Relaxed);
                 dropped().insert(uid, Vec::new());
-                return Some(Self {
+                return Ok(Self {
                     uid,
                     child,
                     stdin,
@@ -177,8 +207,7 @@ impl Helper {
             drop(stdin);
             let _ = child.wait();
         }
-        eprintln!("standings: no solver, answering by search alone ({})", tried.join("; "));
-        None
+        Err(tried.join("; "))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -304,12 +333,16 @@ impl Drop for Helper {
     }
 }
 
-fn ensure(slot: &mut Option<Helper>) -> Option<&mut Helper> {
+/// The calling thread's helper, started if it has none. An error says why it did not start.
+fn ensure(slot: &mut Option<Helper>) -> Result<&mut Helper, String> {
     if slot.is_none() {
         let waiting = spare().take();
-        *slot = waiting.or_else(Helper::start);
+        *slot = Some(match waiting {
+            Some(waiting) => waiting,
+            None => Helper::start()?,
+        });
     }
-    slot.as_mut()
+    Ok(slot.as_mut().expect("the slot was filled above"))
 }
 
 /// Why a helper did not answer a solve.
@@ -321,8 +354,9 @@ enum Failure {
 }
 
 /// Solves the model `rows` under `bounds` (one pair for each column) and returns the result with the deterministic
-/// time the solve used. Without a helper the result is `Unknown`. An error says why the solver could not be asked:
-/// its helper failed twice, or refused the model.
+/// time the solve used. Where there is no solver (`solver_available`) the result is `Unknown`. An error says why the
+/// solver that is there could not be asked: this thread's helper did not start, failed twice, or refused the model.
+/// That is a fault of this solve and not a run without a solver: the other workers' helpers go on.
 pub(crate) fn solve(
     remote: &mut Remote,
     rows: &[Row],
@@ -338,10 +372,9 @@ pub(crate) fn solve(
     HELPER.with(|cell| {
         let mut slot = cell.borrow_mut();
         // A helper that stops in the middle of a request is replaced once, and the model is sent again.
-        for attempt in 0..2 {
-            let Some(helper) = ensure(&mut slot) else {
-                break;
-            };
+        let mut lost_once = false;
+        loop {
+            let helper = ensure(&mut slot).map_err(|why| format!("the CP-SAT helper could not be started: {why}"))?;
             match helper.solve(remote, rows, bounds, preferred, limits, presolve, out) {
                 Ok(answer) => return Ok(answer),
                 Err(Failure::Refused(why)) => {
@@ -350,13 +383,13 @@ pub(crate) fn solve(
                 }
                 Err(Failure::Lost(why)) => {
                     *slot = None;
-                    if attempt == 1 {
+                    if lost_once {
                         return Err(format!("the CP-SAT helper failed twice on one solve: {why}"));
                     }
+                    lost_once = true;
                 }
             }
         }
-        Err("the CP-SAT helper could not be started again".to_string())
     })
 }
 

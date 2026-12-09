@@ -3,6 +3,7 @@
 //! run and takes its turns at the run's workers (`turns`).
 
 use std::collections::HashSet;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -34,6 +35,7 @@ use crate::implicants::{
     Cube, MASK_ANY, MASK_AWAY, MASK_HOME, MASK_TIE, absorb, allowed_count, covers, games_set, meets, prime_implicants,
 };
 use crate::points_bnb::{exact_combinatorial_search_game_only, exact_combinatorial_search_with_ties};
+use crate::panics;
 use crate::turns::{self, Workers};
 
 pub const CLINCH_METHOD: &str = "exact-tiebreaks@1";
@@ -251,15 +253,62 @@ pub struct ClinchOptions {
     /// The run is stopped after this time. A status that is not settled by then is left open and marked. Without
     /// it the run has no stop: it works until every status is settled.
     pub total_time_limit: Option<Duration>,
+    /// Where that time is counted from, when the caller began before the call (a command that first read its
+    /// input). Without it the time is counted from the call.
+    pub started_at: Option<Instant>,
     /// Whether "controls its own destiny" is asked for the teams that are alive.
     pub destiny: bool,
     pub workers: usize,
+    /// For the test of that path only: the work on this team's statuses panics.
+    #[doc(hidden)]
+    pub panic_for_test: Option<String>,
 }
 
 impl Default for ClinchOptions {
     fn default() -> Self {
-        Self { total_time_limit: None, destiny: false, workers: 1 }
+        Self { total_time_limit: None, started_at: None, destiny: false, workers: 1, panic_for_test: None }
     }
+}
+
+/// The statuses of one team as a task of a run (`team_statuses` at a worker). A panic in that work is a fault of
+/// the team: its statuses are left open, as after a fault in one of its questions, and the run goes on with the
+/// other teams. `panic_for_test` is the team whose work is to panic, for the test of this.
+#[allow(clippy::too_many_arguments)]
+fn team_statuses_as_a_task(
+    workers: &Arc<Workers>,
+    task: usize,
+    idx: &SeasonIndex,
+    baseline: &SeasonState,
+    rules: &RulesModule,
+    targets: &[ClinchTarget],
+    team: usize,
+    destiny: bool,
+    stop_at: Option<Instant>,
+    panic_for_test: Option<&str>,
+) -> TeamStatuses {
+    let done = catch_unwind(AssertUnwindSafe(|| {
+        workers.run(task, || {
+            if panic_for_test == Some(idx.team_ids[team].as_str()) {
+                panic!("a test asked for it");
+            }
+            team_statuses(idx, baseline, rules, targets, team, destiny, stop_at)
+        })
+    }));
+    done.unwrap_or_else(|panic| TeamStatuses {
+        statuses: targets
+            .iter()
+            .map(|&target| ClinchStatus {
+                team: idx.team_ids[team].clone(),
+                target,
+                status: ClinchState::Alive,
+                controls_destiny: None,
+                timed_out: true,
+                by_solver: false,
+                destiny_by_solver: false,
+            })
+            .collect(),
+        faults: vec![format!("{}: the work on its statuses panicked{}", idx.team_ids[team], panics::said(&*panic))],
+    })
 }
 
 /// The rounds of turns that "controls its own destiny" gets: none. It is an optional question (`Asker::probe`):
@@ -520,7 +569,7 @@ pub fn compute_clinch(
     input: &StandingsInput,
     opts: &ClinchOptions,
 ) -> Result<ClinchOutput, InputError> {
-    let started = Instant::now();
+    let started = opts.started_at.unwrap_or_else(Instant::now);
     let rules = select_rules(&input.league, input.season).map_err(InputError)?;
     let (idx, baseline) = prepare_season(input, Some(rules.conferences))?;
 
@@ -537,10 +586,12 @@ pub fn compute_clinch(
         let threads: Vec<_> = (0..idx.n)
             .map(|team| {
                 let (workers, idx, baseline, targets) = (&workers, &idx, &baseline, &targets);
-                scope.spawn(move || workers.run(team, || team_statuses(idx, baseline, rules, targets, team, opts.destiny, stop_at)))
+                scope.spawn(move || {
+                    team_statuses_as_a_task(workers, team, idx, baseline, rules, targets, team, opts.destiny, stop_at, opts.panic_for_test.as_deref())
+                })
             })
             .collect();
-        threads.into_iter().map(|thread| thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
+        threads.into_iter().map(panics::join).collect()
     });
     let faults: Vec<String> = teams.iter().flat_map(|team| team.faults.iter().cloned()).collect();
     let statuses: Vec<ClinchStatus> = teams.into_iter().flat_map(|team| team.statuses).collect();
@@ -676,6 +727,9 @@ pub struct ScenarioOptions {
     /// How many of the regions that a list found possible go into the output, spread over the run of the list.
     /// None unless a test run asks for them.
     pub regions: usize,
+    /// For the test of that path only: the work on this list panics.
+    #[doc(hidden)]
+    pub panic_for_test: Option<(String, ClinchTarget, ScenarioOutcome)>,
 }
 
 /// The week the lists are about: its number, its games in order, and the games of the week before that are still
@@ -853,8 +907,8 @@ pub fn compute_scenarios(
         }
     }
 
-    /// Says that a list lends nothing when its thread ends without a word, as it does when it panics: the lists
-    /// that wait for it are not to wait for ever.
+    /// Says that a list lends nothing when its thread ends without a word, as it does when its work panicked: the
+    /// lists that wait for it are not to wait for ever.
     struct NothingUnlessSaid<'b>(&'b Board, usize);
 
     impl Drop for NothingUnlessSaid<'_> {
@@ -902,7 +956,7 @@ pub fn compute_scenarios(
                     // a fault in them is its fault.
                     let own = match handed_in {
                         Some(_) => None,
-                        None => Some(workers.run(first_task, || team_statuses(idx, baseline, rules, targets, team, false, deadline))),
+                        None => Some(team_statuses_as_a_task(workers, first_task, idx, baseline, rules, targets, team, false, deadline, None)),
                     };
                     let statuses: &[ClinchStatus] = match (&own, handed_in) {
                         (Some(own), _) => &own.statuses,
@@ -945,7 +999,10 @@ pub fn compute_scenarios(
                                             })
                                             .collect()
                                     };
-                                    let solved = workers.run(first_task + 1 + at, || {
+                                    let solved = catch_unwind(AssertUnwindSafe(|| workers.run(first_task + 1 + at, || {
+                                        if opts.panic_for_test.as_ref().is_some_and(|(team, target, outcome)| team == team_id && *target == job.target && *outcome == job.outcome) {
+                                            panic!("a test asked for it");
+                                        }
                                         // From here the work of the list is counted, and the lists that wait for
                                         // its ways hear when it has become a long one.
                                         let heard_on = Arc::clone(board);
@@ -965,21 +1022,45 @@ pub fn compute_scenarios(
                                             deadline,
                                             opts.regions,
                                         )
-                                    });
-                                    // A list that ended in a fault lends nothing: one of its answers is wrong, and
-                                    // its ways are not written either.
-                                    board.post(at, if solved.scenario.fault.is_none() { Lends::Ways(Arc::new(solved.kept)) } else { Lends::Nothing });
-                                    solved.scenario
+                                    })));
+                                    match solved {
+                                        Ok(solved) => {
+                                            // A list that ended in a fault lends nothing: one of its answers is
+                                            // wrong, and its ways are not written either.
+                                            board.post(at, if solved.scenario.fault.is_none() { Lends::Ways(Arc::new(solved.kept)) } else { Lends::Nothing });
+                                            solved.scenario
+                                        }
+                                        // A panic in the work on one list is a fault of that list. It lends nothing
+                                        // (the guard above says so), it is not written, and the run goes on with
+                                        // the other lists.
+                                        Err(panic) => Scenario {
+                                            team: team_id.clone(),
+                                            target: job.target,
+                                            outcome: job.outcome,
+                                            complete: false,
+                                            alternatives: Vec::new(),
+                                            cubes: 0,
+                                            cegar_cuts: 0,
+                                            runtime_ms: 0,
+                                            earlier_ways: None,
+                                            by_solver: false,
+                                            ways_by_solver: Vec::new(),
+                                            solver_kept: Vec::new(),
+                                            search_kept: Vec::new(),
+                                            regions: None,
+                                            fault: Some(format!("the work on the list panicked{}", panics::said(&*panic))),
+                                        },
+                                    }
                                 })
                             })
                             .collect();
-                        threads.into_iter().map(|thread| thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
+                        threads.into_iter().map(panics::join).collect()
                     });
                     TeamLists { lists, status_faults: own.map_or_else(Vec::new, |own| own.faults) }
                 })
             })
             .collect();
-        threads.into_iter().map(|thread| thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
+        threads.into_iter().map(panics::join).collect()
     });
 
     let mut scenarios_out = Vec::new();

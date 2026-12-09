@@ -790,6 +790,9 @@ fn main() -> ExitCode {
         },
         other => Err(format!("unknown command {other}")),
     });
+    for notice in standings_clinch::cpsat::notices() {
+        eprintln!("gate: {notice}");
+    }
     match result {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(1),

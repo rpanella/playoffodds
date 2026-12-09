@@ -1,9 +1,13 @@
 //! Native `standings` CLI binary replacing `packages/cli/dist/standings.mjs`:
 //! - `standings [--trace]`
-//! - `clinch [--workers N]`
-//! - `scenarios [--workers N] [--total-ms MS]`
+//! - `clinch [--workers N] [--total-ms MS]`
+//! - `scenarios [--workers N] [--total-ms MS] [--regions N]`
 //! - `reprove`
 //! Supports `--in FILE` and `--out FILE` across all subcommands.
+//!
+//! A command takes the flags it has and no others: a flag it does not know, a flag given twice and a flag without
+//! its value are errors of the input. A run of `clinch` or `scenarios` works until it is done unless `--total-ms`
+//! gives it a stop; what is not settled by then is written as far as it got and marked.
 
 use std::ffi::c_void;
 use std::fs;
@@ -15,9 +19,10 @@ use std::time::{Duration, Instant};
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use standings_clinch::standings_core::{InputError, StandingsInput, compute_standings};
+use standings_clinch::cpsat::notices;
 use standings_clinch::{
     ClinchOptions, ClinchStatus, EarlierReport, EarlierScenarios, ReproveClaim, ReproveOptions,
-    ScenarioOptions, ScenariosOutput, compute_clinch, compute_scenarios, reprove_claims,
+    ScenarioOptions, ScenariosOutput, compute_clinch, compute_scenarios, panics, reprove_claims,
 };
 
 #[derive(Debug)]
@@ -79,30 +84,70 @@ struct ScenariosSummary {
     lists: usize,
     incomplete: usize,
     by_solver: usize,
+    /// The lists that are not among `lists` because the engine contradicted itself on them or the work on them
+    /// panicked, each named with what went wrong, as in the output.
+    faults: Vec<String>,
     runtime_ms: u64,
     earlier: Vec<EarlierReport>,
 }
 
-fn flag_text<'a>(flags: &'a [String], name: &str) -> Option<&'a str> {
-    let idx = flags.iter().position(|f| f == name)?;
-    let val = flags.get(idx + 1)?;
-    if val.starts_with("--") {
-        None
-    } else {
-        Some(val.as_str())
-    }
+/// The flags of a command, each with whether a value follows it. `None`: there is no such command.
+fn flags_of(command: &str) -> Option<Vec<(&'static str, bool)>> {
+    let own: &[(&str, bool)] = match command {
+        "standings" => &[("--trace", false)],
+        "clinch" => &[("--workers", true), ("--total-ms", true)],
+        "scenarios" => &[("--workers", true), ("--total-ms", true), ("--regions", true)],
+        "reprove" => &[],
+        _ => return None,
+    };
+    Some([("--in", true), ("--out", true)].into_iter().chain(own.iter().copied()).collect())
 }
 
-fn flag_count(flags: &[String], name: &str, fallback: u64) -> Result<u64, CliError> {
-    let Some(idx) = flags.iter().position(|f| f == name) else {
-        return Ok(fallback);
-    };
-    let raw = flags.get(idx + 1).map(|s| s.as_str()).unwrap_or("nothing");
-    match raw.parse::<u64>() {
-        Ok(v) if v >= 1 => Ok(v),
-        _ => Err(CliError::Input(format!(
-            "{name} needs a whole number, at least 1 (got {raw})"
-        ))),
+/// The flags a command was given. Each is one the command has, is given once, and has its value where it takes one.
+struct Flags(Vec<(&'static str, Option<String>)>);
+
+impl Flags {
+    fn read(command: &str, known: &[(&'static str, bool)], args: &[String]) -> Result<Self, CliError> {
+        let mut given: Vec<(&'static str, Option<String>)> = Vec::new();
+        let mut rest = args.iter();
+        while let Some(arg) = rest.next() {
+            let Some(&(name, takes_value)) = known.iter().find(|(name, _)| name == arg) else {
+                let has: Vec<&str> = known.iter().map(|&(name, _)| name).collect();
+                return Err(CliError::Input(format!("{command} has no flag {arg}; its flags are {}", has.join(", "))));
+            };
+            if given.iter().any(|&(seen, _)| seen == name) {
+                return Err(CliError::Input(format!("{name} is given twice")));
+            }
+            let value = if takes_value {
+                match rest.next() {
+                    Some(value) if !value.starts_with("--") => Some(value.clone()),
+                    _ => return Err(CliError::Input(format!("{name} needs a value"))),
+                }
+            } else {
+                None
+            };
+            given.push((name, value));
+        }
+        Ok(Self(given))
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.0.iter().any(|&(given, _)| given == name)
+    }
+
+    fn text(&self, name: &str) -> Option<&str> {
+        self.0.iter().find(|&&(given, _)| given == name).and_then(|(_, value)| value.as_deref())
+    }
+
+    /// The whole number a flag was given, which is at least 1. `None`: the flag was not given.
+    fn count(&self, name: &str) -> Result<Option<u64>, CliError> {
+        let Some(raw) = self.text(name) else {
+            return Ok(None);
+        };
+        match raw.parse::<u64>() {
+            Ok(v) if v >= 1 => Ok(Some(v)),
+            _ => Err(CliError::Input(format!("{name} needs a whole number, at least 1 (got {raw})"))),
+        }
     }
 }
 
@@ -335,16 +380,22 @@ fn run_cli() -> Result<(), CliError> {
     let cli_started = Instant::now();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let command = args.first().map(|s| s.as_str());
-    let flags = if args.len() > 1 { &args[1..] } else { &[] };
+    let Some(known) = command.and_then(flags_of) else {
+        let got = command.unwrap_or("(none)");
+        return Err(CliError::Input(format!(
+            "unknown command: {got}; expected \"standings\", \"clinch\", \"scenarios\" or \"reprove\""
+        )));
+    };
+    let flags = Flags::read(command.unwrap_or_default(), &known, &args[1..])?;
 
-    let in_path = flag_text(flags, "--in");
-    let out_path = flag_text(flags, "--out");
+    let in_path = flags.text("--in");
+    let out_path = flags.text("--out");
     let empty_summary = serde_json::json!({});
 
     match command {
         Some("standings") => {
             let input: StandingsInput = read_input_json(in_path)?;
-            let trace = flags.iter().any(|f| f == "--trace");
+            let trace = flags.has("--trace");
             let out = {
                 let quiet = SilenceCStdoutGuard::new()?;
                 let res = compute_standings(&input, trace)?;
@@ -354,16 +405,19 @@ fn run_cli() -> Result<(), CliError> {
             write_output(&out, &empty_summary, out_path)
         }
         Some("clinch") => {
-            let input: StandingsInput = read_input_json(in_path)?;
             let default_workers = std::thread::available_parallelism()
                 .map(|n| (n.get() as u64).min(2))
                 .unwrap_or(1);
-            let workers = flag_count(flags, "--workers", default_workers)? as usize;
+            let workers = flags.count("--workers")?.unwrap_or(default_workers) as usize;
+            let total_ms = flags.count("--total-ms")?;
+            let input: StandingsInput = read_input_json(in_path)?;
             let out = {
                 let quiet = SilenceCStdoutGuard::new()?;
                 let res = compute_clinch(
                     &input,
                     &ClinchOptions {
+                        total_time_limit: total_ms.map(Duration::from_millis),
+                        started_at: Some(cli_started),
                         destiny: true,
                         workers,
                         ..ClinchOptions::default()
@@ -375,10 +429,10 @@ fn run_cli() -> Result<(), CliError> {
             write_output(&out, &empty_summary, out_path)
         }
         Some("scenarios") => {
-            let workers = flag_count(flags, "--workers", 2)? as usize;
-            let total_ms = flag_count(flags, "--total-ms", 240_000)?;
+            let workers = flags.count("--workers")?.unwrap_or(2) as usize;
+            let total_ms = flags.count("--total-ms")?;
             // For the gate's region test: so many of the regions each list found possible go into the output.
-            let regions = flag_count(flags, "--regions", 0)? as usize;
+            let regions = flags.count("--regions")?.unwrap_or(0) as usize;
 
             let cli_in: ScenariosCliInput = read_input_json(in_path)?;
             let mut unread: Vec<EarlierReport> = Vec::new();
@@ -412,10 +466,11 @@ fn run_cli() -> Result<(), CliError> {
                         statuses: cli_in.clinch_statuses,
                         teams: None,
                         earlier: earlier_opt,
-                        total_time_limit: Some(Duration::from_millis(total_ms)),
+                        total_time_limit: total_ms.map(Duration::from_millis),
                         started_at: Some(cli_started),
                         workers,
                         regions,
+                        ..ScenarioOptions::default()
                     },
                 )?;
                 quiet.finish()?;
@@ -436,6 +491,7 @@ fn run_cli() -> Result<(), CliError> {
                 lists: out.scenarios.len(),
                 incomplete: out.scenarios.iter().filter(|sc| !sc.complete).count(),
                 by_solver: out.scenarios.iter().filter(|sc| sc.by_solver).count(),
+                faults: out.faults.clone(),
                 runtime_ms: out.runtime_ms,
                 earlier: out.earlier.clone().unwrap_or_default(),
             };
@@ -461,46 +517,45 @@ fn run_cli() -> Result<(), CliError> {
             };
             write_output(&out, &empty_summary, out_path)
         }
-        other => {
-            let got = other.unwrap_or("(none)");
-            Err(CliError::Input(format!(
-                "unknown command: {got}; expected \"standings\", \"clinch\", \"scenarios\" or \"reprove\""
-            )))
-        }
+        _ => unreachable!("a command with flags is one of the four"),
     }
 }
 
 fn main() {
-    std::panic::set_hook(Box::new(|info| {
-        let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
-            (*s).to_string()
-        } else if let Some(s) = info.payload().downcast_ref::<String>() {
-            s.clone()
-        } else {
-            "unexpected panic".to_string()
-        };
-        let loc = info
-            .location()
-            .map(|l| format!(" at {}:{}", l.file(), l.line()))
-            .unwrap_or_default();
-        let payload = serde_json::json!({
-            "error": "internal_error",
-            "message": format!("panic{loc}: {msg}"),
-        });
-        let _ = writeln!(io::stderr(), "{payload}");
-    }));
-    if let Err(err) = run_cli() {
-        let (kind, msg, code) = match err {
-            CliError::Input(m) => ("invalid_input", m, 2),
-            CliError::Internal(m) => ("internal_error", m, 1),
-        };
-        let payload = serde_json::json!({
-            "error": kind,
-            "message": msg,
-        });
-        eprintln!("{payload}");
-        process::exit(code);
+    // A panic prints nothing where it happens: its place and what it said are kept for whoever catches it. One in
+    // the work on a list or on a team's statuses is caught there and is a fault of that list or team, which the run
+    // reports in its output. Any other is caught here and ends the run as an internal error.
+    //
+    // The error stream of a run that failed is one JSON object and nothing else, since whoever started the run
+    // reads it as that. What the engine has to say beside its output (that it found no solver) is therefore said
+    // here, when the end of the run is known: in lines of its own after a run that ended well, and inside the error
+    // after one that did not. One thing still comes as it is: what the Python of a helper writes to its own error
+    // stream, which it inherits from this process.
+    panics::keep_places();
+    let err = match std::panic::catch_unwind(run_cli) {
+        Ok(Ok(())) => {
+            for notice in notices() {
+                eprintln!("standings: {notice}");
+            }
+            return;
+        }
+        Ok(Err(err)) => err,
+        Err(panic) => CliError::Internal(format!("panic{}", panics::said(&*panic))),
+    };
+    let (kind, msg, code) = match err {
+        CliError::Input(m) => ("invalid_input", m, 2),
+        CliError::Internal(m) => ("internal_error", m, 1),
+    };
+    let mut payload = serde_json::json!({
+        "error": kind,
+        "message": msg,
+    });
+    let notices = notices();
+    if !notices.is_empty() {
+        payload["notices"] = serde_json::json!(notices);
     }
+    eprintln!("{payload}");
+    process::exit(code);
 }
 
 #[cfg(test)]
@@ -551,6 +606,45 @@ mod tests {
             })
             .collect();
         assert_eq!(loaded, [true, false, false, false]);
+    }
+
+    /// A command takes the flags it has and no others. A flag it does not know is refused, and so is `--uncapped`,
+    /// which the engine had until a run without `--total-ms` came to mean a run without a stop.
+    #[test]
+    fn a_command_takes_only_its_own_flags() {
+        let args = |text: &str| -> Vec<String> { text.split_whitespace().map(str::to_string).collect() };
+        let read = |command: &str, text: &str| Flags::read(command, &flags_of(command).unwrap(), &args(text));
+        let refused = |command: &str, text: &str, why: &str| match read(command, text) {
+            Err(CliError::Input(message)) => assert!(message.contains(why), "{message}"),
+            _ => panic!("{command} {text} is taken"),
+        };
+
+        let flags = read("scenarios", "--in a.json --workers 3 --total-ms 5000 --regions 12 --out b.json").unwrap();
+        assert_eq!((flags.text("--in"), flags.text("--out")), (Some("a.json"), Some("b.json")));
+        assert_eq!((flags.count("--workers").unwrap(), flags.count("--total-ms").unwrap(), flags.count("--regions").unwrap()), (Some(3), Some(5000), Some(12)));
+        // A run that is given no time has no stop.
+        let flags = read("scenarios", "--workers 2").unwrap();
+        assert_eq!(flags.count("--total-ms").unwrap(), None);
+        assert!(read("standings", "--trace").unwrap().has("--trace"));
+        // A flag without a value leaves the next argument to be read as what it is.
+        let flags = read("standings", "--trace --in a.json").unwrap();
+        assert!(flags.has("--trace") && flags.text("--in") == Some("a.json"));
+        refused("standings", "--trace --bogus", "no flag --bogus");
+        refused("standings", "--trace stray", "no flag stray");
+        refused("standings", "--trace --trace", "given twice");
+        assert!(read("clinch", "--workers 2 --total-ms 1000").is_ok());
+
+        refused("scenarios", "--uncapped", "no flag --uncapped");
+        refused("scenarios", "--workers 2 --wokers 3", "no flag --wokers");
+        refused("clinch", "--regions 3", "no flag --regions");
+        refused("reprove", "--total-ms 5", "no flag --total-ms");
+        refused("scenarios", "stray", "no flag stray");
+        refused("scenarios", "--workers 2 --workers 3", "given twice");
+        refused("scenarios", "--workers", "needs a value");
+        refused("scenarios", "--workers --total-ms 5", "needs a value");
+        assert!(matches!(read("scenarios", "--workers 0").unwrap().count("--workers"), Err(CliError::Input(_))));
+        assert!(matches!(read("scenarios", "--total-ms soon").unwrap().count("--total-ms"), Err(CliError::Input(_))));
+        assert!(flags_of("scenario").is_none());
     }
 
     #[test]

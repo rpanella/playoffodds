@@ -601,6 +601,38 @@ mod tests {
         assert_eq!((cpsat::still_to_drop(&first), cpsat::still_to_drop(&second)), (Some(1), Some(0)));
     }
 
+    /// The helper of a task that panics is not left to the worker. The panic may have come while the helper's next
+    /// request was being put together, and the helper would then hold what the engine no longer has on record.
+    #[test]
+    fn the_helper_of_a_task_that_panics_is_stopped() {
+        assert!(cpsat::solver_available(), "the CP-SAT helper must start (set STANDINGS_PYTHON)");
+        let solve = || {
+            let mut sol = Vec::new();
+            let mut m = IntModel::new();
+            let x = m.add_int_var(0, 5);
+            m.add_ge(&MipExpr::var(x, 1), 4);
+            assert_eq!(m.solve(SolveLimits::default(), true, &mut sol), SolveResult::Feasible);
+            cpsat::helper_of_this_thread().expect("a solve leaves the thread with a helper")
+        };
+        // On a thread of its own: this one may have a helper from the question whether the solver can be used.
+        std::thread::spawn(move || {
+            let workers = crate::turns::Workers::new(1, 4);
+            let first = workers.run(0, solve);
+            assert_eq!(workers.run(1, solve), first, "a worker keeps its helper from task to task");
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                workers.run(2, || {
+                    assert_eq!(solve(), first);
+                    panic!("for the test");
+                })
+            }));
+            assert!(panicked.is_err() && !cpsat::runs(first), "the helper of the task that panicked is stopped");
+            let next = workers.run(3, solve);
+            assert!(next != first && cpsat::runs(next), "the next task has a helper of its own");
+        })
+        .join()
+        .unwrap();
+    }
+
     #[test]
     fn the_pinned_version_is_the_one_in_the_requirements_file() {
         assert_eq!(include_str!("../requirements.txt").trim(), format!("ortools=={}", cpsat::ORTOOLS_VERSION));

@@ -956,6 +956,66 @@ fn a_list_stopped_before_it_starts_keeps_what_it_borrows() {
     }
 }
 
+/// A panic in the work on one list is a fault of that list alone: the run names it and does not write the list,
+/// and every other list is what it is in a run without the panic. In 2022 week 17 Carolina has both playoff lists
+/// and a division elimination list, which starts from the ways out of the playoffs. The work on that list of ways
+/// out of the playoffs panics: the playoff list beside it and the division list that waited for it are as they
+/// were. The same holds for the statuses of one team: they are left open, and the other teams' are as they were.
+#[test]
+fn a_panic_in_one_list_is_a_fault_of_that_list() {
+    use standings_clinch::ScenarioOutcome::{Clinch, Eliminate};
+    let input = read_input(&input_path("2022w17").unwrap()).unwrap();
+    let run = |panic_for_test: Option<(String, ClinchTarget, standings_clinch::ScenarioOutcome)>| {
+        let options = ScenarioOptions { total_time_limit: Some(Duration::from_secs(120)), workers: 2, panic_for_test, ..ScenarioOptions::default() };
+        compute_scenarios(&input, &options).unwrap()
+    };
+    let whole = run(None);
+    assert!(whole.faults.is_empty(), "{:?}", whole.faults);
+    let hit = run(Some(("nfl-car".to_string(), ClinchTarget::Playoffs, Eliminate)));
+    let lost = |l: &Scenario| l.team == "nfl-car" && l.target == ClinchTarget::Playoffs && l.outcome == Eliminate;
+    assert_eq!(whole.scenarios.iter().filter(|l| lost(l)).count(), 1);
+    assert_eq!(hit.faults, ["nfl-car Playoffs Eliminate: the work on the list panicked: a test asked for it"]);
+    let rest: Vec<&Scenario> = whole.scenarios.iter().filter(|l| !lost(l)).collect();
+    assert_eq!(hit.scenarios.len(), rest.len());
+    for (ours, theirs) in hit.scenarios.iter().zip(rest) {
+        assert_eq!((&ours.team, ours.target, ours.outcome, ours.complete), (&theirs.team, theirs.target, theirs.outcome, theirs.complete));
+        assert_eq!(serde_json::to_value(&ours.alternatives).unwrap(), serde_json::to_value(&theirs.alternatives).unwrap(), "{} {:?}", ours.team, ours.target);
+    }
+    let of_carolina = |target: ClinchTarget, outcome: standings_clinch::ScenarioOutcome| hit.scenarios.iter().find(|l| l.team == "nfl-car" && l.target == target && l.outcome == outcome);
+    assert!(of_carolina(ClinchTarget::Playoffs, Clinch).is_some(), "the other playoff list is written");
+    assert!(of_carolina(ClinchTarget::Division, Eliminate).is_some_and(|l| l.complete && !l.alternatives.is_empty()), "the list that waited for the lost one is written");
+
+    let statuses = |panic_for_test: Option<String>| compute_clinch(&input, &ClinchOptions { destiny: true, workers: 2, panic_for_test, ..ClinchOptions::default() }).unwrap();
+    let (whole, hit) = (statuses(None), statuses(Some("nfl-car".to_string())));
+    assert!(whole.faults.is_empty() && hit.faults.len() == 1 && hit.faults[0].contains("nfl-car") && hit.faults[0].contains("panicked"), "{:?}", hit.faults);
+    assert_eq!(whole.statuses.len(), hit.statuses.len());
+    for (ours, theirs) in hit.statuses.iter().zip(&whole.statuses) {
+        if ours.team == "nfl-car" {
+            assert!(ours.status == standings_clinch::ClinchState::Alive && ours.timed_out && ours.controls_destiny.is_none());
+        } else {
+            assert_eq!(serde_json::to_value(ours).unwrap(), serde_json::to_value(theirs).unwrap());
+        }
+    }
+}
+
+/// A status run counts its time from where its caller says it began, as a run of the lists does: a command reads
+/// its input before it calls, and the time it was given is for all of it. A run whose caller began longer ago than
+/// the time it has puts no question.
+#[test]
+fn a_status_run_counts_its_time_from_where_its_caller_began() {
+    let input = read_input(&input_path("2022w17").unwrap()).unwrap();
+    let limit = Duration::from_secs(30);
+    let began = Instant::now();
+    let statuses = |started_at: Option<Instant>| {
+        compute_clinch(&input, &ClinchOptions { total_time_limit: Some(limit), started_at, workers: 2, ..ClinchOptions::default() }).unwrap().statuses
+    };
+    let in_time = statuses(Some(began));
+    assert!(in_time.iter().all(|status| !status.timed_out) && in_time.iter().any(|status| status.status != standings_clinch::ClinchState::Alive));
+    let late = statuses(Some(began.checked_sub(limit).expect("the clock has run for half a minute")));
+    assert_eq!(late.len(), in_time.len());
+    assert!(late.iter().all(|status| status.timed_out && status.status == standings_clinch::ClinchState::Alive), "a question was put after the stop");
+}
+
 /// A way that a list holds as impossible and a combination of results that it finds possible inside that way
 /// contradict each other, whichever of the two comes first. Here the way comes first: an earlier output claims that
 /// Pittsburgh is out of the playoffs of 2021 if it wins in week 18, which is false. The list finds a completion in

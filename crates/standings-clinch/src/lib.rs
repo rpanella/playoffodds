@@ -5,6 +5,7 @@ pub mod fullset;
 pub mod highs_cegar;
 pub mod implicants;
 pub mod model;
+pub mod panics;
 pub mod points_bnb;
 pub mod reprove;
 pub mod scenarios;
