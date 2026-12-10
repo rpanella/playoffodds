@@ -138,6 +138,9 @@ const title = computed(() =>
                 </table>
             </section>
             <p>
+                <Link :href="`/${league.code}/standings`" class="underline"
+                    >Standings</Link
+                >;
                 <Link :href="`/${league.code}/seeds`" class="underline"
                     >Seed probabilities</Link
                 >;

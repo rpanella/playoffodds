@@ -28,6 +28,8 @@ export type TeamClinchWeeks = {
     unseen: ClinchWeekTarget[];
     /** Whether it's already settled couldn't be worked out in time. */
     unknown: ClinchWeekTarget[];
+    /** Settled by this run's own search, though the clinch statuses shown don't have it yet. */
+    already: ClinchWeekTarget[];
     /** Some searches ran out, so some chances may sit a week or more late. */
     late: boolean;
     /** Whether the clinch statuses were in: without them an unseen target may already be out of reach. */

@@ -49,6 +49,19 @@ class OddsController extends Controller
         ]);
     }
 
+    /** The standings if the season ended now, by division, with each team's clinch status. */
+    public function standings(League $league): InertiaResponse
+    {
+        $context = $this->context($league);
+        $rows = collect($context ? $this->odds->rows($context['season'], $context['snapshot']) : []);
+
+        return Inertia::render('League/Standings', [
+            'league' => ['code' => $league->code, 'name' => $league->name],
+            'meta' => $context['meta'] ?? null,
+            'conferences' => $this->grouped($rows),
+        ]);
+    }
+
     public function seeds(League $league): InertiaResponse
     {
         $context = $this->context($league);
@@ -136,6 +149,9 @@ class OddsController extends Controller
                 'rules_id' => $s->rules_id,
                 'clinch_method' => $this->odds->clinchSnapshot($context['season'], $s)?->diagnostics['clinch']['method'] ?? null,
                 'origin' => $s->origin,
+                // Ties in simulated seasons that reached a step needing scores the simulation doesn't make, settled by a
+                // draw (D47): how often a score model would matter.
+                'tiebreak_draws' => $s->diagnostics['tiebreak_draws'] ?? null,
             ];
         })->filter()->values();
 
@@ -147,6 +163,7 @@ class OddsController extends Controller
         $urls = [route('home'), route('methodology')];
         foreach (League::orderBy('code')->get() as $league) {
             $urls[] = route('league', $league->code);
+            $urls[] = route('league.standings', $league->code);
             $urls[] = route('league.seeds', $league->code);
             $urls[] = route('league.week', $league->code);
             $urls[] = route('league.scenarios', $league->code);

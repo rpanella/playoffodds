@@ -26,6 +26,15 @@ export interface TeamRow {
     record: { w: number; l: number; t: number };
     seed_now: number | null;
     division_rank: number;
+    /** The rest of the standings, if the season ended now. */
+    standing: {
+        win_pct: number;
+        conference_rank: number;
+        division_record: { w: number; l: number; t: number } | null;
+        conference_record: { w: number; l: number; t: number } | null;
+        points_for: number | null;
+        points_against: number | null;
+    };
     wins: { mean: number; p10: number; p90: number };
     p_playoffs: number;
     p_division: number;

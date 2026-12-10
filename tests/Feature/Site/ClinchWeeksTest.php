@@ -176,7 +176,15 @@ it('lists a target still open that no sim had, and leaves out what was settled b
     expect($decided)->not->toBeNull();
     $clinched = SeasonTeam::findOrFail(array_search($decided, $ids, true));
     $odds = app(ClinchWeeks::class)->forTeam($this->season, $snapshot, $clinched);
-    expect(collect($odds['targets'])->pluck('target')->merge($odds['unseen']))->not->toContain('playoffs')->not->toContain('eliminated');
+    expect(collect($odds['targets'])->pluck('target')->merge($odds['unseen']))->not->toContain('playoffs')->not->toContain('eliminated')
+        // Said as already had, while the statuses shown don't have it: none are in yet.
+        ->and($odds['already'])->toContain('playoffs');
+
+    // Once the statuses shown have it, the clinching status says it and the table doesn't again.
+    $snapshot->update(['clinch_status' => Snapshot::CLINCH_DONE]);
+    ClinchStatus::create(['snapshot_id' => $snapshot->id, 'season_team_id' => $clinched->id, 'target' => 'playoffs', 'status' => 'clinched', 'method_version' => 'test']);
+    $odds = app(ClinchWeeks::class)->forTeam($this->season, $snapshot->refresh(), $clinched);
+    expect($odds['already'])->not->toContain('playoffs');
 });
 
 it('finds the run again when the one it found is pruned while it reads, rather than show no chances', function () {

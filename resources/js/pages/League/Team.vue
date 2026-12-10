@@ -7,6 +7,7 @@ import TeamClinchWeeks from '@/components/TeamClinchWeeks.vue';
 import TeamGameOdds from '@/components/TeamGameOdds.vue';
 import SiteLayout from '@/layouts/SiteLayout.vue';
 import { carriedGames, change, clinchLabel, pct, record } from '@/lib/format';
+import type { Clinch } from '@/lib/format';
 import type { TeamClinchWeeks as TeamClinchWeeksData } from '@/types/clinchWeeks';
 import type { TeamGameOdds as TeamGameOddsData } from '@/types/gameOdds';
 import type { League, Meta, Scenarios, TeamRow } from '@/types/odds';
@@ -94,6 +95,38 @@ const maxWinsP = computed(() =>
 );
 const where = (g: { home: boolean; neutral: boolean }) =>
     g.neutral ? 'vs (neutral)' : g.home ? 'vs' : '@';
+const standingText = computed(() => {
+    const s = props.team.standing;
+    const parts = [
+        s.division_record && `division ${record(s.division_record)}`,
+        s.conference_record && `conference ${record(s.conference_record)}`,
+        s.points_for !== null &&
+            s.points_against !== null &&
+            `points ${s.points_for}–${s.points_against}`,
+        `No. ${s.conference_rank} in the ${props.team.conference}`,
+    ].filter(Boolean);
+    return parts.join('; ');
+});
+const STATUS_TARGETS = [
+    ['playoffs', 'Playoff spot'],
+    ['division', 'Division title'],
+    ['top_seed', 'No. 1 seed'],
+] as const;
+const statusText = (s: Clinch['status'] | undefined) =>
+    s === 'clinched'
+        ? 'Clinched'
+        : s === 'eliminated'
+          ? 'Out of reach'
+          : s === 'alive'
+            ? 'Still open'
+            : '–';
+const destinyText = (c: Clinch | undefined) =>
+    c?.status !== 'alive' || c.controls_destiny === null
+        ? '–'
+        : c.controls_destiny
+          ? 'Yes'
+          : 'No';
+const hasStatuses = computed(() => Object.keys(props.team.clinch).length > 0);
 </script>
 
 <template>
@@ -120,7 +153,44 @@ const where = (g: { home: boolean; neutral: boolean }) =>
                 a playoff spot.</span
             >
         </p>
+        <p class="mb-1">Standings: {{ standingText }}.</p>
         <p class="mb-4">{{ answer }}</p>
+
+        <h2 class="text-lg font-bold">Clinching status</h2>
+        <p v-if="!hasStatuses" class="mb-4">
+            Being worked out for the latest results.
+        </p>
+        <template v-else>
+            <table class="mb-1 border-collapse">
+                <thead>
+                    <tr>
+                        <th class="border px-2"></th>
+                        <th class="border px-2 font-normal">Status</th>
+                        <th class="border px-2 font-normal">
+                            Controls own destiny
+                        </th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <tr v-for="[target, label] in STATUS_TARGETS" :key="target">
+                        <th class="border px-2 text-left font-normal">
+                            {{ label }}
+                        </th>
+                        <td class="border px-2">
+                            {{ statusText(team.clinch[target]?.status) }}
+                        </td>
+                        <td class="border px-2">
+                            {{ destinyText(team.clinch[target]) }}
+                        </td>
+                    </tr>
+                </tbody>
+            </table>
+            <p class="mb-4">
+                Proved under the league's tiebreakers for every way the
+                remaining games can end, never from a probability. "Controls own
+                destiny": winning every remaining game is enough.
+            </p>
+        </template>
 
         <template v-if="scenarios === null || scenarios.week !== null">
             <h2 class="text-lg font-bold">

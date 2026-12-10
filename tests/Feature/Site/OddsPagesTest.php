@@ -248,10 +248,33 @@ it('lists the current run on the methodology page and every page in the sitemap'
         ->component('Methodology')
         ->where('current.0.sims', 300)
         ->where('current.0.rules_id', 'nfl@2020')
-        ->where('current.0.clinch_method', 'exact-tiebreaks@2'));
+        ->where('current.0.clinch_method', 'exact-tiebreaks@2')
+        // How often a simulated tie needed a draw, from the run's own count.
+        ->where('current.0.tiebreak_draws.count', Snapshot::firstOrFail()->diagnostics['tiebreak_draws']['count'])
+        ->has('current.0.tiebreak_draws.by_reason'));
 
     $xml = $this->get('/sitemap.xml')->assertOk()->assertHeader('Content-Type', 'application/xml')->getContent();
-    expect(substr_count($xml, '<loc>'))->toBe(2 + 4 + 32)->and($xml)->toContain('/nfl/buffalo-bills')->and($xml)->toContain('/nfl/scenarios')->and($xml)->toContain('/nfl/week');
+    expect(substr_count($xml, '<loc>'))->toBe(2 + 5 + 32)->and($xml)->toContain('/nfl/buffalo-bills')->and($xml)->toContain('/nfl/scenarios')->and($xml)->toContain('/nfl/week')->and($xml)->toContain('/nfl/standings');
+});
+
+it('shows the standings by division, with each team\'s records and points as the snapshot has them', function () {
+    $snapshot = Snapshot::firstOrFail();
+    $bills = SeasonTeam::whereHas('team', fn ($q) => $q->where('slug', 'buffalo-bills'))->firstOrFail();
+    $stored = $snapshot->standings()->where('season_team_id', $bills->id)->firstOrFail();
+
+    $this->get('/nfl/standings')->assertOk()->assertInertia(fn (Assert $page) => $page
+        ->component('League/Standings')
+        ->has('conferences', 2)
+        ->has('conferences.0.divisions', 4)
+        ->where('conferences', fn ($conferences) => collect($conferences)->flatMap(fn ($c) => $c['divisions'])->flatMap(fn ($d) => $d['teams'])
+            ->firstWhere('slug', 'buffalo-bills')['standing'] == [
+                'win_pct' => $stored->win_pct,
+                'conference_rank' => $stored->conference_rank,
+                'division_record' => $stored->extras['division_record'],
+                'conference_record' => $stored->extras['conference_record'],
+                'points_for' => $stored->extras['points_for'],
+                'points_against' => $stored->extras['points_against'],
+            ]));
 });
 
 it('flags stale odds a day after the last run, or hours after a result it has not counted', function () {

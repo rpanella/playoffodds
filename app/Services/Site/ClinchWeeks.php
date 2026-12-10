@@ -27,11 +27,12 @@ class ClinchWeeks
      * One team's chances, week by week, of each target it can still have (and of elimination), with the chance it has
      * it by then. Settled targets are left out: by the run before any game, or by the clinch statuses pages show.
      * `unseen`: those still open that no sim had it reach; `unknown`: those the run couldn't settle in time, so
-     * not counted; `late`: some searches ran out, so some claims may come a week or more late; `statuses`: whether
+     * not counted; `already`: settled before any game by its own search, though the statuses shown don't have it yet;
+     * `late`: some searches ran out, so some claims may come a week or more late; `statuses`: whether
      * the clinch statuses were in, without which an unseen target may be one already ruled out. Null until a run on
      * the current games is in.
      *
-     * @return array{as_of: string|null, sims: int, targets: list<array{target: string, total: float, weeks: list<array{week: int, p: float, by: float}>}>, unseen: list<string>, unknown: list<string>, late: bool, statuses: bool}|null
+     * @return array{as_of: string|null, sims: int, targets: list<array{target: string, total: float, weeks: list<array{week: int, p: float, by: float}>}>, unseen: list<string>, unknown: list<string>, already: list<string>, late: bool, statuses: bool}|null
      */
     public function forTeam(Season $season, Snapshot $current, SeasonTeam $team): ?array
     {
@@ -47,6 +48,11 @@ class ClinchWeeks
                 $id = InputBuilder::engineTeamId($season->league->code, $team->team->abbreviation);
                 $decided = $run['decided'][$id] ?? [];
                 $unknown = array_values(array_filter($run['undecided'][$id] ?? [], fn (string $t): bool => self::open($t, $decided, $statuses)));
+                // Settled by the run's own search before any game, though the statuses pages show don't have it yet
+                // (a claim of the standings engine still waiting on its proof, or statuses not in): said, not just left out.
+                $already = array_values(array_filter($decided, fn (string $t): bool => $t === 'eliminated'
+                    ? ($statuses['playoffs'] ?? null) !== 'eliminated'
+                    : ($statuses[$t] ?? null) !== 'clinched'));
                 $byTarget = $rows->groupBy('target');
                 $targets = [];
                 $unseen = [];
@@ -72,7 +78,7 @@ class ClinchWeeks
 
                 return [
                     'as_of' => $this->asOf($season, $source, $current), 'sims' => (int) $run['sims'], 'targets' => $targets,
-                    'unseen' => $unseen, 'unknown' => $unknown, 'late' => self::late($run), 'statuses' => $statuses !== [],
+                    'unseen' => $unseen, 'unknown' => $unknown, 'already' => $already, 'late' => self::late($run), 'statuses' => $statuses !== [],
                 ];
             });
     }

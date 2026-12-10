@@ -13,6 +13,7 @@ Route::get('/sitemap.xml', [OddsController::class, 'sitemap'])->name('sitemap');
 // League pages: /nfl, /nfl/seeds, /nfl/week, /nfl/scenarios, /nfl/{team-slug}.
 Route::prefix('{league:code}')->where(['league' => implode('|', array_keys(config()->array('leagues')))])->group(function () {
     Route::get('/', [OddsController::class, 'league'])->name('league');
+    Route::get('/standings', [OddsController::class, 'standings'])->name('league.standings');
     Route::get('/seeds', [OddsController::class, 'seeds'])->name('league.seeds');
     Route::get('/week', [OddsController::class, 'week'])->name('league.week');
     Route::get('/scenarios', [OddsController::class, 'scenarios'])->name('league.scenarios');

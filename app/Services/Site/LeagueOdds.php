@@ -105,6 +105,15 @@ class LeagueOdds
                 'record' => ['w' => $s->wins, 'l' => $s->losses, 't' => $s->ties],
                 'seed_now' => $s->seed,
                 'division_rank' => $s->division_rank,
+                // The rest of the standings, if the season ended now.
+                'standing' => [
+                    'win_pct' => (float) $s->win_pct,
+                    'conference_rank' => $s->conference_rank,
+                    'division_record' => $s->extras['division_record'] ?? null,
+                    'conference_record' => $s->extras['conference_record'] ?? null,
+                    'points_for' => $s->extras['points_for'] ?? null,
+                    'points_against' => $s->extras['points_against'] ?? null,
+                ],
                 'wins' => ['mean' => $o->wins_mean, 'p10' => $o->wins_p10, 'p90' => $o->wins_p90],
                 'p_playoffs' => $o->p_playoffs,
                 'p_division' => $o->p_division,

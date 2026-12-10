@@ -13,8 +13,24 @@ defineProps<{
         rules_id: string;
         clinch_method: string | null;
         origin: string;
+        tiebreak_draws: {
+            count: number;
+            by_reason: Record<string, number>;
+        } | null;
     }[];
 }>();
+
+const REASONS: Record<string, string> = {
+    coin_toss: 'at a coin toss',
+    no_scores: 'at a points step',
+    no_touchdowns: 'at a touchdowns step',
+    open_games: 'with games unplayed',
+};
+const draws = (d: { count: number; by_reason: Record<string, number> }) =>
+    Object.entries(d.by_reason)
+        .filter(([, n]) => n > 0)
+        .map(([r, n]) => `${n.toLocaleString('en-US')} ${REASONS[r] ?? r}`)
+        .join(', ');
 </script>
 
 <template>
@@ -48,6 +64,7 @@ defineProps<{
             Standings and seeds follow the league's official tiebreaking
             procedure. When a tie would come down to a coin toss, or to point
             totals in games not played yet, the simulation decides it at random.
+            "Current run" below counts how often that happens.
         </p>
 
         <h2 class="mt-4 text-lg font-bold">Clinched and eliminated</h2>
@@ -75,6 +92,30 @@ defineProps<{
             it isn't complete, though every way it shows holds.
         </p>
 
+        <h2 class="mt-4 text-lg font-bold">What each game is worth</h2>
+        <p>
+            A team's odds if a game goes one way or the other come from the same
+            simulated seasons, split by that game's result. For this week's
+            games we go further: each is forced both ways on one shared set of
+            simulated seasons, so the difference between the two comes from that
+            game alone, to within a few hundredths of a point. That is what the
+            rooting guide and this week's stakes show. Swings that are too small
+            to tell apart from chance are marked as barely mattering.
+        </p>
+
+        <h2 class="mt-4 text-lg font-bold">When teams clinch</h2>
+        <p>
+            In a thousand of the simulated seasons, we find the first week after
+            which each team had clinched (or been eliminated), using the same
+            proof as the clinching status: the clinch has to hold for every way
+            the later games could have gone, not just the way that season went.
+            Counted over those seasons, that gives each team's chance of
+            clinching in each week, and the week page's "Who can clinch this
+            week". These come from simulation, so they carry its noise; this
+            week's clinching scenarios will later give exact chances from the
+            game probabilities.
+        </p>
+
         <h2 class="mt-4 text-lg font-bold">History</h2>
         <p>
             Charts show one point per day. Days before the odds were first
@@ -93,6 +134,7 @@ defineProps<{
                     <th class="border px-2">Standings</th>
                     <th class="border px-2">Rules</th>
                     <th class="border px-2">Clinch check</th>
+                    <th class="border px-2">Ties settled by a draw</th>
                 </tr>
             </thead>
             <tbody>
@@ -106,6 +148,18 @@ defineProps<{
                     <td class="border px-2">{{ c.standings_version }}</td>
                     <td class="border px-2">{{ c.rules_id }}</td>
                     <td class="border px-2">{{ c.clinch_method ?? '–' }}</td>
+                    <td class="border px-2">
+                        <template v-if="c.tiebreak_draws"
+                            >{{
+                                c.tiebreak_draws.count.toLocaleString('en-US')
+                            }}
+                            in
+                            {{ c.sims.toLocaleString('en-US') }}
+                            seasons<template v-if="c.tiebreak_draws.count">
+                                ({{ draws(c.tiebreak_draws) }})</template
+                            ></template
+                        ><template v-else>–</template>
+                    </td>
                 </tr>
             </tbody>
         </table>

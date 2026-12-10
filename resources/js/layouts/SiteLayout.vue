@@ -15,8 +15,10 @@ defineProps<{
             <Link href="/" class="font-bold">PlayoffOdds</Link>
             <nav class="flex gap-3">
                 <Link href="/nfl" class="underline">NFL odds</Link>
+                <Link href="/nfl/standings" class="underline">Standings</Link>
                 <Link href="/nfl/seeds" class="underline">Seeds</Link>
                 <Link href="/nfl/week" class="underline">This week</Link>
+                <Link href="/nfl/scenarios" class="underline">Scenarios</Link>
                 <Link href="/methodology" class="underline">Methodology</Link>
             </nav>
             <span class="ml-auto text-gray-500">Preview: wireframe</span>

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import { CLINCH_WEEK_LABELS, wholePct } from '@/types/clinchWeeks';
-import type { TeamClinchWeeks } from '@/types/clinchWeeks';
+import type { ClinchWeekTarget, TeamClinchWeeks } from '@/types/clinchWeeks';
 
 const props = defineProps<{
     teamName: string;
@@ -11,6 +11,12 @@ const props = defineProps<{
 const weeks = computed(
     () => props.clinch.targets[0]?.weeks.map((w) => w.week) ?? [],
 );
+const DONE: Record<ClinchWeekTarget, string> = {
+    playoffs: 'clinched a playoff spot',
+    division: 'clinched the division',
+    top_seed: 'clinched the No. 1 seed',
+    eliminated: 'been eliminated from the playoffs',
+};
 </script>
 
 <template>
@@ -33,6 +39,12 @@ const weeks = computed(
             class="mb-4"
         >
             Nothing left to clinch or lose.
+        </p>
+        <p v-if="clinch.already.length" class="mb-1">
+            The {{ teamName }} have already
+            {{ clinch.already.map((t) => DONE[t]).join(' and ') }}, as this
+            table's own check proved; the clinching status above shows it once
+            its check confirms it.
         </p>
         <p v-if="clinch.unknown.length" class="mb-1">
             Whether these are already settled couldn't be worked out in time, so
