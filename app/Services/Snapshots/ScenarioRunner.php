@@ -200,7 +200,9 @@ class ScenarioRunner
      */
     private function acknowledge(array $sources, array $output): ?string
     {
-        $reports = collect($output['earlier'] ?? [])->keyBy('id');
+        /** @var list<array{id?: string, used?: bool, reason?: string}> $earlier */
+        $earlier = $output['earlier'] ?? [];
+        $reports = collect($earlier)->keyBy('id');
         $longFrom = null;
         foreach ($sources as $kind => $source) {
             $report = $reports->get($source['id']);
@@ -272,9 +274,9 @@ class ScenarioRunner
     {
         $teamIds = InputBuilder::engineTeamIds($snapshot->season);
 
-        return ClinchStatus::where('snapshot_id', $snapshot->id)->get()
+        return array_values(ClinchStatus::where('snapshot_id', $snapshot->id)->get()
             ->map(fn (ClinchStatus $c): array => ['team' => $teamIds[$c->season_team_id], 'target' => $c->target, 'status' => $c->shownStatus()])
-            ->values()->all();
+            ->all());
     }
 
     /**
@@ -340,7 +342,7 @@ class ScenarioRunner
      */
     private static function asked(array $input, array $statuses, array $targets): array
     {
-        $open = array_values(array_column(array_filter($input['games'], fn (array $game): bool => $game['status'] === 'scheduled' && ($game['season_type'] ?? 'regular') === 'regular'), 'id'));
+        $open = array_column(array_filter($input['games'], fn (array $game): bool => $game['status'] === 'scheduled' && ($game['season_type'] ?? 'regular') === 'regular'), 'id');
         $settled = [];
         foreach ($statuses as $status) {
             $settled["{$status['team']} {$status['target']}"] = $status['status'] !== ClinchStatus::ALIVE;
@@ -409,6 +411,7 @@ class ScenarioRunner
         $game = $this->gameResolver($snapshot, $output['games']);
         $gameId = fn (string $id): int => $game($id)->id;
         $ways = fn (array $ways): array => array_map(function (array $way) use ($game, $seasonTeamId): array {
+            /** @var list<array{game: string, results: list<string>, team: string, result: string}> $way */
             $conditions = array_map(fn (array $c): array => self::condition($c, $game($c['game']), $seasonTeamId($c['team'])), $way);
             // One condition a game: two on one game would read as both holding, which no result can.
             if (count(array_unique(array_column($conditions, 'game_id'))) !== count($conditions)) {
@@ -551,7 +554,11 @@ class ScenarioRunner
             throw new SnapshotException("Scenario output has a list for {$key} that contradicts itself on which of its ways rest on the solver");
         }
 
-        return ['by_solver' => $bySolver, 'flags' => $flags, 'kept' => $kept];
+        /**
+         * @var list<bool> $flags
+         * @var list<list<array<string, mixed>>> $kept
+         */
+        return ['by_solver' => $bySolver === true, 'flags' => $flags, 'kept' => $kept];
     }
 
     /**
@@ -627,7 +634,7 @@ class ScenarioRunner
             'win_or_loss' => ['home', 'away'],
             default => [],
         };
-        $results = array_values($condition['results']);
+        $results = $condition['results'];
         sort($results);
         sort($worded);
         // As lists, so a result given twice is refused as well: the engine writes each once.

@@ -109,6 +109,7 @@ class SolverReproof
         $results = self::replies($snapshot, $input, $claims, $output);
 
         $counts = [self::CONFIRMED => 0, self::UNDECIDED => 0, self::CONTRADICTED => 0];
+        /** @var array<string, array{row: ClinchStatus|ClinchScenario, claims: array<int|string, array{string, list<array{game: string, result: string}>|null}>}> $answers */
         $answers = []; // per row: the row, and for each of its claims that was searched, the answer and the completion
         $contradictions = []; // each contradicted claim with its completion
         foreach ($results as $k => $result) {
@@ -142,19 +143,22 @@ class SolverReproof
                     $contradiction = $row->contradiction ?? [];
                     foreach ($found as $which => [$answer, $completion]) {
                         $row->{$which === 'status' ? 'reproof' : 'destiny_reproof'} = $answer;
-                        $contradiction += $completion === null ? [] : [$which => $completion];
+                        $contradiction += $completion === null ? [] : [(string) $which => $completion];
                     }
                     $row->contradiction = $contradiction === [] ? null : $contradiction;
                     $row->save();
                 } elseif ($row instanceof ClinchScenario) {
-                    $outcomes = $row->kept_reproof ?? [];
+                    // An outcome for each way the list has to prove, in their order. A row with fewer on record has
+                    // none for the rest, so the list isn't taken as proved before every one of its ways is.
+                    $outcomes = array_replace(array_fill(0, count($row->solver_kept ?? []), null), $row->kept_reproof ?? []);
                     $contradiction = $row->contradiction ?? [];
                     foreach ($found as $way => [$answer, $completion]) {
-                        $outcomes[$way] = $answer;
+                        $outcomes[(int) $way] = $answer;
                         if ($completion !== null) {
-                            $contradiction[] = ['way' => $way, 'results' => $completion];
+                            $contradiction[] = ['way' => (int) $way, 'results' => $completion];
                         }
                     }
+                    $outcomes = array_values($outcomes);
                     $row->kept_reproof = $outcomes;
                     $row->contradiction = $contradiction === [] ? null : $contradiction;
                     // The list's own outcome once each kept way has one: the worst of them.

@@ -276,6 +276,19 @@ it('writes a list once, however many of its kept ways were searched', function (
         ->and($this->list->reproof)->toBe('undecided');
 });
 
+it('takes no list as proved while one of its ways to prove has no outcome, also when the row has none on record', function () {
+    $ways = $this->list->alternatives;
+    // Two ways to prove, and no record of their outcomes: the search confirms the first and has no time for the second.
+    $this->list->update(['solver_kept' => [$ways[0], $ways[1]], 'kept_reproof' => null]);
+    ($this->answering)(['answer' => 'confirmed'], ['answer' => 'confirmed'], ['answer' => 'undecided', 'searched' => false]);
+
+    app(SolverReproof::class)->run($this->snapshot);
+
+    expect($this->list->refresh()->kept_reproof)->toBe(['confirmed', null])
+        ->and($this->list->reproof)->toBeNull()
+        ->and($this->list->shownComplete())->toBeFalse();
+});
+
 it('leaves a claim pending that the search does not settle, and searches again one that the run had no time for', function () {
     Queue::fake([ReproveSolverClaims::class]);
     // The run's time was up before the kept way had its search.

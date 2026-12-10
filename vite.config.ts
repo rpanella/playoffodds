@@ -71,6 +71,9 @@ export default defineConfig({
         htmlWhitespaceSensitivity: 'css',
         ignorePatterns: [
             '.github/**',
+            // The standings engine and its gate's data: Rust has its own formatter, and the data files are inputs
+            // whose bytes the gate was run on, so nothing here rewrites them.
+            'crates/**',
             'composer.json',
             'package.json',
             'packages/**',
