@@ -1,0 +1,137 @@
+{
+  "schema": "standings-input/1",
+  "league": "nfl",
+  "season": 2024,
+  "teams": [
+    {
+      "id": "T",
+      "name": "T",
+      "conference": "AFC",
+      "division": "AFC East"
+    },
+    {
+      "id": "R",
+      "name": "R",
+      "conference": "AFC",
+      "division": "AFC East"
+    },
+    {
+      "id": "U",
+      "name": "U",
+      "conference": "NFC",
+      "division": "NFC East"
+    },
+    {
+      "id": "B",
+      "name": "B",
+      "conference": "NFC",
+      "division": "NFC East"
+    },
+    {
+      "id": "C",
+      "name": "C",
+      "conference": "NFC",
+      "division": "NFC East"
+    },
+    {
+      "id": "N",
+      "name": "N",
+      "conference": "NFC",
+      "division": "NFC East"
+    },
+    {
+      "id": "F",
+      "name": "F",
+      "conference": "NFC",
+      "division": "NFC South"
+    },
+    {
+      "id": "G",
+      "name": "G",
+      "conference": "NFC",
+      "division": "NFC South"
+    }
+  ],
+  "games": [
+    {
+      "id": "g0",
+      "home": "T",
+      "away": "U",
+      "season_type": "regular",
+      "status": "final",
+      "week": 1,
+      "home_score": 17,
+      "away_score": 17
+    },
+    {
+      "id": "g1",
+      "home": "T",
+      "away": "U",
+      "season_type": "regular",
+      "status": "final",
+      "week": 2,
+      "home_score": 17,
+      "away_score": 17
+    },
+    {
+      "id": "g2",
+      "home": "R",
+      "away": "B",
+      "season_type": "regular",
+      "status": "final",
+      "week": 3,
+      "home_score": 24,
+      "away_score": 17
+    },
+    {
+      "id": "g3",
+      "home": "C",
+      "away": "R",
+      "season_type": "regular",
+      "status": "final",
+      "week": 4,
+      "home_score": 24,
+      "away_score": 17
+    },
+    {
+      "id": "g4",
+      "home": "B",
+      "away": "N",
+      "season_type": "regular",
+      "status": "scheduled",
+      "week": 5,
+      "home_score": null,
+      "away_score": null
+    },
+    {
+      "id": "g5",
+      "home": "F",
+      "away": "G",
+      "season_type": "regular",
+      "week": 5,
+      "status": "scheduled",
+      "home_score": null,
+      "away_score": null
+    },
+    {
+      "id": "g6",
+      "home": "F",
+      "away": "G",
+      "season_type": "regular",
+      "week": 5,
+      "status": "scheduled",
+      "home_score": null,
+      "away_score": null
+    },
+    {
+      "id": "g7",
+      "home": "F",
+      "away": "G",
+      "season_type": "regular",
+      "week": 5,
+      "status": "scheduled",
+      "home_score": null,
+      "away_score": null
+    }
+  ]
+}

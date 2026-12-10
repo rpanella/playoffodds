@@ -1,0 +1,88 @@
+{
+ "source": "The Rust engine's output of 2026-12-03 (gate round 2), which listed these ways as complete. Each completion is a full result set inside the way in which the team is not eliminated.",
+ "week": "2023w15",
+ "games": [
+  "sc-481",
+  "sc-482",
+  "sc-483",
+  "sc-484",
+  "sc-485",
+  "sc-486",
+  "sc-487",
+  "sc-488",
+  "sc-489",
+  "sc-490",
+  "sc-491",
+  "sc-492",
+  "sc-493",
+  "sc-494",
+  "sc-495",
+  "sc-496"
+ ],
+ "list": {
+  "team": "nfl-lv",
+  "target": "playoffs",
+  "outcome": "eliminate",
+  "complete": true,
+  "alternatives": [
+   [
+    {
+     "game": "sc-481",
+     "results": [
+      "away"
+     ]
+    },
+    {
+     "game": "sc-484",
+     "results": [
+      "away"
+     ]
+    }
+   ],
+   [
+    {
+     "game": "sc-481",
+     "results": [
+      "away"
+     ]
+    },
+    {
+     "game": "sc-489",
+     "results": [
+      "away",
+      "tie"
+     ]
+    }
+   ],
+   [
+    {
+     "game": "sc-481",
+     "results": [
+      "away",
+      "tie"
+     ]
+    },
+    {
+     "game": "sc-489",
+     "results": [
+      "away"
+     ]
+    }
+   ]
+  ]
+ },
+ "refuted": [
+  {
+   "way": 0,
+   "completion": "sc-481=a,sc-482=a,sc-483=t,sc-484=a,sc-485=a,sc-486=a,sc-487=a,sc-488=h,sc-489=h,sc-490=h,sc-491=a,sc-492=a,sc-493=h,sc-494=a,sc-495=a,sc-496=a,sc-497=a,sc-498=a,sc-499=a,sc-500=h,sc-501=h,sc-502=a,sc-503=a,sc-504=h,sc-505=h,sc-506=h,sc-507=h,sc-508=h,sc-509=a,sc-510=a,sc-511=h,sc-512=a,sc-513=a,sc-514=h,sc-515=a,sc-516=a,sc-517=a,sc-518=a,sc-519=h,sc-520=a,sc-521=h,sc-522=a,sc-523=a,sc-524=h,sc-525=h,sc-526=a,sc-527=a,sc-528=h,sc-529=h,sc-530=a,sc-531=h,sc-532=h,sc-533=h,sc-534=h,sc-535=a,sc-536=h,sc-537=a,sc-538=h,sc-539=a,sc-540=a,sc-541=h,sc-542=a,sc-543=a,sc-544=h"
+  },
+  {
+   "way": 1,
+   "completion": "sc-481=a,sc-482=a,sc-483=a,sc-484=h,sc-485=a,sc-486=h,sc-487=h,sc-488=h,sc-489=a,sc-490=h,sc-491=h,sc-492=h,sc-493=h,sc-494=a,sc-495=h,sc-496=h,sc-497=h,sc-498=h,sc-499=h,sc-500=h,sc-501=a,sc-502=h,sc-503=a,sc-504=h,sc-505=a,sc-506=h,sc-507=h,sc-508=a,sc-509=a,sc-510=a,sc-511=h,sc-512=h,sc-513=h,sc-514=h,sc-515=a,sc-516=h,sc-517=a,sc-518=h,sc-519=h,sc-520=h,sc-521=h,sc-522=a,sc-523=h,sc-524=a,sc-525=h,sc-526=t,sc-527=h,sc-528=h,sc-529=h,sc-530=t,sc-531=a,sc-532=h,sc-533=a,sc-534=h,sc-535=h,sc-536=h,sc-537=h,sc-538=h,sc-539=h,sc-540=h,sc-541=a,sc-542=h,sc-543=h,sc-544=h"
+  },
+  {
+   "way": 2,
+   "completion": "sc-481=t,sc-482=a,sc-483=h,sc-484=h,sc-485=a,sc-486=h,sc-487=h,sc-488=h,sc-489=a,sc-490=h,sc-491=h,sc-492=h,sc-493=h,sc-494=a,sc-495=a,sc-496=h,sc-497=h,sc-498=h,sc-499=h,sc-500=h,sc-501=a,sc-502=h,sc-503=a,sc-504=h,sc-505=h,sc-506=h,sc-507=h,sc-508=a,sc-509=a,sc-510=a,sc-511=h,sc-512=h,sc-513=a,sc-514=h,sc-515=a,sc-516=h,sc-517=a,sc-518=h,sc-519=h,sc-520=h,sc-521=h,sc-522=a,sc-523=h,sc-524=a,sc-525=h,sc-526=h,sc-527=h,sc-528=h,sc-529=h,sc-530=h,sc-531=h,sc-532=h,sc-533=h,sc-534=h,sc-535=h,sc-536=h,sc-537=h,sc-538=h,sc-539=h,sc-540=h,sc-541=a,sc-542=h,sc-543=h,sc-544=h"
+  }
+ ]
+}

@@ -1,19 +1,36 @@
 // The simulate CLI's paired mode (features/13 §2, D88) and clinch weeks (features/14 §9, D89): flags parsed, sims split
 // across worker threads and merged exactly as one process runs them, and bad requests refused.
 import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { build } from 'esbuild';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { simulateClinchWeeks, simulatePaired, type SimInput } from '@playoffodds/engine';
 import { simInputFrom } from '../../engine/test/helpers';
 
 const repo = fileURLToPath(new URL('../../../', import.meta.url));
-const cli = join(repo, 'packages/cli/dist/simulate.mjs');
+const dir = mkdtempSync(join(tmpdir(), 'podds-simulate-cli-'));
+const cli = join(dir, 'simulate.mjs');
 const runWith = (input: SimInput, args: string[]) => execFileSync(process.execPath, [cli, ...args], { input: JSON.stringify(input), stdio: 'pipe' }).toString();
 
-beforeAll(() => {
-  execFileSync(process.execPath, [join(repo, 'packages/cli/build.mjs')], { stdio: 'pipe' });
-});
+// The simulate command alone, bundled as packages/cli/build.mjs bundles it, into a directory of its own: the build
+// script also compiles the native standings engine where cargo is, which these tests don't use.
+beforeAll(async () => {
+  await build({
+    entryPoints: [join(repo, 'packages/cli/src/simulate.ts')],
+    outfile: cli,
+    bundle: true,
+    platform: 'node',
+    format: 'esm',
+    target: 'node20',
+    external: ['highs'],
+    logLevel: 'silent',
+  });
+}, 60_000);
+
+afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 describe('the simulate command, paired', () => {
   const input = simInputFrom(2024, { unplayed: 32, sims: 500 });

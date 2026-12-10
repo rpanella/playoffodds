@@ -1,0 +1,373 @@
+{
+  "schema": "standings-input/1",
+  "league": "nfl",
+  "season": 2024,
+  "teams": [
+    {
+      "id": "T",
+      "name": "T",
+      "conference": "AFC",
+      "division": "AFC East"
+    },
+    {
+      "id": "D1",
+      "name": "D1",
+      "conference": "AFC",
+      "division": "AFC East"
+    },
+    {
+      "id": "R",
+      "name": "R",
+      "conference": "AFC",
+      "division": "AFC North"
+    },
+    {
+      "id": "D2",
+      "name": "D2",
+      "conference": "AFC",
+      "division": "AFC North"
+    },
+    {
+      "id": "Z",
+      "name": "Z",
+      "conference": "AFC",
+      "division": "AFC South"
+    },
+    {
+      "id": "Y",
+      "name": "Y",
+      "conference": "AFC",
+      "division": "AFC South"
+    },
+    {
+      "id": "N",
+      "name": "N",
+      "conference": "NFC",
+      "division": "NFC East"
+    },
+    {
+      "id": "F",
+      "name": "F",
+      "conference": "NFC",
+      "division": "NFC East"
+    },
+    {
+      "id": "G",
+      "name": "G",
+      "conference": "NFC",
+      "division": "NFC East"
+    }
+  ],
+  "games": [
+    {
+      "id": "f3",
+      "home": "F",
+      "away": "D2",
+      "week": 1,
+      "season_type": "regular",
+      "status": "final",
+      "home_score": 24,
+      "away_score": 17
+    },
+    {
+      "id": "f2",
+      "home": "F",
+      "away": "D2",
+      "week": 1,
+      "season_type": "regular",
+      "status": "final",
+      "home_score": 24,
+      "away_score": 17
+    },
+    {
+      "id": "f1",
+      "home": "Y",
+      "away": "F",
+      "week": 1,
+      "season_type": "regular",
+      "status": "final",
+      "home_score": 24,
+      "away_score": 17
+    },
+    {
+      "id": "f0",
+      "home": "D2",
+      "away": "Y",
+      "week": 1,
+      "season_type": "regular",
+      "status": "final",
+      "home_score": 24,
+      "away_score": 17
+    },
+    {
+      "id": "g00",
+      "home": "R",
+      "away": "T",
+      "week": 1,
+      "season_type": "regular",
+      "status": "final",
+      "home_score": 24,
+      "away_score": 17
+    },
+    {
+      "id": "g01",
+      "home": "T",
+      "away": "D1",
+      "week": 2,
+      "season_type": "regular",
+      "status": "final",
+      "home_score": 24,
+      "away_score": 17
+    },
+    {
+      "id": "g02",
+      "home": "T",
+      "away": "D1",
+      "week": 3,
+      "season_type": "regular",
+      "status": "final",
+      "home_score": 24,
+      "away_score": 17
+    },
+    {
+      "id": "g03",
+      "home": "F",
+      "away": "T",
+      "week": 4,
+      "season_type": "regular",
+      "status": "final",
+      "home_score": 24,
+      "away_score": 17
+    },
+    {
+      "id": "g04",
+      "home": "D2",
+      "away": "R",
+      "week": 5,
+      "season_type": "regular",
+      "status": "final",
+      "home_score": 24,
+      "away_score": 17
+    },
+    {
+      "id": "g05",
+      "home": "Z",
+      "away": "N",
+      "week": 6,
+      "season_type": "regular",
+      "status": "final",
+      "home_score": 24,
+      "away_score": 17
+    },
+    {
+      "id": "g06",
+      "home": "D1",
+      "away": "Z",
+      "week": 7,
+      "season_type": "regular",
+      "status": "final",
+      "home_score": 24,
+      "away_score": 17
+    },
+    {
+      "id": "g07",
+      "home": "N",
+      "away": "Y",
+      "week": 8,
+      "season_type": "regular",
+      "status": "final",
+      "home_score": 24,
+      "away_score": 17
+    },
+    {
+      "id": "g08",
+      "home": "Y",
+      "away": "D2",
+      "week": 9,
+      "season_type": "regular",
+      "status": "final",
+      "home_score": 24,
+      "away_score": 17
+    },
+    {
+      "id": "g09",
+      "home": "F",
+      "away": "D1",
+      "week": 10,
+      "season_type": "regular",
+      "status": "final",
+      "home_score": 24,
+      "away_score": 17
+    },
+    {
+      "id": "g10",
+      "home": "F",
+      "away": "D2",
+      "week": 11,
+      "season_type": "regular",
+      "status": "final",
+      "home_score": 24,
+      "away_score": 17
+    },
+    {
+      "id": "g11",
+      "home": "T",
+      "away": "D1",
+      "week": 12,
+      "season_type": "regular",
+      "status": "final",
+      "home_score": 17,
+      "away_score": 24
+    },
+    {
+      "id": "g12",
+      "home": "T",
+      "away": "G",
+      "week": 13,
+      "season_type": "regular",
+      "status": "final",
+      "home_score": 24,
+      "away_score": 17
+    },
+    {
+      "id": "f17",
+      "home": "D1",
+      "away": "R",
+      "status": "final",
+      "week": 18,
+      "season_type": "regular",
+      "home_score": 24,
+      "away_score": 17
+    },
+    {
+      "id": "f18",
+      "home": "R",
+      "away": "G",
+      "status": "final",
+      "week": 19,
+      "season_type": "regular",
+      "home_score": 24,
+      "away_score": 17
+    },
+    {
+      "id": "f19",
+      "home": "D2",
+      "away": "Y",
+      "status": "final",
+      "week": 20,
+      "season_type": "regular",
+      "home_score": 24,
+      "away_score": 17
+    },
+    {
+      "id": "f20",
+      "home": "Y",
+      "away": "G",
+      "status": "final",
+      "week": 21,
+      "season_type": "regular",
+      "home_score": 24,
+      "away_score": 17
+    },
+    {
+      "id": "f21",
+      "home": "G",
+      "away": "D1",
+      "status": "final",
+      "week": 22,
+      "season_type": "regular",
+      "home_score": 24,
+      "away_score": 17
+    },
+    {
+      "id": "f22",
+      "home": "G",
+      "away": "D2",
+      "status": "final",
+      "week": 23,
+      "season_type": "regular",
+      "home_score": 24,
+      "away_score": 17
+    },
+    {
+      "id": "f23",
+      "home": "G",
+      "away": "D1",
+      "status": "final",
+      "week": 24,
+      "season_type": "regular",
+      "home_score": 24,
+      "away_score": 17
+    },
+    {
+      "id": "f24",
+      "home": "G",
+      "away": "D2",
+      "status": "final",
+      "week": 25,
+      "season_type": "regular",
+      "home_score": 24,
+      "away_score": 17
+    },
+    {
+      "id": "f25",
+      "home": "G",
+      "away": "D1",
+      "status": "final",
+      "week": 26,
+      "season_type": "regular",
+      "home_score": 24,
+      "away_score": 17
+    },
+    {
+      "id": "f26",
+      "home": "G",
+      "away": "D2",
+      "status": "final",
+      "week": 27,
+      "season_type": "regular",
+      "home_score": 24,
+      "away_score": 17
+    },
+    {
+      "id": "u27",
+      "home": "R",
+      "away": "D1",
+      "status": "scheduled",
+      "week": 28,
+      "season_type": "regular",
+      "home_score": null,
+      "away_score": null
+    },
+    {
+      "id": "u28",
+      "home": "R",
+      "away": "G",
+      "status": "scheduled",
+      "week": 29,
+      "season_type": "regular",
+      "home_score": null,
+      "away_score": null
+    },
+    {
+      "id": "u29",
+      "home": "Y",
+      "away": "D2",
+      "status": "scheduled",
+      "week": 30,
+      "season_type": "regular",
+      "home_score": null,
+      "away_score": null
+    },
+    {
+      "id": "u30",
+      "home": "Y",
+      "away": "G",
+      "status": "scheduled",
+      "week": 31,
+      "season_type": "regular",
+      "home_score": null,
+      "away_score": null
+    }
+  ]
+}

@@ -50,15 +50,36 @@ class ClinchRunner
             ?? throw new SnapshotException("Snapshot {$snapshot->id} has no stored input for the clinch search");
         // A deploy since the publish installed another standings tool: its statuses wouldn't match the standings
         // shown or the hash other snapshots copy by. The next run, under the new tool, computes them.
-        if (InputBuilder::standingsHash($input, $this->engine->standingsBuild()) !== $snapshot->standings_sha256) {
+        $build = $this->engine->standingsBuild();
+        if (InputBuilder::standingsHash($input, $build) !== $snapshot->standings_sha256) {
             $this->settle($snapshot, Snapshot::CLINCH_SKIPPED, fn (): array => ['skipped' => 'the standings tool changed since the publish']);
 
             return;
         }
         $clinch = $this->engine->clinch($input);
+        // The statuses are copied to every snapshot with these standings under this build, so a run that the build
+        // didn't make (it says of itself that it had no solver where the build has one, say) gives none.
+        if (! $this->engine->madeBy($build, ($clinch['solver'] ?? false) === true)) {
+            throw new SnapshotException("The clinch run of snapshot {$snapshot->id} wasn't made by the standings build it was started under (the engine or its solver changed while it ran); nothing of it is used");
+        }
+        // Nor does an answer to another input than this snapshot's: statuses that are right for other results are
+        // wrong here, and nothing in them shows it. The engine names the input its statuses were made from.
+        if (($clinch['input_digest'] ?? null) !== $this->engine->inputDigest($input)) {
+            throw new SnapshotException("The clinch run of snapshot {$snapshot->id} answers another input than the snapshot's (the output names another input digest); nothing of it is used");
+        }
+        // The targets it names are what the scenarios are held against (`ScenarioRunner::asked`), so they have to be
+        // there, and every status has to be for one of them.
+        $targets = $clinch['targets'] ?? null;
+        if (! is_array($targets) || $targets === [] || ! array_is_list($targets) || array_diff(array_column($clinch['statuses'], 'target'), $targets) !== []) {
+            throw new SnapshotException("The clinch run of snapshot {$snapshot->id} has a status for a target that isn't among the targets it names; nothing of it is used");
+        }
+        // A team whose statuses the engine could not work out because its own work failed: they are left open, and it is a bug.
+        foreach ($clinch['faults'] ?? [] as $fault) {
+            report(new SnapshotException("The standings engine reports a fault in the clinch statuses of snapshot {$snapshot->id}: {$fault}"));
+        }
         $seasonTeamId = InputBuilder::seasonTeamIdResolver($snapshot->season);
 
-        $this->settle($snapshot, Snapshot::CLINCH_DONE, function () use ($snapshot, $clinch, $seasonTeamId): array {
+        $this->settle($snapshot, Snapshot::CLINCH_DONE, function () use ($snapshot, $clinch, $seasonTeamId, $targets): array {
             foreach ($clinch['statuses'] as $c) {
                 ClinchStatus::create([
                     'snapshot_id' => $snapshot->id,
@@ -67,7 +88,9 @@ class ClinchRunner
                     'status' => $c['status'],
                     'controls_destiny' => $c['controls_destiny'],
                     'timed_out' => $c['timed_out'],
+                    // What rests on the solver is pending until a search has proved it (`SolverReproof`).
                     'by_solver' => $c['by_solver'] ?? false,
+                    'destiny_by_solver' => $c['destiny_by_solver'] ?? false,
                     'method_version' => $clinch['method'],
                 ]);
             }
@@ -76,9 +99,14 @@ class ClinchRunner
                 'method' => $clinch['method'],
                 'runtime_ms' => $clinch['runtime_ms'],
                 'timed_out' => count(array_filter($clinch['statuses'], fn (array $c): bool => $c['timed_out'])),
-                // Whether the tool had its integer-program solver, and the eliminations it alone proved (D73).
+                // What a team can clinch under the season's rules, as the engine has it: the scenarios are held
+                // against it (`ScenarioRunner::asked`).
+                'targets' => $targets,
+                // Whether the tool had its solver, and the claims that rest on it alone (D73).
                 'solver' => $clinch['solver'] ?? false,
-                'by_solver' => count(array_filter($clinch['statuses'], fn (array $c): bool => $c['by_solver'] ?? false)),
+                'by_solver' => count(array_filter($clinch['statuses'], fn (array $c): bool => ($c['by_solver'] ?? false) || ($c['destiny_by_solver'] ?? false))),
+                // Teams whose statuses the engine could not work out because of a fault of its own.
+                'faults' => $clinch['faults'] ?? [],
             ];
         });
     }

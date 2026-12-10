@@ -22,11 +22,12 @@ use Illuminate\Queue\TimeoutExceededException;
 use Illuminate\Support\Facades\Process;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Storage;
+use Mockery\MockInterface;
 
 require_once __DIR__.'/helpers.php';
 
 beforeEach(function () {
-    if (! is_file(base_path('packages/cli/dist/simulate.mjs')) || ! is_file(base_path('packages/cli/dist/standings.mjs'))) {
+    if (! is_file(base_path('packages/cli/dist/simulate.mjs')) || ! is_file(config()->string('snapshots.engine.standings'))) {
         Process::path(base_path())->run(['node', 'packages/cli/build.mjs'])->throw();
     }
     config(['services.sportscrunch.url' => 'https://sportscrunch.test', 'services.sportscrunch.token' => 'test-token']);
@@ -152,11 +153,14 @@ it('stops the long run when the scenarios move on to another week, or another to
     Process::fake(['*' => Process::describe()->output('')->runsFor(iterations: 5)]);
     $input = InputBuilder::stored($snapshot);
     $calls = 0;
-    $result = app(EngineCli::class)->scenariosLong($input, 60000, 512, 0, function () use (&$calls): ?string {
+    $result = app(EngineCli::class)->scenariosLong($input, 60000, 0, function () use (&$calls): ?string {
         return ++$calls === 2 ? 'another standings tool was installed' : null;
     });
     expect($result)->toBe('another standings tool was installed')->and($calls)->toBe(2);
-    Process::assertRan(fn ($process): bool => in_array('--uncapped', $process->command, true) && in_array('--max-old-space-size=512', $process->command, true)
+    // The native engine, with the run's time as its only stop: it knows no other flag for one.
+    Process::assertRan(fn ($process): bool => in_array(config()->string('snapshots.engine.standings'), $process->command, true)
+        && array_slice($process->command, array_search('--total-ms', $process->command, true), 2) === ['--total-ms', '60000']
+        && ! in_array('--uncapped', $process->command, true)
         && in_array('--in', $process->command, true) && in_array('--out', $process->command, true));
 })->with(['another week' => 18, 'the season is over' => null]);
 
@@ -164,8 +168,12 @@ it('marks the long run failed, not done, when its output can\'t be kept, and the
     Queue::fake();
     config(['snapshots.scenarios.total_ms' => 1]);
     $snapshot = ($this->settled)();
-    // Its file can't be written: a directory stands where it goes first.
-    Storage::disk('local')->makeDirectory(ScenarioOutputs::path($snapshot, ScenarioOutputs::LONG).'.tmp');
+    // Its file can't be written.
+    $real = Storage::disk('local');
+    $disk = Mockery::mock($real);
+    $disk->shouldReceive('put')->withArgs(fn (string $path): bool => str_contains($path, '.scenarios-long.'))->once()->andReturn(false);
+    $disk->shouldReceive('put')->andReturnUsing(fn (mixed ...$arguments): mixed => $real->put(...$arguments));
+    Storage::set('local', $disk);
 
     $job = new ComputeLongScenarios($snapshot->id);
     expect(fn () => $job->handle(app(LongScenarioRunner::class)))->toThrow(SnapshotException::class, 'Could not keep');
@@ -175,6 +183,32 @@ it('marks the long run failed, not done, when its output can\'t be kept, and the
     $later = ($this->settled)(playNextGame());
     expect($later->long_scenarios_status)->toBe(Snapshot::LONG_SCENARIOS_PENDING);
 });
+
+it('keeps nothing of a long run that the build did not make or that answers another input', function (string $case, string $why) {
+    Queue::fake();
+    config(['snapshots.scenarios.total_ms' => 1]);
+    $snapshot = ($this->settled)();
+    $solver = app(EngineCli::class)->identity()['solver'] !== null;
+    $digest = app(EngineCli::class)->inputDigest(InputBuilder::stored($snapshot));
+    $summary = match ($case) {
+        // The run says it had no solver where the build has one, or the other way round.
+        'another build' => ['solver' => ! $solver, 'input_digest' => $digest],
+        'another input' => ['solver' => $solver, 'input_digest' => str_repeat('0', 64)],
+    };
+    $this->partialMock(EngineCli::class, fn (MockInterface $engine) => $engine->shouldReceive('scenariosLong')->once()
+        ->andReturn(['summary' => $summary + ['week' => 17, 'games' => 16, 'lists' => 0, 'incomplete' => 0, 'by_solver' => 0, 'faults' => [], 'runtime_ms' => 5, 'earlier' => []], 'json' => '{}']));
+
+    $job = new ComputeLongScenarios($snapshot->id);
+    expect(fn () => $job->handle(app(LongScenarioRunner::class)))->toThrow(SnapshotException::class, $why);
+    $job->failed(new SnapshotException($why));
+
+    expect($snapshot->refresh()->long_scenarios_status)->toBe(Snapshot::LONG_SCENARIOS_FAILED)
+        ->and(ScenarioOutputs::recorded($snapshot, ScenarioOutputs::LONG))->toBeNull()
+        ->and(collect(Storage::disk('local')->allFiles())->filter(fn (string $file): bool => str_contains($file, '.scenarios-long.'))->all())->toBe([]);
+})->with([
+    'another build' => ['another build', "wasn't made by the standings build it was started under"],
+    'another input' => ['another input', "answers another input than the snapshot's"],
+]);
 
 it('starts the current lists from a long run that finished while they were computed', function () {
     Queue::fake();
@@ -216,7 +250,7 @@ it('takes another long run for the week when the one done can\'t be started from
         // As if a deploy had installed another standings tool since.
         'another build' => $first->update(['diagnostics' => array_replace_recursive($first->refresh()->diagnostics, ['long_scenarios' => ['standings_build' => 'another']])]),
         // Its file no longer reads: the engine leaves it out, and it is marked so.
-        'an unreadable output' => Storage::disk('local')->put(ScenarioOutputs::path($first, ScenarioOutputs::LONG), gzencode('{"cut short')),
+        'an unreadable output' => Storage::disk('local')->put(ScenarioOutputs::recorded($first->refresh(), ScenarioOutputs::LONG), gzencode('{"cut short')),
     };
 
     $later = ($this->settled)(playNextGame());

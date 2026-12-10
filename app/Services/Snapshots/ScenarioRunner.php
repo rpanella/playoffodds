@@ -11,6 +11,7 @@ use App\Models\Game;
 use App\Models\Snapshot;
 use Closure;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
@@ -26,6 +27,15 @@ use Throwable;
  * Each computation starts from the season's latest lists whose results this one only adds to (D86): their ways still
  * decide, so the engine takes them as decided and searches the rest. A list the job leaves incomplete gets the week's
  * long run (LongScenarioRunner), and once that is done the current snapshot's lists are computed again from it.
+ *
+ * A way that rests on the engine's solver is written with the rest and is pending: pages show nothing of it until a
+ * search has proved it (`SolverReproof`, `ClinchScenario::shownAlternatives`). The same holds for a status, so a
+ * clinch or an elimination that is still pending goes to the engine as alive, and its lists are computed.
+ *
+ * A list the engine was asked for and didn't write (it reports a fault of its own in it) is written without a way
+ * and not complete, so pages say that it couldn't be worked out, not that nothing can happen. An output is refused
+ * whole when what it says doesn't hold together (`write`), and a run that wasn't made by the build it was started
+ * under isn't used at all (`compute`).
  */
 class ScenarioRunner
 {
@@ -91,8 +101,8 @@ class ScenarioRunner
             return;
         }
 
-        $output = $this->compute($snapshot, $input, $build);
-        $this->settle($snapshot, Snapshot::SCENARIOS_DONE, fn (): array => $this->write($snapshot, $output));
+        $computed = $this->compute($snapshot, $input, $build);
+        $this->recording($computed, fn (): bool => $this->settle($snapshot, Snapshot::SCENARIOS_DONE, fn (): array => $this->write($snapshot, $computed)));
         // A long run that finished while this one ran, or the week's first one.
         $this->refreshIfBehind($snapshot);
         LongScenarioRunner::queueIfWanted($snapshot);
@@ -140,20 +150,26 @@ class ScenarioRunner
         if ($input === null || InputBuilder::scenariosHash($input, $build) !== $snapshot->scenarios_sha256) {
             return;
         }
-        $output = $this->compute($snapshot, $input, $build);
-        $refreshed = DB::transaction(function () use ($snapshot, $output): bool {
-            $locked = Snapshot::whereKey($snapshot->id)->lockForUpdate()->first();
-            if ($locked?->scenarios_status !== Snapshot::SCENARIOS_DONE) {
-                return false;
-            }
-            ClinchScenario::where('snapshot_id', $snapshot->id)->delete();
-            $diagnostics = $this->write($snapshot, $output) + ['refreshed_at' => now()->toIso8601String()];
-            $locked->update(['diagnostics' => array_merge($locked->diagnostics ?? [], ['scenarios' => $diagnostics])]);
+        $computed = $this->compute($snapshot, $input, $build);
+        $before = null;
+        $refreshed = $this->recording($computed, function () use ($snapshot, $computed, &$before): bool {
+            return DB::transaction(function () use ($snapshot, $computed, &$before): bool {
+                $locked = Snapshot::whereKey($snapshot->id)->lockForUpdate()->first();
+                if ($locked?->scenarios_status !== Snapshot::SCENARIOS_DONE) {
+                    return false;
+                }
+                $before = ScenarioOutputs::recorded($locked, ScenarioOutputs::REGULAR);
+                ClinchScenario::where('snapshot_id', $snapshot->id)->delete();
+                $diagnostics = $this->write($snapshot, $computed) + ['refreshed_at' => now()->toIso8601String()];
+                $locked->update(['diagnostics' => array_merge($locked->diagnostics ?? [], ['scenarios' => $diagnostics])]);
 
-            return true;
+                return true;
+            });
         });
         $snapshot->refresh();
         if ($refreshed) {
+            // The output the lists before were written from: the snapshot records the new one in its place.
+            ScenarioOutputs::discard($before);
             SolverReproof::queueIfNeeded($snapshot);
         }
     }
@@ -164,19 +180,22 @@ class ScenarioRunner
      * build, on results this input only adds to. The engine checks that again, and leaves out a run that doesn't
      * qualify.
      *
+     * `$epoch` is the season's carry epoch (`ScenarioOutputs`) for a caller that has read it, as one that keeps an
+     * output of its own has to before it chooses what to start from.
+     *
      * @param  array<string, mixed>  $input
      * @return list<array{id: string, input_file: string, output_file: string}>
      */
-    public function earlier(Snapshot $snapshot, array $input, string $build): array
+    public function earlier(Snapshot $snapshot, array $input, string $build, ?int $epoch = null): array
     {
-        return array_values(array_map(fn (array $source): array => array_intersect_key($source, ['id' => 1, 'input_file' => 1, 'output_file' => 1]), $this->sources($snapshot, $input, $build)));
+        return array_values(array_map(fn (array $source): array => array_intersect_key($source, ['id' => 1, 'input_file' => 1, 'output_file' => 1]), $this->sources($snapshot, $input, $build, $epoch)));
     }
 
     /**
      * What the engine said of the earlier runs it was given (D86): a run it couldn't use, though chosen here, is
      * marked so it isn't chosen again (its file unreadable, say), and the long run it used, if any, is returned.
      *
-     * @param  array<string, array{snapshot: Snapshot, id: string, input_file: string, output_file: string}>  $sources
+     * @param  array<string, array{snapshot: Snapshot, id: string, input_file: string, output_file: string, output_path: string}>  $sources
      * @param  array<string, mixed>  $output
      */
     private function acknowledge(array $sources, array $output): ?string
@@ -188,7 +207,7 @@ class ScenarioRunner
             if (($report['used'] ?? false) === true) {
                 $longFrom = $kind === ScenarioOutputs::LONG ? $source['snapshot']->id : $longFrom;
             } elseif ($report !== null) {
-                ScenarioOutputs::reject($source['snapshot'], $kind, (string) ($report['reason'] ?? 'not used'));
+                ScenarioOutputs::reject($source['snapshot'], $kind, (string) ($report['reason'] ?? 'not used'), $source['output_path']);
             }
         }
 
@@ -210,13 +229,14 @@ class ScenarioRunner
      * `earlier`), with the snapshot it belongs to.
      *
      * @param  array<string, mixed>  $input
-     * @return array<string, array{snapshot: Snapshot, id: string, input_file: string, output_file: string}>
+     * @return array<string, array{snapshot: Snapshot, id: string, input_file: string, output_file: string, output_path: string}>
      */
-    private function sources(Snapshot $snapshot, array $input, string $build): array
+    private function sources(Snapshot $snapshot, array $input, string $build, ?int $epoch = null): array
     {
         if (! config()->boolean('snapshots.scenarios.carry')) {
             return [];
         }
+        $epoch ??= ScenarioOutputs::epoch($snapshot);
         $before = fn (): Builder => Snapshot::where('season_id', $snapshot->season_id)->where('as_of', '<=', $snapshot->as_of)->orderByDesc('as_of');
         $found = [];
         foreach ([
@@ -224,10 +244,16 @@ class ScenarioRunner
             [ScenarioOutputs::REGULAR, $before()->where('scenarios_status', Snapshot::SCENARIOS_DONE)],
         ] as [$kind, $query]) {
             foreach ($query->limit(5)->get() as $source) {
-                $output = ScenarioOutputs::file($source, $kind, $build);
+                $output = ScenarioOutputs::file($source, $kind, $build, $epoch);
                 $sourceInput = $output === null ? null : InputBuilder::stored($source);
                 if ($sourceInput !== null && InputBuilder::extendsResults($sourceInput, $input)) {
-                    $found[$kind] = ['snapshot' => $source, 'id' => "{$source->id}:{$kind}", 'input_file' => Storage::disk(config()->string('snapshots.disk'))->path($source->input_path), 'output_file' => $output];
+                    $found[$kind] = [
+                        'snapshot' => $source,
+                        'id' => "{$source->id}:{$kind}",
+                        'input_file' => Storage::disk(config()->string('snapshots.disk'))->path($source->input_path),
+                        'output_file' => $output,
+                        'output_path' => (string) ScenarioOutputs::recorded($source, $kind),
+                    ];
                     break;
                 }
             }
@@ -237,7 +263,8 @@ class ScenarioRunner
     }
 
     /**
-     * The snapshot's clinch statuses as the engine names teams.
+     * The snapshot's clinch statuses as the engine names teams, each as it counts now (`ClinchStatus::shownStatus`):
+     * a clinch or an elimination that waits for its proof is alive, so the engine lists its ways.
      *
      * @return list<array{team: string, target: string, status: string}>
      */
@@ -246,47 +273,165 @@ class ScenarioRunner
         $teamIds = InputBuilder::engineTeamIds($snapshot->season);
 
         return ClinchStatus::where('snapshot_id', $snapshot->id)->get()
-            ->map(fn (ClinchStatus $c): array => ['team' => $teamIds[$c->season_team_id], 'target' => $c->target, 'status' => $c->status])
+            ->map(fn (ClinchStatus $c): array => ['team' => $teamIds[$c->season_team_id], 'target' => $c->target, 'status' => $c->shownStatus()])
             ->values()->all();
     }
 
     /**
-     * Runs the engine on the snapshot's input with its statuses, starting from the earlier runs, and keeps the output
-     * beside the input for the runs after it.
+     * Runs the engine on the snapshot's input with its statuses, starting from the earlier runs, and writes the
+     * output beside the input for the runs after it. What the engine answered (`output`) comes back apart from what
+     * is known here without it, which the caller needs when it writes the lists (`write`): the output's file
+     * (`kept`), the long run it started from, and what the engine was asked (`asked`).
      *
      * @param  array<string, mixed>  $input
-     * @return array<string, mixed>
+     * @return array{output: array<string, mixed>, kept: array{output_path: string, standings_build: string, carry_epoch: int}|null, long_from: string|null, asked: array{open_games: list<string>, lists: list<array{team: string, target: string, outcome: string}>}}
      */
     private function compute(Snapshot $snapshot, array $input, string $build): array
     {
-        $sources = $this->sources($snapshot, $input, $build);
+        // Read before anything is chosen to start from: a contradiction found from here on leaves this run's
+        // output behind it, as it does the outputs the run started from.
+        $epoch = ScenarioOutputs::epoch($snapshot);
+        $sources = $this->sources($snapshot, $input, $build, $epoch);
         $earlier = array_values(array_map(fn (array $source): array => array_intersect_key($source, ['id' => 1, 'input_file' => 1, 'output_file' => 1]), $sources));
-        $output = $this->engine->scenarios($input + ['clinch_statuses' => $this->statuses($snapshot)] + ($earlier === [] ? [] : ['earlier_scenarios' => $earlier]));
+        $statuses = $this->statuses($snapshot);
+        $output = $this->engine->scenarios($input + ['clinch_statuses' => $statuses] + ($earlier === [] ? [] : ['earlier_scenarios' => $earlier]));
+        // Before anything the run says is taken: its word on the earlier runs, its lists, its output.
+        if (! $this->engine->madeBy($build, ($output['solver'] ?? false) === true)) {
+            throw new SnapshotException("The scenarios run of snapshot {$snapshot->id} wasn't made by the standings build it was started under (the engine or its solver changed while it ran); nothing of it is used");
+        }
+        // Nor an answer to another input than this snapshot's: lists that are right for other results are wrong
+        // here, and nothing in them shows it. The engine names the input an output was made from.
+        if (($output['input_digest'] ?? null) !== $this->engine->inputDigest($input)) {
+            throw new SnapshotException("The scenarios run of snapshot {$snapshot->id} answers another input than the snapshot's (the output names another input digest); nothing of it is used");
+        }
+        // A list the engine contradicted itself on, or whose work failed: it isn't among the lists, and is a bug.
+        foreach ($output['faults'] ?? [] as $fault) {
+            report(new SnapshotException("The standings engine reports a fault in the scenarios of snapshot {$snapshot->id}: {$fault}"));
+        }
         $longFrom = $this->acknowledge($sources, $output);
         // Kept only for later runs to start from: if it can't be kept, they start from an older one.
-        $kept = true;
+        $kept = null;
         try {
-            ScenarioOutputs::put($snapshot, ScenarioOutputs::REGULAR, InputBuilder::json($output));
+            $kept = ScenarioOutputs::put($snapshot, ScenarioOutputs::REGULAR, InputBuilder::json($output), $build, $epoch);
         } catch (SnapshotException $e) {
             report($e);
-            $kept = false;
         }
 
-        return $output + ['standings_build' => $kept ? $build : null, 'long_from' => $longFrom];
+        // What a team can clinch under the season's rules, as the clinch run that gave the statuses had it. The one
+        // set of rules there is has all three; a snapshot whose clinch run didn't say is held to those. A target
+        // that a status names is one, whatever was recorded.
+        $targets = $snapshot->diagnostics['clinch']['targets'] ?? null;
+        $targets = is_array($targets) && $targets !== [] ? $targets : ['playoffs', 'division', 'top_seed'];
+        $targets = array_values(array_unique([...array_values($targets), ...array_column($statuses, 'target')]));
+
+        return ['output' => $output, 'kept' => $kept, 'long_from' => $longFrom, 'asked' => self::asked($input, $statuses, $targets)];
     }
 
     /**
-     * Writes the output's lists for the snapshot, with game and team IDs mapped to local ones, and returns its
-     * scenario diagnostics.
+     * What the engine was asked, from the input, the statuses that went to it and the season's targets, and from
+     * nothing it answered: the games still to play, and the lists it has to write. Those are both lists (clinch,
+     * eliminate) of every team and target, while a game is still to play, but for the claims that went to it as
+     * settled; a claim without a status is open to the engine, whether one status is missing or a target's all.
      *
-     * @param  array<string, mixed>  $output
+     * @param  array<string, mixed>  $input
+     * @param  list<array{team: string, target: string, status: string}>  $statuses
+     * @param  list<string>  $targets
+     * @return array{open_games: list<string>, lists: list<array{team: string, target: string, outcome: string}>}
+     */
+    private static function asked(array $input, array $statuses, array $targets): array
+    {
+        $open = array_values(array_column(array_filter($input['games'], fn (array $game): bool => $game['status'] === 'scheduled' && ($game['season_type'] ?? 'regular') === 'regular'), 'id'));
+        $settled = [];
+        foreach ($statuses as $status) {
+            $settled["{$status['team']} {$status['target']}"] = $status['status'] !== ClinchStatus::ALIVE;
+        }
+        $lists = [];
+        foreach ($open === [] ? [] : $input['teams'] as $team) {
+            foreach ($targets as $target) {
+                foreach (($settled["{$team['id']} {$target}"] ?? false) ? [] : [ClinchScenario::CLINCH, ClinchScenario::ELIMINATE] as $outcome) {
+                    $lists[] = ['team' => $team['id'], 'target' => $target, 'outcome' => $outcome];
+                }
+            }
+        }
+
+        return ['open_games' => $open, 'lists' => $lists];
+    }
+
+    /**
+     * Has `$write` write the lists of a computed output, which records the output's file with them, and says whether
+     * it did. A file that ends up unrecorded, because the lists were refused or were no longer wanted, is deleted.
+     *
+     * @param  array{kept: array{output_path: string}|null}  $computed
+     * @param  Closure(): bool  $write
+     */
+    private function recording(array $computed, Closure $write): bool
+    {
+        try {
+            $written = $write();
+        } catch (Throwable $e) {
+            ScenarioOutputs::discard($computed['kept']['output_path'] ?? null);
+
+            throw $e;
+        }
+        if (! $written) {
+            ScenarioOutputs::discard($computed['kept']['output_path'] ?? null);
+        }
+
+        return $written;
+    }
+
+    /**
+     * Writes the lists of a computed output (`compute`) for the snapshot, with game and team IDs mapped to local
+     * ones, and returns its scenario diagnostics, which record the output's file. An output that doesn't hold
+     * together, or doesn't fit what was asked, is refused whole, with nothing written: no week or no games while
+     * games are still to play, a game that isn't one of those, a condition worded otherwise than its results
+     * (`condition`), two conditions on one game in a way, two lists for one claim, or a list whose word on what
+     * rests on the solver contradicts itself (`proofFields`).
+     *
+     * A list the engine was asked for (`asked`) and didn't write gets a row without a way that isn't complete. The
+     * engine writes every list it is asked for, so one is missing only when the engine reports a fault of its own in
+     * it; without the row, pages would say that nothing can happen.
+     *
+     * @param  array{output: array<string, mixed>, kept: array{output_path: string, standings_build: string, carry_epoch: int}|null, long_from: string|null, asked: array{open_games: list<string>, lists: list<array{team: string, target: string, outcome: string}>}}  $computed
      * @return array<string, mixed>
      */
-    private function write(Snapshot $snapshot, array $output): array
+    private function write(Snapshot $snapshot, array $computed): array
     {
+        ['output' => $output, 'asked' => $asked] = $computed;
+        $toPlay = count($asked['open_games']);
+        if ($toPlay > 0 && ($output['week'] === null || $output['games'] === [])) {
+            throw new SnapshotException("Scenario output names no week or no games, though {$toPlay} games are still to play");
+        }
+        if (array_diff([...$output['games'], ...($output['carried'] ?? [])], $asked['open_games']) !== []) {
+            throw new SnapshotException('Scenario output names a game that is not one still to play');
+        }
         $seasonTeamId = InputBuilder::seasonTeamIdResolver($snapshot->season);
-        $gameId = $this->gameIdResolver($snapshot, $output['games']);
+        $game = $this->gameResolver($snapshot, $output['games']);
+        $gameId = fn (string $id): int => $game($id)->id;
+        $ways = fn (array $ways): array => array_map(function (array $way) use ($game, $seasonTeamId): array {
+            $conditions = array_map(fn (array $c): array => self::condition($c, $game($c['game']), $seasonTeamId($c['team'])), $way);
+            // One condition a game: two on one game would read as both holding, which no result can.
+            if (count(array_unique(array_column($conditions, 'game_id'))) !== count($conditions)) {
+                throw new SnapshotException('Scenario output has a way with two conditions on one game');
+            }
+
+            return $conditions;
+        }, $ways);
+        $written = [];
         foreach ($output['scenarios'] as $sc) {
+            $key = "{$sc['team']} {$sc['target']} {$sc['outcome']}";
+            if (isset($written[$key])) {
+                throw new SnapshotException("Scenario output has two lists for {$key}");
+            }
+            $written[$key] = true;
+            ['by_solver' => $bySolver, 'flags' => $flags, 'kept' => $kept] = self::proofFields($sc, $key);
+            // Every way is read, and the first are kept with the row: as many as a page shows. They are the
+            // engine's first (the fewest conditions first), the ways a search proved before those that rest on the
+            // solver, so that what a page shows while those wait is as much as it can be.
+            $all = $ways($sc['alternatives']);
+            $first = array_keys($all);
+            usort($first, fn (int $a, int $b): int => [$flags[$a] ?? false, $a] <=> [$flags[$b] ?? false, $b]);
+            $first = array_slice($first, 0, max(1, config()->integer('snapshots.scenarios.ways')));
             ClinchScenario::create([
                 'snapshot_id' => $snapshot->id,
                 'season_team_id' => $seasonTeamId($sc['team']),
@@ -294,13 +439,35 @@ class ScenarioRunner
                 'outcome' => $sc['outcome'],
                 'week' => $output['week'],
                 'complete' => $sc['complete'],
-                'by_solver' => $sc['by_solver'] ?? false,
-                'alternatives' => array_map(fn (array $alternative): array => array_map(fn (array $c): array => [
-                    'game_id' => $gameId($c['game']),
-                    'results' => $c['results'],
-                    'season_team_id' => $seasonTeamId($c['team']),
-                    'result' => $c['result'],
-                ], $alternative), $sc['alternatives']),
+                'by_solver' => $bySolver,
+                'alternatives' => array_map(fn (int $way): array => $all[$way], $first),
+                'ways_total' => count($all),
+                'ways_proven' => count($all) - count(array_filter($flags)),
+                // What rests on the solver is pending until a search has proved the kept ways (`SolverReproof`).
+                'ways_by_solver' => $bySolver ? array_map(fn (int $way): bool => $flags[$way], $first) : null,
+                'solver_kept' => $bySolver ? $ways($kept) : null,
+                'kept_reproof' => $bySolver ? array_fill(0, count($kept), null) : null,
+                'method_version' => $output['method'],
+            ]);
+        }
+        $missing = [];
+        foreach ($asked['lists'] as $list) {
+            $key = "{$list['team']} {$list['target']} {$list['outcome']}";
+            if (isset($written[$key])) {
+                continue;
+            }
+            $missing[] = $key;
+            ClinchScenario::create([
+                'snapshot_id' => $snapshot->id,
+                'season_team_id' => $seasonTeamId($list['team']),
+                'target' => $list['target'],
+                'outcome' => $list['outcome'],
+                'week' => $output['week'],
+                'complete' => false,
+                'by_solver' => false,
+                'alternatives' => [],
+                'ways_total' => 0,
+                'ways_proven' => 0,
                 'method_version' => $output['method'],
             ]);
         }
@@ -315,17 +482,81 @@ class ScenarioRunner
             'incomplete' => count(array_filter($output['scenarios'], fn (array $sc): bool => ! $sc['complete'])),
             'solver' => $output['solver'] ?? false,
             'by_solver' => count(array_filter($output['scenarios'], fn (array $sc): bool => $sc['by_solver'] ?? false)),
+            // Lists the engine left out because of a fault of its own (reported when the run came back), and the
+            // lists it was asked for and didn't write, which are written without a way.
+            'faults' => $output['faults'] ?? [],
+            'missing' => $missing,
             // The earlier runs it started from (D86): as of when, whether used (or why not), and the ways carried in.
             'earlier' => $output['earlier'] ?? [],
-            // The tool that made it: its output, kept beside the input, is handed on only to runs by the same one.
-            'standings_build' => $output['standings_build'] ?? null,
+            // Its output, kept beside the input: where, the tool that made it (it is handed on only to runs by the
+            // same one) and the season's carry epoch its run began in (`ScenarioOutputs`). Without one, null.
+            'standings_build' => $computed['kept']['standings_build'] ?? null,
+            'output_path' => $computed['kept']['output_path'] ?? null,
+            'carry_epoch' => $computed['kept']['carry_epoch'] ?? null,
             // The week's long run it started from, if any.
-            'long_from' => $output['long_from'] ?? null,
+            'long_from' => $computed['long_from'],
         ];
     }
 
     /**
-     * Copies `$from`'s scenarios to `$to` and returns `$to`'s scenario diagnostics. The caller marks `$to` done.
+     * What a list of the output says about resting on the solver, held against itself: `by_solver` says that some
+     * way does, `ways_by_solver` which, and `solver_kept` names the ways a search has to prove before those are
+     * shown. A list that says a way rests on the solver in one place and not in another is refused: read one way
+     * it would be shown at once, read the other it is pending. And a list that isn't complete writes the ways it
+     * holds as they are, so its ways to prove are its flagged ways and no others: with others, a search would
+     * confirm one way and the page show another.
+     *
+     * A complete list writes the ways that follow from the ones it holds (the merge), and whether its flagged ways
+     * do follow from its ways to prove is not looked at here: that takes the engine's cover test, which the engine
+     * runs on every list it writes and reads (`fullset::check_proof_records`).
+     *
+     * @param  array<string, mixed>  $list
+     * @return array{by_solver: bool, flags: list<bool>, kept: list<list<array<string, mixed>>>}
+     */
+    private static function proofFields(array $list, string $key): array
+    {
+        $bySolver = $list['by_solver'] ?? false;
+        $flags = $list['ways_by_solver'] ?? [];
+        $kept = $list['solver_kept'] ?? [];
+        $wellFormed = is_bool($bySolver) && is_array($flags) && array_is_list($flags) && is_array($kept) && array_is_list($kept)
+            && $flags === array_filter($flags, is_bool(...));
+        $consistent = $wellFormed && ($bySolver
+            // A flag for each way, some way flagged, and a way to prove.
+            ? count($flags) === count($list['alternatives']) && in_array(true, $flags, true) && $kept !== []
+            : ! in_array(true, $flags, true) && $kept === []);
+        if ($consistent && $bySolver && ($list['complete'] ?? null) !== true) {
+            // A way as a value: the order of its games and of a game's results says nothing.
+            $ways = function (array $ways): array {
+                $values = array_map(function (array $way): string {
+                    $byGame = [];
+                    foreach ($way as $condition) {
+                        if (isset($byGame[$condition['game']])) {
+                            throw new SnapshotException('Scenario output has a way with two conditions on one game');
+                        }
+                        $results = array_values($condition['results']);
+                        sort($results);
+                        $byGame[$condition['game']] = $results;
+                    }
+                    ksort($byGame);
+
+                    return json_encode($byGame, JSON_THROW_ON_ERROR);
+                }, $ways);
+                sort($values);
+
+                return array_values(array_unique($values));
+            };
+            $consistent = $ways(array_values(array_intersect_key($list['alternatives'], array_filter($flags)))) === $ways($kept);
+        }
+        if (! $consistent) {
+            throw new SnapshotException("Scenario output has a list for {$key} that contradicts itself on which of its ways rest on the solver");
+        }
+
+        return ['by_solver' => $bySolver, 'flags' => $flags, 'kept' => $kept];
+    }
+
+    /**
+     * Copies `$from`'s scenarios to `$to` and returns `$to`'s scenario diagnostics. The caller marks `$to` done. The
+     * output the lists were written from stays `$from`'s: `$to` has none of its own for a later run to start from.
      *
      * @return array<string, mixed>
      */
@@ -337,7 +568,7 @@ class ScenarioRunner
             $copy->save();
         }
 
-        return array_merge($from->diagnostics['scenarios'] ?? [], ['copied_from' => $from->id]);
+        return array_merge(Arr::except($from->diagnostics['scenarios'] ?? [], ['standings_build', 'output_path', 'carry_epoch', 'rejected']), ['copied_from' => $from->id]);
     }
 
     /** Skips a pending snapshot that is no longer current, unless it was settled meanwhile or is current after all. */
@@ -359,16 +590,52 @@ class ScenarioRunner
      * Maps the output's game IDs ("sc-123") to the season's games.
      *
      * @param  list<string>  $ids
-     * @return Closure(string): int
+     * @return Closure(string): Game
      */
-    private function gameIdResolver(Snapshot $snapshot, array $ids): Closure
+    private function gameResolver(Snapshot $snapshot, array $ids): Closure
     {
         $games = Game::where('season_id', $snapshot->season_id)
             ->whereIn('sc_game_id', array_map(fn (string $id): int => (int) Str::after($id, 'sc-'), $ids))
-            ->pluck('id', 'sc_game_id');
+            ->get(['id', 'sc_game_id', 'home_season_team_id', 'away_season_team_id'])
+            ->keyBy('sc_game_id');
 
-        return fn (string $id): int => $games[(int) Str::after($id, 'sc-')]
+        return fn (string $id): Game => $games[(int) Str::after($id, 'sc-')]
             ?? throw new SnapshotException("Scenario output names game {$id}, which isn't this week's");
+    }
+
+    /**
+     * One condition of a way as it is stored: the game, the results that meet it, and the same worded from a team's
+     * side. The engine writes both; the search reads the results and pages print the wording, so here the two are held
+     * against each other, and a condition whose wording says anything but its results is refused.
+     *
+     * @param  array{game: string, results: list<string>, team: string, result: string}  $condition
+     * @return array{game_id: int, results: list<string>, season_team_id: int, result: string}
+     */
+    private static function condition(array $condition, Game $game, int $seasonTeamId): array
+    {
+        [$own, $other] = match ($seasonTeamId) {
+            $game->home_season_team_id => ['home', 'away'],
+            $game->away_season_team_id => ['away', 'home'],
+            default => throw new SnapshotException("Scenario output words a condition on game {$condition['game']} from the side of {$condition['team']}, which doesn't play in it"),
+        };
+        $worded = match ($condition['result']) {
+            'win' => [$own],
+            'loss' => [$other],
+            'tie' => ['tie'],
+            'win_or_tie' => [$own, 'tie'],
+            'loss_or_tie' => [$other, 'tie'],
+            'win_or_loss' => ['home', 'away'],
+            default => [],
+        };
+        $results = array_values($condition['results']);
+        sort($results);
+        sort($worded);
+        // As lists, so a result given twice is refused as well: the engine writes each once.
+        if ($results === [] || $results !== $worded) {
+            throw new SnapshotException("Scenario output words a condition on game {$condition['game']} as \"{$condition['team']} {$condition['result']}\", which isn't what its results say (".implode(', ', $condition['results']).')');
+        }
+
+        return ['game_id' => $game->id, 'results' => $condition['results'], 'season_team_id' => $seasonTeamId, 'result' => $condition['result']];
     }
 
     /**
@@ -377,25 +644,30 @@ class ScenarioRunner
      * if it's the current snapshot.
      *
      * @param  Closure(): array<string, mixed>  $write
+     * @return bool Whether it moved them.
      */
-    private function settle(Snapshot $snapshot, string $status, Closure $write, bool $unlessCurrent = false): void
+    private function settle(Snapshot $snapshot, string $status, Closure $write, bool $unlessCurrent = false): bool
     {
-        DB::transaction(function () use ($snapshot, $status, $write, $unlessCurrent): void {
+        $settled = DB::transaction(function () use ($snapshot, $status, $write, $unlessCurrent): bool {
             $locked = Snapshot::whereKey($snapshot->id)->lockForUpdate()->first();
             if ($locked?->scenarios_status !== Snapshot::SCENARIOS_PENDING) {
-                return;
+                return false;
             }
             // Checked here, not by the caller: a run may have made it current since the caller looked (it sets
             // the pointer in the same transaction that leaves this pending, so after the row lock both show).
             if ($unlessCurrent && CurrentSnapshot::where('snapshot_id', $snapshot->id)->sharedLock()->exists()) {
-                return;
+                return false;
             }
             $locked->update([
                 'scenarios_status' => $status,
                 'diagnostics' => array_merge($locked->diagnostics ?? [], ['scenarios' => $write()]),
             ]);
+
+            return true;
         });
         $snapshot->refresh();
+
+        return $settled;
     }
 
     /** The latest other snapshot with the same results, schedule and weeks whose scenarios are written. */

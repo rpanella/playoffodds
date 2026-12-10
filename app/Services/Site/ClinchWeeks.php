@@ -36,8 +36,10 @@ class ClinchWeeks
     public function forTeam(Season $season, Snapshot $current, SeasonTeam $team): ?array
     {
         $clinch = $this->odds->clinchSnapshot($season, $current);
+        // As pages show them: a claim that rests on the solver settles nothing until a search has proved it.
         /** @var array<string, string> $statuses */
-        $statuses = $clinch === null ? [] : ClinchStatus::where('snapshot_id', $clinch->id)->where('season_team_id', $team->id)->pluck('status', 'target')->all();
+        $statuses = $clinch === null ? [] : ClinchStatus::where('snapshot_id', $clinch->id)->where('season_team_id', $team->id)->get()
+            ->mapWithKeys(fn (ClinchStatus $c): array => [$c->target => $c->shownStatus()])->all();
 
         return $this->fromRun($current, fn (Snapshot $source): Collection => ClinchWeekOdds::where('snapshot_id', $source->id)->where('season_team_id', $team->id)->get(),
             function (Snapshot $source, Collection $rows) use ($season, $current, $team, $statuses): array {

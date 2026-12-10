@@ -3,6 +3,7 @@
 // Runs the real engine CLI (packages/cli/dist) on the 2024 season with the last week unplayed.
 
 use App\Jobs\ComputeClinch;
+use App\Jobs\ComputeClinchWeeks;
 use App\Jobs\ComputePairedOdds;
 use App\Models\ClinchStatus;
 use App\Models\CurrentSnapshot;
@@ -25,7 +26,7 @@ use Mockery\MockInterface;
 require_once __DIR__.'/helpers.php';
 
 beforeEach(function () {
-    if (! is_file(base_path('packages/cli/dist/simulate.mjs')) || ! is_file(base_path('packages/cli/dist/standings.mjs'))) {
+    if (! is_file(base_path('packages/cli/dist/simulate.mjs')) || ! is_file(config()->string('snapshots.engine.standings'))) {
         Process::path(base_path())->run(['node', 'packages/cli/build.mjs'])->throw();
     }
     config(['services.sportscrunch.url' => 'https://sportscrunch.test', 'services.sportscrunch.token' => 'test-token']);
@@ -63,7 +64,7 @@ it('publishes a snapshot, makes it current and writes the current game probabili
         ->and(ClinchStatus::where('status', 'eliminated')->count())->toBeGreaterThan(0)
         ->and(ClinchStatus::where('status', '!=', 'alive')->whereNotNull('controls_destiny')->count())->toBe(0)
         ->and(ClinchStatus::where('status', 'alive')->whereNull('controls_destiny')->count())->toBe(0)
-        ->and(ClinchStatus::value('method_version'))->toBe('exact-tiebreaks@1')
+        ->and(ClinchStatus::value('method_version'))->toBe('exact-tiebreaks@2')
         ->and($snapshot->diagnostics['clinch']['timed_out'])->toBe(0);
 
     $scheduled = Game::where('status', 'scheduled')->get();
@@ -181,8 +182,9 @@ it('copies standings and clinch statuses when only the odds moved', function () 
 
     expect($moved->clinch_status)->toBe(Snapshot::CLINCH_DONE)
         ->and($moved->standings_sha256)->toBe($first->standings_sha256)
-        ->and($moved->diagnostics['clinch'])->toMatchArray(['method' => 'exact-tiebreaks@1', 'copied_from' => $first->id]);
-    Queue::assertNotPushed(ComputeClinch::class);
+        ->and($moved->diagnostics['clinch'])->toMatchArray(['method' => 'exact-tiebreaks@2', 'copied_from' => $first->id]);
+    // Only the jobs any publish that makes a snapshot current queues.
+    expect(array_keys(Queue::pushedJobs()))->toEqualCanonicalizing([ComputePairedOdds::class, ComputeClinchWeeks::class]);
     Queue::assertPushed(ComputePairedOdds::class, fn (ComputePairedOdds $job): bool => $job->snapshotId === $moved->id);
     $rows = fn (Snapshot $s, string $model, array $columns) => $model::where('snapshot_id', $s->id)->get($columns)->sortBy(fn ($r): string => $r->season_team_id.($r->target ?? ''))->values()->toArray();
     $clinch = ['season_team_id', 'target', 'status', 'controls_destiny', 'timed_out', 'method_version'];
@@ -210,6 +212,8 @@ it('publishes first and queues the clinch search when a result came in', functio
     app(ClinchRunner::class)->run($snapshot);
     expect($snapshot->refresh()->clinch_status)->toBe(Snapshot::CLINCH_DONE)
         ->and($snapshot->diagnostics['clinch'])->toHaveKeys(['method', 'runtime_ms', 'timed_out'])->not->toHaveKey('copied_from')
+        // What a team can clinch under the season's rules, as the engine has it.
+        ->and($snapshot->diagnostics['clinch']['targets'])->toBe(['playoffs', 'division', 'top_seed'])
         ->and(ClinchStatus::where('snapshot_id', $snapshot->id)->count())->toBe(96);
 });
 
@@ -301,6 +305,30 @@ it('skips a queued search when a deploy changed the standings tool since the pub
         ->and($snapshot->diagnostics['clinch']['skipped'])->toContain('standings tool changed')
         ->and(ClinchStatus::where('snapshot_id', $snapshot->id)->count())->toBe(0);
 });
+
+it('uses nothing of a clinch search that is not this snapshot\'s by this build', function (string $case, string $why) {
+    Queue::fake();
+    $snapshot = ($this->run)()->snapshot;
+    // The engine's own answer, but for one thing it says of itself.
+    $real = new EngineCli;
+    $this->partialMock(EngineCli::class, fn (MockInterface $engine) => $engine->shouldReceive('clinch')->once()->andReturnUsing(fn (array $input): array => match ($case) {
+        // It had no solver where the build has one, or the other way round.
+        'another build' => ['solver' => $real->identity()['solver'] === null],
+        'another input' => ['input_digest' => str_repeat('0', 64)],
+        // It has statuses for the top seed, and doesn't name it among what a team can clinch.
+        'a target it does not name' => ['targets' => ['playoffs', 'division']],
+    } + $real->clinch($input)));
+
+    expect(fn () => app(ClinchRunner::class)->run($snapshot))->toThrow(SnapshotException::class, $why);
+
+    // No statuses for this snapshot, nor for one that would copy them.
+    expect($snapshot->refresh()->clinch_status)->toBe(Snapshot::CLINCH_PENDING)
+        ->and(ClinchStatus::where('snapshot_id', $snapshot->id)->count())->toBe(0);
+})->with([
+    'another build' => ['another build', "wasn't made by the standings build it was started under"],
+    'another input' => ['another input', "answers another input than the snapshot's"],
+    'a target it does not name' => ['a target it does not name', "has a status for a target that isn't among the targets it names"],
+]);
 
 it('marks a failed clinch search, leaving the snapshot published, and runs it again when the job is retried', function () {
     Queue::fake();

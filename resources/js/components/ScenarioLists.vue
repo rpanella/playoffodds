@@ -37,6 +37,10 @@ defineProps<{ lists: ScenarioList[] }>();
                     >
                 </li>
             </ol>
+            <p v-if="list.more > 0" class="ml-6">
+                and {{ list.more.toLocaleString('en-US') }} more
+                {{ list.more === 1 ? 'way' : 'ways' }}
+            </p>
         </div>
     </div>
 </template>

@@ -19,6 +19,7 @@ use Illuminate\Support\Carbon;
  * @property Carbon|null $post_season_start_date
  * @property Carbon|null $post_season_end_date
  * @property Carbon|null $synced_at
+ * @property int $scenario_carry_epoch How often a search has contradicted a solver claim of the season (`ScenarioOutputs`).
  * @property Carbon|null $created_at
  * @property Carbon|null $updated_at
  */

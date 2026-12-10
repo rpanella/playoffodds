@@ -46,6 +46,9 @@ return [
     'scenarios' => [
         'total_ms' => (int) env('SNAPSHOT_SCENARIOS_TOTAL_MS', 240000),
         'carry' => (bool) env('SNAPSHOT_SCENARIOS_CARRY', true),
+        // How many ways of a list are kept with it and shown: a list can have thousands. The page says how many more
+        // there are. All of them stay in the engine's output, which is kept beside the snapshot's input.
+        'ways' => (int) env('SNAPSHOT_SCENARIOS_WAYS', 25),
         // When the job leaves a list incomplete, one run of hours for the week (D86), at low priority, on its own
         // queue and worker; its connection's retry_after must outlast it (config/queue.php `redis-long`). It stops
         // after `total_ms`, or when the week's scenarios move on to the next week; checked every `check_seconds`.
@@ -55,8 +58,6 @@ return [
             'queue' => env('SNAPSHOT_LONG_SCENARIOS_QUEUE', 'scenarios-long'),
             'total_ms' => (int) env('SNAPSHOT_LONG_SCENARIOS_TOTAL_MS', 12 * 3600 * 1000),
             'check_seconds' => (int) env('SNAPSHOT_LONG_SCENARIOS_CHECK_SECONDS', 60),
-            // The run's heap limit (node --max-old-space-size), for a server with little memory.
-            'memory_mb' => (int) env('SNAPSHOT_LONG_SCENARIOS_MEMORY_MB', 1024),
         ],
     ],
 
@@ -79,17 +80,25 @@ return [
         'queue' => env('SNAPSHOT_CLINCH_WEEKS_QUEUE', 'clinch-weeks'),
     ],
 
-    // Eliminations the integer program proved (D73), searched again by the exact search alone after a snapshot's
-    // scenarios: per search, and for the whole run (within the engine's `timeout`).
+    // Claims that rest on the solver (D73), searched again by the search alone after a snapshot's statuses and its
+    // scenarios, and pending until then: per search, and for one run of the job (within the engine's `timeout`). A
+    // claim the run didn't get to is searched by the next one.
     'reproof' => [
         'search_ms' => (int) env('SNAPSHOT_REPROOF_SEARCH_MS', 30000),
         'total_ms' => (int) env('SNAPSHOT_REPROOF_TOTAL_MS', 240000),
     ],
 
+    // The engine's tools. `simulate` runs under Node. `standings` is the native standings engine (crates/), built
+    // into packages/cli/dist; its solver runs in a helper under `python`, which needs the OR-tools version of
+    // crates/standings-clinch/requirements.txt (without it the engine answers by search alone, and says so).
+    // `workers`: how many of a run's lists and statuses are worked on at once.
     'engine' => [
         'node' => env('NODE_BINARY', 'node'),
         'simulate' => base_path('packages/cli/dist/simulate.mjs'),
-        'standings' => base_path('packages/cli/dist/standings.mjs'),
+        'standings' => base_path('packages/cli/dist/'.(PHP_OS_FAMILY === 'Windows' ? 'standings.exe' : 'standings')),
+        // Named, or else the virtual environment in crates/.venv when there is one (as on a development machine).
+        'python' => env('STANDINGS_PYTHON') ?? (is_file($venv = base_path('crates/.venv/'.(PHP_OS_FAMILY === 'Windows' ? 'Scripts/python.exe' : 'bin/python'))) ? $venv : null),
+        'workers' => (int) env('SNAPSHOT_ENGINE_WORKERS', 2),
         'timeout' => (int) env('SNAPSHOT_ENGINE_TIMEOUT', 300),
     ],
 ];

@@ -16,6 +16,7 @@ use App\Services\Snapshots\EngineCli;
 use App\Services\Snapshots\InputBuilder;
 use App\Services\Snapshots\SnapshotException;
 use App\Services\Snapshots\SnapshotRunner;
+use App\Services\Snapshots\SolverReproof;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Support\Facades\DB;
@@ -336,4 +337,21 @@ it('leaves out a target the clinch statuses have settled, though no sim had it',
     expect(collect($odds['targets'])->pluck('target')->merge($odds['unseen'])->merge($odds['unknown']))->not->toContain('top_seed')
         ->and(collect($odds['targets'])->pluck('target'))->toContain('division')
         ->and($odds['statuses'])->toBeTrue();
+});
+
+it('leaves a target open while the status that settles it rests on the solver alone', function () {
+    app(ClinchWeeksRunner::class)->run($this->season->id);
+    $snapshot = ($this->current)();
+    $teamId = ClinchWeekOdds::where('target', 'division')->value('season_team_id');
+    ClinchWeekOdds::where('season_team_id', $teamId)->where('target', 'top_seed')->delete();
+    $snapshot->update(['clinch_status' => Snapshot::CLINCH_DONE]);
+    foreach (['playoffs' => 'alive', 'division' => 'alive', 'top_seed' => 'eliminated'] as $target => $status) {
+        ClinchStatus::create(['snapshot_id' => $snapshot->id, 'season_team_id' => $teamId, 'target' => $target, 'status' => $status, 'by_solver' => $target === 'top_seed', 'method_version' => 'test']);
+    }
+    $unseen = fn (): array => app(ClinchWeeks::class)->forTeam($this->season, $snapshot->refresh(), SeasonTeam::findOrFail($teamId))['unseen'];
+
+    expect($unseen())->toContain('top_seed');
+
+    ClinchStatus::where('target', 'top_seed')->update(['reproof' => SolverReproof::CONFIRMED]);
+    expect($unseen())->not->toContain('top_seed');
 });

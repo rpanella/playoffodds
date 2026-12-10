@@ -87,7 +87,7 @@ describe('site credentials', function () {
 
 describe('after-finals runs', function () {
     beforeEach(function () {
-        if (! is_file(base_path('packages/cli/dist/simulate.mjs')) || ! is_file(base_path('packages/cli/dist/standings.mjs'))) {
+        if (! is_file(base_path('packages/cli/dist/simulate.mjs')) || ! is_file(config()->string('snapshots.engine.standings'))) {
             Process::path(base_path())->run(['node', 'packages/cli/build.mjs'])->throw();
         }
         config(['services.sportscrunch.url' => 'https://sportscrunch.test', 'services.sportscrunch.token' => 'test-token', 'snapshots.sims' => 300]);

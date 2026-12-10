@@ -46,10 +46,11 @@ const conferences = computed(() => {
                 Week {{ scenarios.week
                 }}<template v-if="scenarios.carried.length">
                     (with {{ carriedText }})</template
-                >: every way this week's results can clinch a playoff spot, a
+                >: the ways this week's results can clinch a playoff spot, a
                 division or the No. 1 seed, or end a team's chances, whatever
                 happens after this week. Each line is one way; all of its
-                results must happen.
+                results must happen. A list shows up to
+                {{ scenarios.ways }} ways and says how many more there are.
             </p>
             <p v-if="!scenarios.lists.length">
                 No team can clinch or be eliminated this week.
