@@ -38,6 +38,34 @@ class EngineCli
     }
 
     /**
+     * When each team clinches (features/14 §9): the input's first `$sims` sims replayed, each team's claims searched week
+     * by week, `$searchMs` per search, no sim started after `$totalMs`; at the lowest priority, so the site and the other
+     * jobs come first.
+     *
+     * @param  array<string, mixed>  $input
+     * @return array<string, mixed>
+     */
+    public function clinchWeeks(array $input, int $sims, int $totalMs, int $searchMs): array
+    {
+        $command = [config()->string('snapshots.engine.node'), config()->string('snapshots.engine.simulate'),
+            "--clinch-weeks={$sims}", "--clinch-weeks-ms={$totalMs}", "--clinch-search-ms={$searchMs}"];
+        if (PHP_OS_FAMILY !== 'Windows') {
+            $command = ['nice', '-n', '19', ...$command];
+        }
+        // It stops starting sims at `$totalMs`; the timeout allows for the sims under way and one that doesn't stop.
+        $result = Process::timeout(intdiv($totalMs, 1000) + 120)->input(InputBuilder::json($input))->run($command);
+        if ($result->failed()) {
+            throw new SnapshotException("Engine clinch weeks failed (exit {$result->exitCode()}): {$this->errorMessage($result->errorOutput())}");
+        }
+        $output = json_decode($result->output(), true);
+        if (! is_array($output)) {
+            throw new SnapshotException('Engine clinch weeks printed no JSON result');
+        }
+
+        return $output;
+    }
+
+    /**
      * Standings and seeds if the season ended at the input's `as_of`.
      *
      * @param  array<string, mixed>  $input

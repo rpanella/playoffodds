@@ -141,6 +141,8 @@ class SnapshotRunner
         // This week's games forced each way, for the pages' swings (D88); behind the clinch search on its queue.
         if ($current) {
             PairedOddsRunner::queue($snapshot);
+            // When each team clinches (D89), on a queue of its own.
+            ClinchWeeksRunner::queue($snapshot);
         }
         // With the statuses copied, the scenarios can start now; otherwise the clinch job queues them.
         ScenarioRunner::queueIfReady($snapshot);

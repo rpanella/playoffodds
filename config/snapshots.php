@@ -67,6 +67,18 @@ return [
         'sims' => (int) env('SNAPSHOT_PAIRED_SIMS', 20000),
     ],
 
+    // When each team clinches (features/14 §9, D89): the current snapshot's first `sims` sims replayed, with each team's
+    // claims searched week by week, after the odds and on a queue and worker of its own at the lowest priority, so the
+    // odds and the clinch jobs come first. No sim starts after `total_ms`; each search gets `search_ms`. The job's
+    // connection's retry_after must outlast `total_ms` and the job's margin (config/queue.php `redis`: 660 s).
+    'clinch_weeks' => [
+        'enabled' => (bool) env('SNAPSHOT_CLINCH_WEEKS', true),
+        'sims' => (int) env('SNAPSHOT_CLINCH_WEEKS_SIMS', 1000),
+        'total_ms' => (int) env('SNAPSHOT_CLINCH_WEEKS_TOTAL_MS', 300000),
+        'search_ms' => (int) env('SNAPSHOT_CLINCH_WEEKS_SEARCH_MS', 10000),
+        'queue' => env('SNAPSHOT_CLINCH_WEEKS_QUEUE', 'clinch-weeks'),
+    ],
+
     // Eliminations the integer program proved (D73), searched again by the exact search alone after a snapshot's
     // scenarios: per search, and for the whole run (within the engine's `timeout`).
     'reproof' => [

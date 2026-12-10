@@ -6,6 +6,7 @@ use App\Models\League;
 use App\Models\Season;
 use App\Models\SeasonTeam;
 use App\Models\Snapshot;
+use App\Services\Site\ClinchWeeks;
 use App\Services\Site\GameOdds;
 use App\Services\Site\LeagueOdds;
 use App\Support\Format;
@@ -17,7 +18,7 @@ use Inertia\Response as InertiaResponse;
 /** The public odds pages (features/10). Everything comes from the current snapshot in local tables. */
 class OddsController extends Controller
 {
-    public function __construct(private readonly LeagueOdds $odds, private readonly GameOdds $gameOdds) {}
+    public function __construct(private readonly LeagueOdds $odds, private readonly GameOdds $gameOdds, private readonly ClinchWeeks $clinchWeeks) {}
 
     public function home(): InertiaResponse
     {
@@ -87,6 +88,7 @@ class OddsController extends Controller
             'games' => $this->odds->games($context['season'], $seasonTeam),
             'scenarios' => $this->odds->scenarios($context['season'], $context['snapshot'], $seasonTeam),
             'game_odds' => $this->gameOdds->forTeam($context['season'], $context['snapshot'], $seasonTeam),
+            'clinch_weeks' => $this->clinchWeeks->forTeam($context['season'], $context['snapshot'], $seasonTeam),
         ]);
     }
 
@@ -99,6 +101,7 @@ class OddsController extends Controller
             'league' => ['code' => $league->code, 'name' => $league->name],
             'meta' => $context['meta'] ?? null,
             'week' => $context ? $this->gameOdds->week($context['season'], $context['snapshot']) : null,
+            'clinchers' => $context ? $this->clinchWeeks->thisWeek($context['season'], $context['snapshot']) : null,
         ]);
     }
 

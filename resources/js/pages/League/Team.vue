@@ -3,9 +3,11 @@ import { Head, Link } from '@inertiajs/vue3';
 import { computed } from 'vue';
 import HistoryChart from '@/components/HistoryChart.vue';
 import ScenarioLists from '@/components/ScenarioLists.vue';
+import TeamClinchWeeks from '@/components/TeamClinchWeeks.vue';
 import TeamGameOdds from '@/components/TeamGameOdds.vue';
 import SiteLayout from '@/layouts/SiteLayout.vue';
 import { carriedGames, change, clinchLabel, pct, record } from '@/lib/format';
+import type { TeamClinchWeeks as TeamClinchWeeksData } from '@/types/clinchWeeks';
 import type { TeamGameOdds as TeamGameOddsData } from '@/types/gameOdds';
 import type { League, Meta, Scenarios, TeamRow } from '@/types/odds';
 
@@ -55,6 +57,7 @@ const props = defineProps<{
     };
     scenarios: Scenarios;
     game_odds: TeamGameOddsData;
+    clinch_weeks: TeamClinchWeeksData;
 }>();
 
 const title = computed(
@@ -142,6 +145,12 @@ const where = (g: { home: boolean; neutral: boolean }) =>
             :league-code="league.code"
             :team-name="team.name"
             :odds="game_odds"
+        />
+
+        <TeamClinchWeeks
+            v-if="clinch_weeks"
+            :team-name="team.name"
+            :clinch="clinch_weeks"
         />
 
         <h2 class="text-lg font-bold">Odds</h2>

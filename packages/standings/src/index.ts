@@ -10,7 +10,8 @@ export type { DrawInt, SeedResult, SimEvaluator, SimWorld, TiebreakStats } from 
 export { STANDINGS_VERSION } from './version';
 export { CLINCH_METHOD, computeClinch } from './clinch/compute';
 export type { ClinchOptions, ClinchOutput, ClinchState, ClinchStatus } from './clinch/compute';
-export type { ClinchTarget } from './clinch/problem';
+export type { ClinchQuestion, ClinchTarget } from './clinch/problem';
+export { exactSearch } from './clinch/exact';
 export { replayClinches, weekOf } from './clinch/replay';
 export { computeScenarios, SCENARIO_METHOD } from './clinch/scenarios';
 export type { GameResult, Scenario, ScenarioCondition, ScenarioOptions, ScenarioOutcome, ScenariosOutput, TeamResult } from './clinch/scenarios';

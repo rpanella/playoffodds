@@ -3,6 +3,8 @@ import { Head, Link } from '@inertiajs/vue3';
 import { computed } from 'vue';
 import SiteLayout from '@/layouts/SiteLayout.vue';
 import { pct } from '@/lib/format';
+import { CLINCH_WEEK_LABELS, wholePct } from '@/types/clinchWeeks';
+import type { Clinchers, ClinchWeekTarget } from '@/types/clinchWeeks';
 import { pointsWithError, TARGET_LABELS } from '@/types/gameOdds';
 import type { Target, WeekOdds, WeekSide } from '@/types/gameOdds';
 import type { League, Meta } from '@/types/odds';
@@ -11,6 +13,7 @@ const props = defineProps<{
     league: League;
     meta: Meta | null;
     week: WeekOdds;
+    clinchers: Clinchers;
 }>();
 
 const title = computed(() =>
@@ -19,6 +22,12 @@ const title = computed(() =>
         .trim(),
 );
 const targets: Target[] = ['playoffs', 'division', 'top_seed'];
+const clinchTargets: ClinchWeekTarget[] = [
+    'top_seed',
+    'division',
+    'playoffs',
+    'eliminated',
+];
 const sides = (g: NonNullable<WeekOdds>['games'][number]): WeekSide[] => [
     g.away,
     g.home,
@@ -47,6 +56,46 @@ const sides = (g: NonNullable<WeekOdds>['games'][number]): WeekSide[] => [
                 game went that way. Other teams are listed when the game moves
                 their odds by at least a point, beyond the simulations' noise.
             </p>
+            <section v-if="clinchers" class="mb-6">
+                <h2 class="font-bold">Who can clinch this week</h2>
+                <p class="mb-1">
+                    In {{ clinchers.sims.toLocaleString() }} simulated seasons,
+                    the chance each team first clinches (or is eliminated) in
+                    this week's games.<template v-if="clinchers.as_of">
+                        As of {{ clinchers.as_of }}; the odds have updated
+                        since.</template
+                    >
+                </p>
+                <p v-if="clinchers.incomplete || clinchers.late" class="mb-1">
+                    <template v-if="clinchers.incomplete"
+                        >Some teams' claims couldn't be worked out in time and
+                        aren't counted.</template
+                    >
+                    <template v-if="clinchers.late">
+                        A few proofs ran out of time, so a few chances may count
+                        in a later week.</template
+                    >
+                </p>
+                <ul>
+                    <li v-for="t in clinchTargets" :key="t">
+                        {{ CLINCH_WEEK_LABELS[t] }}:
+                        <template v-if="!clinchers.targets[t].length"
+                            >no team in these simulated seasons.</template
+                        >
+                        <template
+                            v-for="(c, i) in clinchers.targets[t]"
+                            :key="c.slug"
+                            ><template v-if="i">, </template>
+                            <Link
+                                :href="`/${league.code}/${c.slug}`"
+                                class="underline"
+                                >{{ c.name }}</Link
+                            >
+                            {{ wholePct(c.p) }}</template
+                        >
+                    </li>
+                </ul>
+            </section>
             <section v-for="g in week.games" :key="g.id" class="mb-6">
                 <h2 class="font-bold">
                     {{ g.away_team.name }}

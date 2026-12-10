@@ -36,7 +36,7 @@ class GameOdds
     public const COUNTS_SINCE_ENGINE = '0.2.0';
 
     /** As in the scenarios (D63): once the earliest week has this many games left or fewer, the next week joins it. */
-    private const CARRY_GAMES = 2;
+    public const CARRY_GAMES = 2;
 
     /**
      * This week's games, by kickoff, each with both teams' odds now, if they win and if they lose, and the other teams
@@ -216,6 +216,24 @@ class GameOdds
             'week' => $next ?? $first,
             'games' => $games->filter(fn (Game $g): bool => $g->week === $first || ($next !== null && $g->week === $next))->values(),
         ];
+    }
+
+    /**
+     * The week of this week's games by the same rule as `window`, from the weeks of the games still to play (one per
+     * game): the earliest, or the next once the earliest is down to its last games. Null when none is left.
+     *
+     * @param  list<int|null>  $weeks
+     */
+    public static function windowWeek(array $weeks): ?int
+    {
+        $counts = array_count_values(array_filter($weeks, fn (?int $w): bool => $w !== null));
+        if ($counts === []) {
+            return null;
+        }
+        ksort($counts);
+        $order = array_keys($counts);
+
+        return count($order) > 1 && $counts[$order[0]] <= self::CARRY_GAMES ? $order[1] : $order[0];
     }
 
     /**

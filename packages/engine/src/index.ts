@@ -15,6 +15,18 @@ export {
   validatePairedSims,
 } from './simulate';
 export type { PairedTallies, PreparedRun, Tallies } from './simulate';
+export {
+  CLINCH_WEEK_TARGETS,
+  clinchWeeksPlan,
+  clinchWeeksRange,
+  emptyClinchWeeksTallies,
+  firstProvedWeek,
+  mergeClinchWeeksTallies,
+  simulateClinchWeeks,
+  summarizeClinchWeeks,
+  validateClinchWeeksSims,
+} from './clinchWeeks';
+export type { ClinchWeeksOptions, ClinchWeeksPlan, ClinchWeeksTallies, FirstWeekEnd, Proof } from './clinchWeeks';
 export { validateSimInput } from './validate';
 export { DRIFT_MODELS, drawWalks, stepScales, type DriftParams } from './drift';
 export { BRACKETS, regularSeasonWeeks, type BracketFormat } from './leagues';

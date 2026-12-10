@@ -121,8 +121,8 @@ Set these up after the first deploy, once the site's `current` directory exists.
 - **Scheduler:** turn on Forge's Laravel scheduler for the site (`php artisan schedule:run` every minute). It runs the
   daily snapshot at 9:00 ET, the `snapshot:watch` poll every 10 minutes and the `snapshot:clinch` check every 5
   minutes (`php artisan schedule:list` shows all three).
-- **Queue workers:** add three workers (Forge daemons), each with sleep `3` and 1 process; the first two with
-  connection `redis`:
+- **Queue workers:** add four workers (Forge daemons), each with sleep `3` and 1 process; all but the long scenarios
+  run's with connection `redis`:
   - queue `default`, timeout `600`: the after-finals checks queued by webhooks and polls, which publish odds and standings.
   - queue `clinch`, timeout `420`: the clinch searches queued after a publish with new results (02 §3 step 8), and
     then that snapshot's clinching scenarios (step 9), then, when any of its eliminations rest on the HiGHS solver,
@@ -131,6 +131,11 @@ Set these up after the first deploy, once the site's `current` directory exists.
     dependency, loaded at run time); the clinch diagnostics record `solver: false` if it failed to load. On the t3.small the two workers can run at once, one vCPU each; watch the
     CPU credit balance on game days. A job that failed twice shows in `php artisan queue:failed`;
     `php artisan queue:retry all` runs it again.
+  - queue `clinch-weeks`, timeout `600`: when each team clinches (D89), queued after each publish that makes a snapshot
+    current. It replays the snapshot's first 1,000 sims for up to 5 minutes (`SNAPSHOT_CLINCH_WEEKS_TOTAL_MS`, cut to fit `REDIS_QUEUE_RETRY_AFTER`) at the lowest
+    priority (`nice -n 19`), on both vCPUs, so the odds runs and the clinch jobs come first. Until this worker exists, the
+    jobs wait in the queue and pages leave the section out; once it runs, the first job covers the current snapshot and
+    the rest find it done. `SNAPSHOT_CLINCH_WEEKS=false` turns it off.
   - connection `redis-long`, queue `scenarios-long`, timeout `45600`: the week's long scenarios run (D86), queued
     when a snapshot's scenarios job leaves a list incomplete, one a week. It runs the engine for up to 12 hours at the
     lowest priority (`nice -n 19`) with a 1 GB heap (`SNAPSHOT_LONG_SCENARIOS_MEMORY_MB`), so the site and the other

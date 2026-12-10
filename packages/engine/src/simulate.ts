@@ -7,6 +7,7 @@ import {
   STANDINGS_VERSION,
   TIE,
   type DrawInt,
+  type Outcome,
   type SimEvaluator,
   type TiebreakStats,
 } from '@playoffodds/standings';
@@ -32,7 +33,7 @@ function fnv1a(text: string): number {
  * ties before it differ, so paired runs differ only where the forced game makes them (D88). The pick is among the clubs
  * in index order, whatever order they come in.
  */
-function tiebreakDraws(rng: KeyedRng, sim: number): DrawInt {
+export function tiebreakDraws(rng: KeyedRng, sim: number): DrawInt {
   const seen = new Map<string, number>();
   return (n, clubs, kind) => {
     const sorted = [...clubs].sort((a, b) => a - b);
@@ -49,7 +50,7 @@ const sigmoid = (x: number) => 1 / (1 + Math.exp(-x));
  * NFL outcome from home win credit `m` and uniform `u` (01 §5): a tie takes probability
  * tau = min(tieRate, 2·min(m, 1−m)) split evenly from both sides, so expected credit stays m.
  */
-export function outcomeFor(m: number, tieRate: number, u: number): typeof HOME_WIN | typeof AWAY_WIN | typeof TIE {
+export function outcomeFor(m: number, tieRate: number, u: number): Outcome {
   const tau = Math.min(tieRate, 2 * Math.min(m, 1 - m));
   return u < m - tau / 2 ? HOME_WIN : u < m + tau / 2 ? TIE : AWAY_WIN;
 }
@@ -387,16 +388,15 @@ export function mergePairedTallies(into: PairedTallies, from: PairedTallies): Pa
   return into;
 }
 
-/** Paired runs of sims [from, to) for `games` (remaining-game indices, from `pairedGames`). */
-export function simulatePairedRange(run: PreparedRun, games: number[], from: number, to: number): PairedTallies {
+/**
+ * For runs that replay the main run's sims (paired runs, clinch weeks): a function that puts sim `sim`'s result of each
+ * remaining game into `outcomes`, exactly as the main run draws it (the same drift walks and numbers).
+ */
+export function replayDrawer(run: PreparedRun): (rng: KeyedRng, sim: number, outcomes: Outcome[]) => void {
   const { input, evaluator, drift, n, gameLogit, gameH, maxH } = run;
   const idx = evaluator.index;
   const remaining = evaluator.remaining;
   const tieRate = input.params.tie_rate;
-  const conferences = idx.conferenceNames.length;
-  const X = TARGETS.length;
-  const tallies = emptyPairedTallies(run, games);
-
   const width = maxH + 1;
   const scales = stepScales(drift, maxH);
   const walks = new Float64Array(n * width);
@@ -404,20 +404,35 @@ export function simulatePairedRange(run: PreparedRun, games: number[], from: num
   const driftBetween = (a: number, b: number, h: number): number =>
     Math.max(-clip, Math.min(clip, walks[a * width + h]! - walks[b * width + h]!));
 
-  const rng = new KeyedRng(input.params.seed);
-  const world = evaluator.newWorld();
-  /** This sim's result of each remaining game, as the main run draws it. */
-  const outcomes: ReturnType<typeof outcomeFor>[] = new Array(remaining.length);
-  /** Per team and target, whether it was reached with the home win forced (index 0) and the away win (index 1). */
-  const reached = [new Uint8Array(n * X), new Uint8Array(n * X)];
-
-  for (let sim = from; sim < to; sim++) {
+  return (rng, sim, outcomes) => {
     drawWalks(rng, sim, n, maxH, drift, scales, walks);
     for (let k = 0; k < remaining.length; k++) {
       const g = remaining[k]!;
       const m = sigmoid(gameLogit[k]! + driftBetween(idx.home[g]!, idx.away[g]!, gameH[k]!));
       outcomes[k] = outcomeFor(m, tieRate, rng.uniform(sim, Purpose.outcome, g));
     }
+  };
+}
+
+/** Paired runs of sims [from, to) for `games` (remaining-game indices, from `pairedGames`). */
+export function simulatePairedRange(run: PreparedRun, games: number[], from: number, to: number): PairedTallies {
+  const { input, evaluator, n } = run;
+  const idx = evaluator.index;
+  const remaining = evaluator.remaining;
+  const conferences = idx.conferenceNames.length;
+  const X = TARGETS.length;
+  const tallies = emptyPairedTallies(run, games);
+
+  const rng = new KeyedRng(input.params.seed);
+  const draw = replayDrawer(run);
+  const world = evaluator.newWorld();
+  /** This sim's result of each remaining game, as the main run draws it. */
+  const outcomes: Outcome[] = new Array(remaining.length);
+  /** Per team and target, whether it was reached with the home win forced (index 0) and the away win (index 1). */
+  const reached = [new Uint8Array(n * X), new Uint8Array(n * X)];
+
+  for (let sim = from; sim < to; sim++) {
+    draw(rng, sim, outcomes);
 
     games.forEach((forced, j) => {
       for (const side of [0, 1]) {

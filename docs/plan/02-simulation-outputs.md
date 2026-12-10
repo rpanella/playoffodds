@@ -95,7 +95,7 @@ Runs hold a cache lock per season, so two runs can't race on the current pointer
 
 ## 7. Later
 
-- `game_conditionals` for "if X wins" splits, accumulated by the engine during the normal run and written for a snapshot that becomes current and kept while it is one of the season's three latest published snapshots (D87, [features/13](features/13-leverage-rooting.md) §2); `game_paired_odds` for this week's games forced each way, from a job on the clinch queue once a snapshot is current (D88).
+- `game_conditionals` for "if X wins" splits, accumulated by the engine during the normal run and written for a snapshot that becomes current and kept while it is one of the season's three latest published snapshots (D87, [features/13](features/13-leverage-rooting.md) §2); `game_paired_odds` for this week's games forced each way, from a job on the clinch queue once a snapshot is current (D88); `clinch_week_odds` for when each team clinches, from a job on its own queue once a snapshot is current, kept for the season's two latest runs (D89, [features/14](features/14-clinch-magic-elimination.md) §9).
 - Per-sim outcome storage (compact binary), only if server-side picker refinement needs it ([features/12](features/12-interactive-picker.md) §6).
 - Separate intraday and daily history if charts need it.
 - Retention/pruning if artifact storage grows (it won't for inputs alone).

@@ -1,17 +1,26 @@
 // node simulate.mjs [--threads=N] < sim-input.json > sim-output.json
 // node simulate.mjs --paired-games=ID,ID,... [--paired-sims=N] [--threads=N] < sim-input.json > paired-output.json
+// node simulate.mjs --clinch-weeks=N [--clinch-weeks-ms=T] [--clinch-search-ms=S] [--threads=N] < sim-input.json > clinch-weeks-output.json
 //
 // Splits sims across worker threads. Draws are keyed per sim, so the output is identical for
 // any thread count. Default threads: PODDS_SIM_THREADS, else min(available cores, 8).
 //
 // With --paired-games, paired runs instead (features/13 §2): each of those games forced both ways on the same sims,
 // N of them (default: the input's params.sims).
+//
+// With --clinch-weeks, the week each team first clinches in the main run's first N sims (features/14 §9): no sim starts
+// after T ms (default: no limit), one still searching 60 s after that is dropped, and each clinch search gets S ms
+// (default 10,000). N is at most the input's params.sims.
 import { availableParallelism } from 'node:os';
 import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads';
 import { InputError } from '@playoffodds/standings';
 import {
+  clinchWeeksPlan,
+  clinchWeeksRange,
+  emptyClinchWeeksTallies,
   emptyPairedTallies,
   emptyTallies,
+  mergeClinchWeeksTallies,
   mergePairedTallies,
   mergeTallies,
   pairedGames,
@@ -19,8 +28,13 @@ import {
   simulatePairedRange,
   simulateRange,
   summarize,
+  summarizeClinchWeeks,
   summarizePaired,
+  validateClinchWeeksSims,
   validatePairedSims,
+  type ClinchWeeksOptions,
+  type ClinchWeeksPlan,
+  type ClinchWeeksTallies,
   type PairedTallies,
   type SimInput,
   type Tallies,
@@ -33,6 +47,8 @@ interface Job {
   to: number;
   /** For paired runs: the games' IDs. */
   paired?: string[];
+  /** For clinch weeks: the run's plan and options, and the step between this thread's sims. */
+  clinchWeeks?: { plan: ClinchWeeksPlan; opts: ClinchWeeksOptions; step: number };
 }
 
 function flag(name: string): string | undefined {
@@ -53,6 +69,15 @@ function pairedSims(input: SimInput): number {
   const n = Number(value);
   if (!Number.isInteger(n)) throw new InputError(`bad paired sim count: ${value}`);
   validatePairedSims(n);
+  return n;
+}
+
+/** A positive number of milliseconds from a flag, or undefined when it isn't given. */
+function millis(name: string): number | undefined {
+  const value = flag(name);
+  if (value === undefined) return undefined;
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) throw new InputError(`bad --${name}: ${value}`);
   return n;
 }
 
@@ -83,6 +108,24 @@ if (isMainThread) {
     const started = performance.now();
     const prepared = prepareRun(input); // validates before any worker starts
     const pairedIds = flag('paired-games')?.split(',').filter((id) => id !== '');
+    const clinchWeeks = flag('clinch-weeks');
+
+    if (clinchWeeks !== undefined) {
+      const sims = Number(clinchWeeks);
+      if (!Number.isInteger(sims)) throw new InputError(`bad clinch weeks sim count: ${clinchWeeks}`);
+      validateClinchWeeksSims(sims, input.params.sims);
+      const totalMs = millis('clinch-weeks-ms');
+      const opts: ClinchWeeksOptions = { searchMs: millis('clinch-search-ms') ?? 10_000, ...(totalMs === undefined ? {} : { stopAt: Date.now() + totalMs }) };
+      const plan = clinchWeeksPlan(prepared, opts);
+      // A sim takes up to seconds here, so every thread gets a share however few sims there are: thread j takes sims j,
+      // j + threads, ..., so those done when time runs out are nearly the first ones.
+      const parts = Math.min(threads, sims);
+      const tallies = parts <= 1
+        ? clinchWeeksRange(prepared, plan, 0, sims, opts)
+        : (await Promise.all(Array.from({ length: parts }, (_, j) => runInWorker<ClinchWeeksTallies>({ input, from: j, to: sims, clinchWeeks: { plan, opts, step: parts } }))))
+            .reduce(mergeClinchWeeksTallies, emptyClinchWeeksTallies(prepared, plan));
+      return { ...summarizeClinchWeeks(prepared, plan, tallies, sims), runtime_ms: Math.round(performance.now() - started) };
+    }
 
     if (pairedIds !== undefined) {
       const games = pairedGames(prepared, pairedIds);
@@ -106,8 +149,10 @@ if (isMainThread) {
   const job = workerData as Job;
   const prepared = prepareRun(job.input);
   parentPort!.postMessage(
-    job.paired === undefined
-      ? simulateRange(prepared, job.from, job.to)
-      : simulatePairedRange(prepared, pairedGames(prepared, job.paired), job.from, job.to),
+    job.clinchWeeks !== undefined
+      ? clinchWeeksRange(prepared, job.clinchWeeks.plan, job.from, job.to, job.clinchWeeks.opts, job.clinchWeeks.step)
+      : job.paired === undefined
+        ? simulateRange(prepared, job.from, job.to)
+        : simulatePairedRange(prepared, pairedGames(prepared, job.paired), job.from, job.to),
   );
 }
