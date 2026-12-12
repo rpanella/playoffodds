@@ -13,61 +13,28 @@ use standings_core::{
 use crate::model::{IntModel, MipExpr, SolveLimits, SolveResult, gcd_i64};
 use crate::implicants::{MASK_ANY, MASK_AWAY, MASK_HOME, MASK_TIE};
 
-struct DeferredMccormickSov {
-    club: usize,
-    need: i64,
-    t_sov_var: i32,
-    t_sov_var_expr: MipExpr,
-    t_sov_den: i64,
-    base_clause: Vec<(i32, bool)>,
-    /// Optional `(open_col_k, team_hp)` filter (`0`, `1`, `2`) when `team` has 1 open game!
-    team_outcome_filter: Option<(usize, i32)>,
-    /// For TopSeed `swept_t`: `(dw_ceq_by_club, all_dw_clubs)` so ties `SOV(team) == SOV(i)` also require
-    /// Optional rescuer lists (each list requires >= 1 active rescuer `z` with `SOV(z) >= SOV(team)` when `SOV(team) == SOV(i)`).
-    strict_unless_rescuers: Vec<Vec<(usize, i32)>>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum OpenGameTeamResult {
-    NoOpenGame,
-    Loss(usize),
-    Tie(usize),
-    Win(usize),
-}
-
-struct TeamSovCase {
-    t_pts: i64,
-    t_sov_var: i32,
-    t_sov_var_expr: MipExpr,
-    t_sov_den: i64,
-    neg_guard: Option<(i32, bool)>,
-    outcome_filter: Option<(usize, i32)>,
-    open_result: OpenGameTeamResult,
-}
-
 /// Which rows a model has, and how it is corrected.
+///
+/// What a model has beyond the rows that count clubs by their records: the rows that order a division, the rows
+/// that name the leader of another division, the chain of steps for a tie of two clubs (its step on common games
+/// included), and the rows that hold the team against the leader of another division for the top seed and for the
+/// wild-card race (`post_top_seed_make_dominance`, `post_playoffs_make_dominance`). Those last rows stop at the
+/// conference record. Rows went on from there once: a head-to-head sweep as a way out, common games, strength of
+/// victory. Wrong ones were found among those of the wild-card race, and measured on weeks they were not written
+/// for they did not shorten the lists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ModelOptions {
-    /// Exact strength-of-victory rows (products of columns) instead of none.
-    pub exact_sov: bool,
     /// Only the rows that count clubs by their records: none of the rows written to make the solver faster. This is
     /// the model of a second proof: a wrong row of the faster model cannot be in it.
     pub lean: bool,
-    /// The rows written to make the solver faster, cut short in two places. Where the model compares the team with
-    /// a club of another division, for the wild-card race and for the top seed, it stops after the row on the
-    /// conference record: the rows that follow there (a head-to-head sweep as a way out, common games, strength of
-    /// victory) are left out, and no strength-of-victory row is added later. Wrong rows were found among those of
-    /// the wild-card race. What stays: the rows that order a division, the chain of steps for a tie of two clubs
-    /// (its step on common games included), and the top seed's rows on a sweep by a division winner.
-    pub reduced: bool,
     /// A rejected candidate is corrected by the row that excludes exactly its assignment, and by no general row.
     pub exact_corrections: bool,
 }
 
 impl ModelOptions {
     /// The model a list's questions are asked of.
-    pub fn of_list(exact_sov: bool) -> Self {
-        Self { exact_sov, lean: false, reduced: false, exact_corrections: false }
+    pub fn of_list() -> Self {
+        Self { lean: false, exact_corrections: false }
     }
 }
 
@@ -137,31 +104,14 @@ pub struct QuestionModel<'a> {
     reify_cache: HashMap<(Vec<(i32, i64)>, i64), i32>,
     /// Canonicalized `(terms, rhs_ge) -> binary_col` cache for one-sided `b == 1 => sum terms >= rhs_ge`.
     imply_cache: HashMap<(Vec<(i32, i64)>, i64), i32>,
-    /// Cache `(binary_col, target_key) -> MipExpr` for McCormick products so `(wb, opp)` is never duplicated.
-    mccormick_cache: HashMap<(i32, i32), MipExpr>,
-    /// Cache `(club, t_sov_var) -> ge_col(sov_diff >= 0)` (`SOV(club) >= SOV(team)`).
-    sov_ge_team_cache: HashMap<(usize, i32), i32>,
-    /// Per-club exact McCormick SOV representation `(v_sov_num_col, base_den_scaled, open_win_terms)`.
-    exact_sov_vars: [Option<(i32, i64, Vec<(i32, i64)>)>; MAX_TEAMS],
-    opp_den_gcd: i64,
-    deferred_sov: Vec<DeferredMccormickSov>,
-    /// Saved `strict_unless_rescuer` entries `(base_cl, sov_gt_col, t_sov_var, rescuers)` re-tightened as rescuers flush!
-    active_strict_sov: Vec<(Vec<(i32, bool)>, i32, i32, Vec<(usize, i32)>)>,
-    /// Division-winner binary cols `dw[j]` for non-sweeping division-mates `j` of rivals that swept `self.team`.
-    sweeper_blocker_dw_cols: Vec<i32>,
     /// Per-rival division-winner-at-`eq0` binary `dw[i]` for `(ClinchTarget::TopSeed, true)`.
     top_dw_cols: [Option<i32>; MAX_TEAMS],
     /// Per-rival `(dw[i] && conf(i) >= conf(team))` binary for `(ClinchTarget::TopSeed, true)`.
     top_dw_ceq_cols: [Option<i32>; MAX_TEAMS],
     /// Per-rival division-winner-at-`ge0` binary `dw[i]` for `(ClinchTarget::Playoffs, false)`.
     wc_miss_dw_cols: [Option<i32>; MAX_TEAMS],
-    /// Per-cube gate (`1` = relaxed, `0` = active) on flushed McCormick SOV clauses so non-SOV cubes strip them in presolve.
-    sov_gate_col: i32,
-    enable_mccormick: bool,
     /// The rows written to make the solver faster are in the model (it is not a lean one).
     optional_rows: bool,
-    /// Of those rows, the ones that follow the conference record between divisions are left out.
-    reduced: bool,
     exact_corrections: bool,
     /// The effort of every turn so far: CP-SAT's deterministic time and `SOLVE_CHARGE` for each solve.
     effort: f64,
@@ -189,7 +139,6 @@ impl<'a> QuestionModel<'a> {
     ) -> Option<Self> {
         // A season whose schedule lacks what the faster rows assume gets the lean model, whatever was asked for.
         let optional_rows = !options.lean && rules.id == "nfl@2020" && schedule_is_regular(idx, idx.conf_of[team]);
-        let enable_mccormick = options.exact_sov && optional_rows && !options.reduced;
         let mut model = IntModel::new();
         let num_open = open_games.len();
         let mut wh_cols = Vec::with_capacity(num_open);
@@ -235,15 +184,6 @@ impl<'a> QuestionModel<'a> {
             .filter(|&i| i != team && (target != ClinchTarget::Division || idx.div_of[i] == own_div))
             .collect();
 
-        let sov_gate_col = model.add_binary_var();
-        model.set_temp_col_bounds(sov_gate_col, 1, 1);
-
-        let mut opp_den_gcd = 0i64;
-        for u in 0..idx.n {
-            opp_den_gcd = gcd_i64(opp_den_gcd, 2 * i64::from(idx.scheduled_games_count[u]));
-        }
-        opp_den_gcd = opp_den_gcd.max(1);
-
         let mut backend = Self {
             idx,
             rules,
@@ -270,20 +210,10 @@ impl<'a> QuestionModel<'a> {
             cnt_cols: [None; MAX_TEAMS],
             reify_cache: HashMap::new(),
             imply_cache: HashMap::new(),
-            mccormick_cache: HashMap::new(),
-            sov_ge_team_cache: HashMap::new(),
-            exact_sov_vars: std::array::from_fn(|_| None),
-            opp_den_gcd,
-            deferred_sov: Vec::new(),
-            active_strict_sov: Vec::new(),
-            sweeper_blocker_dw_cols: Vec::new(),
             top_dw_cols: [None; MAX_TEAMS],
             top_dw_ceq_cols: [None; MAX_TEAMS],
             wc_miss_dw_cols: [None; MAX_TEAMS],
-            sov_gate_col,
-            enable_mccormick,
             optional_rows,
-            reduced: options.reduced,
             exact_corrections: options.exact_corrections,
             effort: 0.0,
             sol_buf: Vec::new(),
@@ -328,7 +258,7 @@ impl<'a> QuestionModel<'a> {
 
     /// Cached one-sided implication `b == 1 => expr >= rhs` (`b = 0` is unconstrained!).
     /// Use ONLY when `b` appears strictly positively `(b, true)` in clauses (`sum lits >= 1`),
-    /// so that the solver's presolve can fix `b = 0` and drop the McCormick and tiebreak rows nothing uses.
+    /// so that the solver's presolve can fix `b = 0` and drop the rows nothing uses.
     fn imply_ge_col(&mut self, expr: &MipExpr, rhs: i64) -> i32 {
         let mut terms = expr.terms.clone();
         let mut rhs_adj = rhs - expr.constant;
@@ -845,58 +775,6 @@ impl<'a> QuestionModel<'a> {
                 self.model.add_ge(&wc_sum, self.rules.wild_cards as i64);
             }
         }
-
-        // Tiebreak-steering objective (stops at the very first integer feasible point via `mip_abs_gap = 1e9`!)
-        let mut obj = MipExpr::constant(0);
-        if self.want_make {
-            obj.add_scaled(&self.pts_exprs[self.team], -200);
-            for &i in &rivals {
-                obj.add_term(self.eq0_cols[i].unwrap(), 40);
-            }
-            for &dw in &self.sweeper_blocker_dw_cols {
-                obj.add_term(dw, -15);
-            }
-            let t_conf = self.idx.conf_of[self.team];
-            for &g in &self.idx.team_games[self.team] {
-                let opp = self.idx.opponent(g, self.team);
-                if self.base.result[g] != Outcome::Unplayed {
-                    let won = (self.idx.home[g] == self.team
-                        && self.base.result[g] == Outcome::HomeWin)
-                        || (self.idx.away[g] == self.team
-                            && self.base.result[g] == Outcome::AwayWin);
-                    if won {
-                        let w_opp = if self.idx.conf_of[opp] != t_conf { -2 } else { -1 };
-                        obj.add_scaled(&self.pts_exprs[opp], w_opp);
-                    }
-                } else if self.idx.conf_of[opp] != t_conf {
-                    // Maximize records of open out-of-conference opponents (`WSH`, `PHI`, `GB`, ...)
-                    // beaten when `self.team` wins out, giving wide post-week SOV cushion!
-                    obj.add_scaled(&self.pts_exprs[opp], -2);
-                }
-            }
-            for &i in &rivals {
-                if self.already_swept_by(i, self.team) {
-                    for &g in &self.idx.team_games[i] {
-                        if self.base.result[g] != Outcome::Unplayed {
-                            let won = (self.idx.home[g] == i
-                                && self.base.result[g] == Outcome::HomeWin)
-                                || (self.idx.away[g] == i
-                                    && self.base.result[g] == Outcome::AwayWin);
-                            if won {
-                                let opp = self.idx.opponent(g, i);
-                                obj.add_scaled(&self.pts_exprs[opp], 2);
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
-            for &i in &rivals {
-                obj.add_term(self.gt_cols[i].unwrap(), 100);
-                obj.add_scaled(&self.conf_exprs[i], 1);
-            }
-        }
-        self.model.set_objective(&obj, self.want_make);
     }
 
     fn post_top_seed_make_dominance(&mut self, rivals: &[usize], own_div: usize) {
@@ -905,7 +783,7 @@ impl<'a> QuestionModel<'a> {
         let divs = self.idx.divs_of_conf[conf].clone();
 
         // Build per-other-division `has_eq` and `dw[i]` indicators.
-        let mut div_info: Vec<(usize, Vec<usize>, i32, Vec<i32>)> = Vec::new();
+        let mut div_info: Vec<(Vec<usize>, i32, Vec<i32>)> = Vec::new();
         for &d in &divs {
             if d == own_div {
                 continue;
@@ -945,28 +823,16 @@ impl<'a> QuestionModel<'a> {
                 self.model.add_clause(&cl);
             }
             self.post_intra_div_leader_ordering(&in_d, &ge_cols_d, &dw_cols, &[]);
-            if in_d.iter().any(|&i| self.already_swept_by(i, self.team)) {
-                for (k, &j) in in_d.iter().enumerate() {
-                    if !self.already_swept_by(j, self.team) {
-                        self.sweeper_blocker_dw_cols.push(dw_cols[k]);
-                    }
-                }
-            }
 
-            div_info.push((d, in_d, has_eq, dw_cols));
+            div_info.push((in_d, has_eq, dw_cols));
         }
 
-        // Precompute `dw_ceq_by_club` (`dw[j] && conf(j) >= conf(team)`) and `rescuer_cols` (`swp1`)!
-        let mut dw_ceq_by_club = [None::<i32>; MAX_TEAMS];
-        let mut resc_by_club = [None::<i32>; MAX_TEAMS];
-        let mut all_dw_clubs: Vec<usize> = Vec::new();
-        let mut rescuer_cols: Vec<Vec<i32>> = Vec::with_capacity(div_info.len());
-        for (_, in_d, _, dw_cols) in &div_info {
-            let mut cols_d = Vec::with_capacity(in_d.len());
+        // `dw[j] && conf(j) >= conf(team)` for each club of another division: the correction rows read it.
+        for (in_d, _, dw_cols) in &div_info {
             for (k, &j) in in_d.iter().enumerate() {
                 let dw = dw_cols[k];
                 let j_conf_den = 2 * i64::from(self.idx.scheduled_conf_games_count[j]);
-                let base_col = if t_conf_den > 0 && j_conf_den > 0 {
+                self.top_dw_ceq_cols[j] = Some(if t_conf_den > 0 && j_conf_den > 0 {
                     let j_ge_t_expr = MipExpr::cross_diff(
                         &self.conf_exprs[j],
                         t_conf_den,
@@ -982,67 +848,19 @@ impl<'a> QuestionModel<'a> {
                     both
                 } else {
                     dw
-                };
-                dw_ceq_by_club[j] = Some(base_col);
-                self.top_dw_ceq_cols[j] = Some(base_col);
-                all_dw_clubs.push(j);
-
-                if self.already_swept_by(j, self.team) {
-                    continue;
-                }
-
-                // Check if `j` could sweep `team` via an open game (e.g. `HOU at PIT` in Week 13!).
-                let team_already_avoided_sweep = self.base.h2h_w[self.team * MAX_TEAMS + j] > 0
-                    || self.base.h2h_t[self.team * MAX_TEAMS + j] > 0;
-                let open_jt: Vec<usize> = self.idx.team_games[self.team]
-                    .iter()
-                    .copied()
-                    .filter(|&g| self.col_of_game[g].is_some() && self.idx.opponent(g, self.team) == j)
-                    .collect();
-
-                if !team_already_avoided_sweep && open_jt.len() == 1 && self.base.h2h_w[j * MAX_TEAMS + self.team] == 0 {
-                    // `j` sweeps `team` iff `j` wins `open_jt[0]`; so `j` can only rescue `team` if `team` wins or ties `open_jt[0]`!
-                    let gk = self.col_of_game[open_jt[0]].unwrap();
-                    let resc = self.model.add_binary_var();
-                    self.model.add_clause(&[(resc, false), (base_col, true)]);
-                    if self.idx.home[open_jt[0]] == self.team {
-                        // `team` wins or ties <=> `wha_cols[gk] == 1`
-                        self.model
-                            .add_clause(&[(resc, false), (self.wha_cols[gk], true)]);
-                    } else {
-                        // `team` (away) wins or ties <=> `wh_cols[gk] == 0`
-                        self.model
-                            .add_clause(&[(resc, false), (self.wh_cols[gk], false)]);
-                    }
-                    resc_by_club[j] = Some(resc);
-                    cols_d.push(resc);
-                } else {
-                    resc_by_club[j] = Some(base_col);
-                    cols_d.push(base_col);
-                }
+                });
             }
-            rescuer_cols.push(cols_d);
         }
-
-        let g_t = i64::from(self.idx.scheduled_games_count[self.team]);
-        let sov_cases = self.build_team_sov_cases();
 
         let mut div_all_swept_or_absent: Vec<(i32, i32)> = Vec::new();
         for idx_div in 0..div_info.len() {
-            let (d_cur, in_d, has_eq_d, dw_cols) = div_info[idx_div].clone();
+            let (in_d, has_eq_d, dw_cols) = div_info[idx_div].clone();
             let other_div_eqs: Vec<(i32, bool)> = div_info
                 .iter()
                 .enumerate()
                 .filter(|&(m, _)| m != idx_div)
-                .map(|(_, &(_, _, he, _))| (he, true))
+                .map(|(_, &(_, he, _))| (he, true))
                 .collect();
-            let other_dw_ceq: Vec<(i32, bool)> = all_dw_clubs
-                .iter()
-                .copied()
-                .filter(|&z| self.idx.div_of[z] != d_cur)
-                .map(|z| (dw_ceq_by_club[z].unwrap(), true))
-                .collect();
-
             let swept_or_absent = self.model.add_binary_var();
             self.model
                 .add_clause(&[(has_eq_d, true), (swept_or_absent, true)]);
@@ -1080,211 +898,11 @@ impl<'a> QuestionModel<'a> {
                         t_conf_den,
                     );
                     let c_ge0 = self.ge_col(&cdiff, 0);
-                    let c_gt0 = self.ge_col(&cdiff, 1);
                     let mut cl_cge = vec![(dw, false), (c_ge0, true)];
                     if let Some(esc) = opt_win_esc {
                         cl_cge.push(esc);
                     }
                     self.model.add_clause(&cl_cge);
-                    if self.reduced {
-                        // The reduced model stops at the conference record, here as in the wild-card race.
-                        continue;
-                    }
-
-                    // 3-club H2H-escape (`swp1` & `swp2`): if `i` swept `team` (either already in `base` or via `g0` loss),
-                    // `team` MUST either beat `i` strictly on `ConferenceRecord` (`c_gt0`), OR:
-                    //   - (`swp1`) have another division winner `j` (`!swept_by(j, team)`) with `conf(j) >= conf(team)`, AND
-                    //   - (`swp2`) have another division winner `z` (`!already_swept_by(i, z)`) with `conf(z) >= conf(team)`
-                    //     so `i` does not win positive `HeadToHeadSweep` (e.g. `BUF` sweeping both `HOU` and `KC`!)!
-                    if swept_t || swept_on_loss.is_some() {
-                        let mut esc_swp1 = vec![(dw, false), (c_gt0, true)];
-                        if !swept_t
-                            && let Some(not_loss_lit) = swept_on_loss
-                        {
-                            esc_swp1.push(not_loss_lit);
-                        }
-                        for (m, cols_m) in rescuer_cols.iter().enumerate() {
-                            if m != idx_div {
-                                for &col_jm in cols_m {
-                                    esc_swp1.push((col_jm, true));
-                                }
-                            }
-                        }
-                        self.model.add_clause(&esc_swp1);
-
-                        let d_i = self.idx.div_of[i];
-                        let mut esc_swp2 = vec![(dw, false), (c_gt0, true)];
-                        if !swept_t
-                            && let Some(not_loss_lit) = swept_on_loss
-                        {
-                            esc_swp2.push(not_loss_lit);
-                        }
-                        for &z in &all_dw_clubs {
-                            if self.idx.div_of[z] != d_i && !self.already_swept_by(i, z) {
-                                esc_swp2.push((dw_ceq_by_club[z].unwrap(), true));
-                            }
-                        }
-                        self.model.add_clause(&esc_swp2);
-                    }
-
-                    // Seeding `CommonGames(4)` + `StrengthOfVictory` dominance rows against `dw[i]`!
-                    let common2 = ClubSet(
-                        self.idx.scheduled_opp_mask[self.team] & self.idx.scheduled_opp_mask[i],
-                    );
-                    let (cm_t, cmd_t) = self.common_expr(self.team, common2);
-                    let (cm_i, cmd_i) = self.common_expr(i, common2);
-
-                    let mut sov_base_cl = vec![(dw, false), (c_gt0, true)];
-                    let mut cm2_gt_opt = None;
-                    if cmd_t >= 8 && cmd_i >= 8 {
-                        let cmdiff2 = MipExpr::cross_diff(&cm_t, cmd_i, &cm_i, cmd_t);
-                        if !swept_t {
-                            let cm2_ge = self.ge_col(&cmdiff2, 0);
-                            let mut cl_cm2 =
-                                vec![(dw, false), (c_gt0, true), (cm2_ge, true)];
-                            cl_cm2.extend_from_slice(&other_dw_ceq);
-                            if let Some(esc) = opt_win_esc {
-                                cl_cm2.push(esc);
-                            }
-                            self.model.add_clause(&cl_cm2);
-
-                            cm2_gt_opt = Some(self.ge_col(&cmdiff2, 1));
-                        }
-                        let mut common3_z: Vec<usize> = Vec::new();
-                        for &z in &all_dw_clubs {
-                            if self.idx.div_of[z] != d_cur {
-                                let common3 = ClubSet(common2.0 & self.idx.scheduled_opp_mask[z]);
-                                let (ct3, dt3) = self.common_expr(self.team, common3);
-                                let (ci3, di3) = self.common_expr(i, common3);
-                                let (_, dz3) = self.common_expr(z, common3);
-                                if dt3 >= 8 && di3 >= 8 && dz3 >= 8 {
-                                    common3_z.push(z);
-                                    let cmdiff3 = MipExpr::cross_diff(&ct3, di3, &ci3, dt3);
-                                    let cm3_gt = self.ge_col(&cmdiff3, 1);
-                                    let ceq_z = dw_ceq_by_club[z].unwrap();
-                                    let esc3 = self.model.add_binary_var();
-                                    self.model.add_clause(&[(esc3, false), (ceq_z, true)]);
-                                    self.model.add_clause(&[(esc3, false), (cm3_gt, true)]);
-                                    self.model.add_clause(&[
-                                        (ceq_z, false),
-                                        (cm3_gt, false),
-                                        (esc3, true),
-                                    ]);
-                                    sov_base_cl.push((esc3, true));
-                                }
-                            }
-                        }
-                        for a_idx in 0..common3_z.len() {
-                            let z1 = common3_z[a_idx];
-                            for &z2 in &common3_z[(a_idx + 1)..] {
-                                if self.idx.div_of[z1] == self.idx.div_of[z2] {
-                                    continue;
-                                }
-                                let common4 = ClubSet(
-                                    common2.0
-                                        & self.idx.scheduled_opp_mask[z1]
-                                        & self.idx.scheduled_opp_mask[z2],
-                                );
-                                if [self.team, i, z1, z2]
-                                    .into_iter()
-                                    .all(|c| self.common_expr(c, common4).1 >= 8)
-                                {
-                                    let cz1 = dw_ceq_by_club[z1].unwrap();
-                                    let cz2 = dw_ceq_by_club[z2].unwrap();
-                                    let both4 = self.model.add_binary_var();
-                                    self.model.add_clause(&[(both4, false), (cz1, true)]);
-                                    self.model.add_clause(&[(both4, false), (cz2, true)]);
-                                    self.model
-                                        .add_clause(&[(cz1, false), (cz2, false), (both4, true)]);
-                                    sov_base_cl.push((both4, true));
-                                }
-                            }
-                        }
-                    }
-
-                    let open_i_cnt = self.idx.team_games[i]
-                        .iter()
-                        .filter(|&&g| self.col_of_game[g].is_some())
-                        .count() as i64;
-                    let strict_rescuers_for_i = if swept_t || swept_on_loss.is_some() {
-                        let not_sweeping_t: Vec<(usize, i32)> = all_dw_clubs
-                            .iter()
-                            .copied()
-                            .filter_map(|z| {
-                                if self.idx.div_of[z] != d_cur {
-                                    resc_by_club[z].map(|rc| (z, rc))
-                                } else {
-                                    None
-                                }
-                            })
-                            .collect();
-                        let not_swept_by_i: Vec<(usize, i32)> = all_dw_clubs
-                            .iter()
-                            .copied()
-                            .filter(|&z| {
-                                self.idx.div_of[z] != d_cur && !self.already_swept_by(i, z)
-                            })
-                            .map(|z| (z, dw_ceq_by_club[z].unwrap()))
-                            .collect();
-                        vec![not_sweeping_t, not_swept_by_i]
-                    } else {
-                        Vec::new()
-                    };
-
-                    let gi = i64::from(self.idx.scheduled_games_count[i]);
-                    for tc in &sov_cases {
-                        if tc.open_result == OpenGameTeamResult::Win(i) {
-                            continue;
-                        }
-                        if (tc.t_pts * gi) % g_t != 0 {
-                            continue;
-                        }
-                        let most_i = (tc.t_pts * gi) / g_t;
-                        let need_i = most_i - self.base.pct_num(i);
-                        if need_i < 0 || need_i > 2 * open_i_cnt {
-                            continue;
-                        }
-                        let swept_in_tc = swept_t
-                            || (tc.open_result == OpenGameTeamResult::Loss(i)
-                                && swept_on_loss.is_some());
-                        let mut cl_case = sov_base_cl.clone();
-                        if !swept_in_tc
-                            && let Some(cm2_gt) = cm2_gt_opt
-                        {
-                            cl_case.push((cm2_gt, true));
-                        }
-                        if let Some(esc) = opt_win_esc
-                            && tc.neg_guard.is_none()
-                        {
-                            cl_case.push(esc);
-                        }
-                        if let Some(ng) = tc.neg_guard {
-                            cl_case.push(ng);
-                        }
-                        let strict_rescuers = if swept_in_tc {
-                            strict_rescuers_for_i.clone()
-                        } else {
-                            Vec::new()
-                        };
-                        let spec = DeferredMccormickSov {
-                            club: i,
-                            need: need_i,
-                            t_sov_var: tc.t_sov_var,
-                            t_sov_var_expr: tc.t_sov_var_expr.clone(),
-                            t_sov_den: tc.t_sov_den,
-                            base_clause: cl_case,
-                            team_outcome_filter: tc.outcome_filter,
-                            strict_unless_rescuers: strict_rescuers.clone(),
-                        };
-                        if tc.outcome_filter.is_none()
-                            && strict_rescuers.is_empty()
-                            && (need_i <= 1 || need_i == 2 * open_i_cnt)
-                        {
-                            self.post_one_sov_spec(spec, false);
-                        } else {
-                            self.deferred_sov.push(spec);
-                        }
-                    }
                 }
             }
             div_all_swept_or_absent.push((has_eq_d, swept_or_absent));
@@ -1373,7 +991,8 @@ impl<'a> QuestionModel<'a> {
             }
         }
 
-        // 2. Wild-Card `rep_i` + CommonGames(4) + McCormick `SOV` rows when `team` has 0 open games in `base`!
+        // 2. The wild-card race: the leader of each other division among the clubs level with the team (`rep_i`),
+        // up to the conference record.
         let Some(w_own) = w_own_opt else {
             return;
         };
@@ -1399,7 +1018,6 @@ impl<'a> QuestionModel<'a> {
             }
         }
 
-        let sov_cases = self.build_team_sov_cases();
         let g_t = i64::from(self.idx.scheduled_games_count[self.team]);
         let t_open_cnt = self.idx.team_games[self.team]
             .iter()
@@ -1407,11 +1025,14 @@ impl<'a> QuestionModel<'a> {
             .count() as i64;
         let t_lo = self.base.pct_num(self.team);
         let t_hi = t_lo + 2 * t_open_cnt;
+        // The records the team can end on, where it has at most one game left open: a loss, a tie or a win of that
+        // game. With more games open it is the range between the two ends that is looked at.
+        let t_ends_on: Vec<i64> = if t_open_cnt <= 1 { (t_lo..=t_hi).collect() } else { Vec::new() };
 
-        // Per other division `d`: `uncounted_eq[i] <=> (eq0[i] && !cnt[i])`, `has_uncounted_eq[d]`,
-        // `rep[i]` (unique `DivisionPruning` leader among `uncounted_eq` in `d`), and
-        // `ceq[i] <=> (rep[i] && conf(i) >= conf(team))` — restricted to `level_capable` rivals!
-        let mut div_ueq: Vec<(usize, Vec<usize>, Vec<i32>, Vec<i32>, Vec<i32>, i32)> = Vec::new();
+        // Per other division `d`: `uncounted_eq[i] <=> (eq0[i] && !cnt[i])`, `has_uncounted_eq[d]`, and
+        // `rep[i]` (unique `DivisionPruning` leader among `uncounted_eq` in `d`) — restricted to `level_capable`
+        // rivals!
+        let mut div_ueq: Vec<(Vec<usize>, Vec<i32>, Vec<i32>)> = Vec::new();
         for &d in &divs {
             if d == own_div {
                 continue;
@@ -1430,13 +1051,13 @@ impl<'a> QuestionModel<'a> {
                         .count() as i64;
                     let lo = self.base.pct_num(i);
                     let hi = lo + 2 * open_cnt;
-                    if sov_cases.is_empty() {
+                    if t_ends_on.is_empty() {
                         hi * g_t >= t_lo * gi && lo * g_t <= t_hi * gi
                     } else {
-                        sov_cases.iter().any(|tc| {
-                            (tc.t_pts * gi) % g_t == 0 && {
-                                let most = (tc.t_pts * gi) / g_t;
-                                lo <= most && hi >= most
+                        t_ends_on.iter().any(|&t_pts| {
+                            (t_pts * gi) % g_t == 0 && {
+                                let level = (t_pts * gi) / g_t;
+                                lo <= level && hi >= level
                             }
                         })
                     }
@@ -1448,7 +1069,6 @@ impl<'a> QuestionModel<'a> {
             let hueq = self.model.add_binary_var();
             let mut ueq_cols = Vec::with_capacity(in_d.len());
             let mut rep_cols = Vec::with_capacity(in_d.len());
-            let mut ceq_cols = Vec::with_capacity(in_d.len());
             let mut cov = vec![(hueq, false)];
             let mut rep_cov = vec![(w_own, false), (hueq, false)];
             let mut rep_sum = MipExpr::constant(0);
@@ -1470,50 +1090,14 @@ impl<'a> QuestionModel<'a> {
                 rep_sum.add_term(rep, 1);
                 rep_cols.push(rep);
 
-                let i_conf_den = 2 * i64::from(self.idx.scheduled_conf_games_count[i]);
-                let ceq = if i_conf_den > 0 {
-                    let i_ge_t_expr = MipExpr::cross_diff(
-                        &self.conf_exprs[i],
-                        t_conf_den,
-                        &self.conf_exprs[self.team],
-                        i_conf_den,
-                    );
-                    let i_ge_t = self.ge_col(&i_ge_t_expr, 0);
-                    let c = self.model.add_binary_var();
-                    self.model.add_clause(&[(c, false), (rep, true)]);
-                    self.model.add_clause(&[(c, false), (i_ge_t, true)]);
-                    self.model
-                        .add_clause(&[(rep, false), (i_ge_t, false), (c, true)]);
-                    c
-                } else {
-                    rep
-                };
-                ceq_cols.push(ceq);
             }
             self.model.add_clause(&cov);
             self.model.add_clause(&rep_cov);
             self.model.add_le(&rep_sum, 1);
-            div_ueq.push((d, in_d, ueq_cols, rep_cols, ceq_cols, hueq));
+            div_ueq.push((in_d, ueq_cols, rep_cols));
         }
 
-        let mut ceq_of_club = [None::<i32>; MAX_TEAMS];
-        let mut all_pooled: Vec<usize> = Vec::new();
-        for (_, in_d, _, _, ceq_cols, _) in &div_ueq {
-            for (&c_idx, &ceq) in in_d.iter().zip(ceq_cols.iter()) {
-                ceq_of_club[c_idx] = Some(ceq);
-                all_pooled.push(c_idx);
-            }
-        }
-
-        for idx_div in 0..div_ueq.len() {
-            let (d_cur, in_d, ueq_cols, rep_cols, _, _) = div_ueq[idx_div].clone();
-            let other_ceq: Vec<(i32, bool)> = all_pooled
-                .iter()
-                .copied()
-                .filter(|&z| self.idx.div_of[z] != d_cur)
-                .map(|z| (ceq_of_club[z].unwrap(), true))
-                .collect();
-
+        for (in_d, ueq_cols, rep_cols) in div_ueq {
             self.post_intra_div_leader_ordering(&in_d, &ueq_cols, &rep_cols, &[(w_own, false)]);
 
             for (k, &i) in in_d.iter().enumerate() {
@@ -1528,300 +1112,17 @@ impl<'a> QuestionModel<'a> {
                     &self.conf_exprs[i],
                     t_conf_den,
                 );
-                let Some((opt_win_esc, swept_on_loss)) = self.no_win_escape_guard(i) else {
+                let Some((opt_win_esc, _)) = self.no_win_escape_guard(i) else {
                     continue;
                 };
                 let t_conf_ge = self.ge_col(&cdiff, 0);
-                let t_conf_gt = self.ge_col(&cdiff, 1);
                 let mut cl_cge = vec![(w_own, false), (rep, false), (t_conf_ge, true)];
                 if let Some(esc) = opt_win_esc {
                     cl_cge.push(esc);
                 }
                 self.model.add_clause(&cl_cge);
-                if self.reduced {
-                    // The reduced model stops at the conference record.
-                    continue;
-                }
-
-                // 3-club H2H-escape (`swp1` / `swp2`): if `i` swept `team`, `{team, i}` cannot
-                // tie alone at `ConferenceRecord` — either `conf(team) > conf(i)` OR another division has
-                // `ceq[z]` (`!already_swept_by(z, team)`) keeping the tie at >= 3 clubs!
-                let swept_t = self.already_swept_by(i, self.team);
-                if swept_t || swept_on_loss.is_some() {
-                    let mut swp1 = vec![(w_own, false), (rep, false), (t_conf_gt, true)];
-                    if !swept_t
-                        && let Some(not_loss_lit) = swept_on_loss
-                    {
-                        swp1.push(not_loss_lit);
-                    }
-                    for &z in &all_pooled {
-                        if self.idx.div_of[z] != d_cur && !self.already_swept_by(z, self.team) {
-                            swp1.push((ceq_of_club[z].unwrap(), true));
-                        }
-                    }
-                    self.model.add_clause(&swp1);
-
-                    let mut swp2 = vec![(w_own, false), (rep, false), (t_conf_gt, true)];
-                    if !swept_t
-                        && let Some(not_loss_lit) = swept_on_loss
-                    {
-                        swp2.push(not_loss_lit);
-                    }
-                    for &z in &all_pooled {
-                        if self.idx.div_of[z] != d_cur && !self.already_swept_by(i, z) {
-                            swp2.push((ceq_of_club[z].unwrap(), true));
-                        }
-                    }
-                    self.model.add_clause(&swp2);
-                }
-
-                let gi = i64::from(self.idx.scheduled_games_count[i]);
-                let common2 =
-                    ClubSet(self.idx.scheduled_opp_mask[self.team] & self.idx.scheduled_opp_mask[i]);
-                let (cm_t, cmd_t) = self.common_expr(self.team, common2);
-                let (cm_i, cmd_i) = self.common_expr(i, common2);
-
-                let mut sov_base_cl = vec![(w_own, false), (rep, false), (t_conf_gt, true)];
-                let mut cm2_gt_opt = None;
-                if cmd_t >= 8 && cmd_i >= 8 {
-                    let cmdiff2 = MipExpr::cross_diff(&cm_t, cmd_i, &cm_i, cmd_t);
-                    if !swept_t {
-                        let cm2_ge = self.ge_col(&cmdiff2, 0);
-                        let mut cl_cm2 = vec![
-                            (w_own, false),
-                            (rep, false),
-                            (t_conf_gt, true),
-                            (cm2_ge, true),
-                        ];
-                        cl_cm2.extend_from_slice(&other_ceq);
-                        if let Some(esc) = opt_win_esc {
-                            cl_cm2.push(esc);
-                        }
-                        self.model.add_clause(&cl_cm2);
-
-                        cm2_gt_opt = Some(self.ge_col(&cmdiff2, 1));
-                    }
-                    let mut common3_z: Vec<usize> = Vec::new();
-                    for &z in &all_pooled {
-                        if self.idx.div_of[z] == d_cur {
-                            continue;
-                        }
-                        let common3 = ClubSet(common2.0 & self.idx.scheduled_opp_mask[z]);
-                        let (ct3, dt3) = self.common_expr(self.team, common3);
-                        let (ci3, di3) = self.common_expr(i, common3);
-                        let (_, dz3) = self.common_expr(z, common3);
-                        if dt3 < 8 || di3 < 8 || dz3 < 8 {
-                            continue;
-                        }
-                        common3_z.push(z);
-                        let cmdiff3 = MipExpr::cross_diff(&ct3, di3, &ci3, dt3);
-                        let cm3_gt = self.ge_col(&cmdiff3, 1);
-                        let ceq_z = ceq_of_club[z].unwrap();
-                        let esc3 = self.model.add_binary_var();
-                        self.model.add_clause(&[(esc3, false), (ceq_z, true)]);
-                        self.model.add_clause(&[(esc3, false), (cm3_gt, true)]);
-                        self.model
-                            .add_clause(&[(ceq_z, false), (cm3_gt, false), (esc3, true)]);
-                        sov_base_cl.push((esc3, true));
-                    }
-                    for a_idx in 0..common3_z.len() {
-                        let z1 = common3_z[a_idx];
-                        for &z2 in &common3_z[(a_idx + 1)..] {
-                            if self.idx.div_of[z1] == self.idx.div_of[z2] {
-                                continue;
-                            }
-                            let common4 = ClubSet(
-                                common2.0
-                                    & self.idx.scheduled_opp_mask[z1]
-                                    & self.idx.scheduled_opp_mask[z2],
-                            );
-                            if [self.team, i, z1, z2]
-                                .into_iter()
-                                .all(|c| self.common_expr(c, common4).1 >= 8)
-                            {
-                                let cz1 = ceq_of_club[z1].unwrap();
-                                let cz2 = ceq_of_club[z2].unwrap();
-                                let both4 = self.model.add_binary_var();
-                                self.model.add_clause(&[(both4, false), (cz1, true)]);
-                                self.model.add_clause(&[(both4, false), (cz2, true)]);
-                                self.model
-                                    .add_clause(&[(cz1, false), (cz2, false), (both4, true)]);
-                                sov_base_cl.push((both4, true));
-                            }
-                        }
-                    }
-                }
-
-                // Pure-linear cases (`need <= 1`: 0 open wins possible; `need == 2*open`: all open games won)
-                // add ZERO McCormick variables, so post them eagerly when `team` has 0 open games; defer
-                // bilinear `2 <= need < 2*open` until a candidate actually fails at `StrengthOfVictory`!
-                let open_i_cnt = self.idx.team_games[i]
-                    .iter()
-                    .filter(|&&g| self.col_of_game[g].is_some())
-                    .count() as i64;
-                for tc in &sov_cases {
-                    if tc.open_result == OpenGameTeamResult::Win(i) {
-                        continue;
-                    }
-                    if (tc.t_pts * gi) % g_t != 0 {
-                        continue;
-                    }
-                    let most_i = (tc.t_pts * gi) / g_t;
-                    let need_i = most_i - self.base.pct_num(i);
-                    if need_i < 0 || need_i > 2 * open_i_cnt {
-                        continue;
-                    }
-                    let swept_in_tc = swept_t
-                        || (tc.open_result == OpenGameTeamResult::Loss(i)
-                            && swept_on_loss.is_some());
-                    let mut cl_case = sov_base_cl.clone();
-                    if !swept_in_tc
-                        && let Some(cm2_gt) = cm2_gt_opt
-                    {
-                        cl_case.push((cm2_gt, true));
-                    }
-                    if let Some(esc) = opt_win_esc
-                        && tc.neg_guard.is_none()
-                    {
-                        cl_case.push(esc);
-                    }
-                    if let Some(ng) = tc.neg_guard {
-                        cl_case.push(ng);
-                    }
-                    let spec = DeferredMccormickSov {
-                        club: i,
-                        need: need_i,
-                        t_sov_var: tc.t_sov_var,
-                        t_sov_var_expr: tc.t_sov_var_expr.clone(),
-                        t_sov_den: tc.t_sov_den,
-                        base_clause: cl_case,
-                        team_outcome_filter: tc.outcome_filter,
-                        strict_unless_rescuers: Vec::new(),
-                    };
-                    if tc.outcome_filter.is_none() && (need_i <= 1 || need_i == 2 * open_i_cnt) {
-                        self.post_one_sov_spec(spec, false);
-                    } else {
-                        self.deferred_sov.push(spec);
-                    }
-                }
             }
         }
-    }
-
-    fn build_team_sov_cases(&mut self) -> Vec<TeamSovCase> {
-        let team_open: Vec<usize> = self.idx.team_games[self.team]
-            .iter()
-            .copied()
-            .filter(|&g| self.col_of_game[g].is_some())
-            .collect();
-        if team_open.len() > 1 {
-            return Vec::new();
-        }
-
-        let mut base_sov_expr = MipExpr::constant(0);
-        let mut base_sov_den = 0i64;
-        for &g in &self.idx.team_games[self.team] {
-            if self.col_of_game[g].is_some() {
-                continue;
-            }
-            let won = (self.idx.home[g] == self.team && self.base.result[g] == Outcome::HomeWin)
-                || (self.idx.away[g] == self.team && self.base.result[g] == Outcome::AwayWin);
-            if won {
-                let opp = self.idx.opponent(g, self.team);
-                base_sov_expr.add_scaled(&self.pts_exprs[opp], 1);
-                base_sov_den += 2 * i64::from(self.idx.scheduled_games_count[opp]);
-            }
-        }
-
-        let t_base_pts = self.base.pct_num(self.team);
-        let mut make_var = |expr: &MipExpr| -> (i32, MipExpr) {
-            let (lo, hi) = expr.bounds(&self.model.col_int_bounds);
-            let v = self.model.add_int_var(lo, hi);
-            let mut eq = expr.clone();
-            eq.add_term(v, -1);
-            self.model.add_eq(&eq, 0);
-            (v, MipExpr::var(v, 1))
-        };
-
-        if team_open.is_empty() {
-            if base_sov_den == 0 {
-                return Vec::new();
-            }
-            let (v, ve) = make_var(&base_sov_expr);
-            return vec![TeamSovCase {
-                t_pts: t_base_pts,
-                t_sov_var: v,
-                t_sov_var_expr: ve,
-                t_sov_den: base_sov_den,
-                neg_guard: None,
-                outcome_filter: None,
-                open_result: OpenGameTeamResult::NoOpenGame,
-            }];
-        }
-
-        let g0 = team_open[0];
-        let gk = self.col_of_game[g0].unwrap();
-        let opp0 = self.idx.opponent(g0, self.team);
-        let is_home = self.idx.home[g0] == self.team;
-
-        let mut out = Vec::with_capacity(3);
-        if base_sov_den > 0 {
-            let (v_base, ve_base) = make_var(&base_sov_expr);
-            // Case 1: `team` loses `g0` (`0` pts for `team`)
-            let (loss_neg_guard, loss_hp) = if is_home {
-                // home loss <=> wha == 0 -> neg_guard is (wha, true)
-                ((self.wha_cols[gk], true), 0)
-            } else {
-                // away loss <=> wh == 1 -> neg_guard is (wh, false)
-                ((self.wh_cols[gk], false), 2)
-            };
-            out.push(TeamSovCase {
-                t_pts: t_base_pts,
-                t_sov_var: v_base,
-                t_sov_var_expr: ve_base.clone(),
-                t_sov_den: base_sov_den,
-                neg_guard: Some(loss_neg_guard),
-                outcome_filter: Some((gk, loss_hp)),
-                open_result: OpenGameTeamResult::Loss(opp0),
-            });
-
-            // Case 2: `team` ties `g0` (`1` pt for `team`)
-            out.push(TeamSovCase {
-                t_pts: t_base_pts + 1,
-                t_sov_var: v_base,
-                t_sov_var_expr: ve_base,
-                t_sov_den: base_sov_den,
-                neg_guard: Some((self.wt_cols[gk], false)),
-                outcome_filter: Some((gk, 1)),
-                open_result: OpenGameTeamResult::Tie(opp0),
-            });
-        }
-
-        // Case 3: `team` wins `g0` (`2` pts for `team`, beats `opp0`)
-        let mut win_sov_expr = base_sov_expr;
-        win_sov_expr.add_scaled(&self.pts_exprs[opp0], 1);
-        let win_sov_den = base_sov_den + 2 * i64::from(self.idx.scheduled_games_count[opp0]);
-        if win_sov_den > 0 {
-            let (v_win, ve_win) = make_var(&win_sov_expr);
-            let (win_neg_guard, win_hp) = if is_home {
-                // home win <=> wh == 1 -> neg_guard is (wh, false)
-                ((self.wh_cols[gk], false), 2)
-            } else {
-                // away win <=> wha == 0 -> neg_guard is (wha, true)
-                ((self.wha_cols[gk], true), 0)
-            };
-            out.push(TeamSovCase {
-                t_pts: t_base_pts + 2,
-                t_sov_var: v_win,
-                t_sov_var_expr: ve_win,
-                t_sov_den: win_sov_den,
-                neg_guard: Some(win_neg_guard),
-                outcome_filter: Some((gk, win_hp)),
-                open_result: OpenGameTeamResult::Win(opp0),
-            });
-        }
-
-        out
     }
 
     fn post_intra_div_leader_ordering(
@@ -2013,180 +1314,6 @@ impl<'a> QuestionModel<'a> {
                     }
                 }
             }
-        }
-    }
-
-    fn flush_deferred_sov(&mut self, vals: &[i32], sov_clubs: ClubSet) {
-        if !self.enable_mccormick || self.deferred_sov.is_empty() {
-            return;
-        }
-        let all_specs = std::mem::take(&mut self.deferred_sov);
-        let mut to_flush = Vec::new();
-        for spec in all_specs {
-            let club_in_step = sov_clubs.contains(spec.club);
-            let outcome_matches = spec
-                .team_outcome_filter
-                .is_none_or(|(gk, req_hp)| vals[gk] == req_hp);
-            if club_in_step && outcome_matches {
-                to_flush.push(spec);
-            } else {
-                self.deferred_sov.push(spec);
-            }
-        }
-        if to_flush.is_empty() {
-            return;
-        }
-
-        for spec in to_flush {
-            for p2 in self.post_one_sov_spec(spec, true) {
-                self.active_strict_sov.push(p2);
-            }
-        }
-
-        // Re-emit tightened strict-tie escape clauses using all currently flushed `sov_ge_team_cache` entries!
-        let snapshot = self.active_strict_sov.clone();
-        for (base_cl, sov_gt_col, t_sov_var, rescuers) in snapshot {
-            let mut cl = base_cl;
-            cl.push((self.sov_gate_col, true));
-            cl.push((sov_gt_col, true));
-            for (z, ceq_z) in rescuers {
-                if let Some(&z_sov_ge_t) = self.sov_ge_team_cache.get(&(z, t_sov_var)) {
-                    let both = self.model.add_binary_var();
-                    self.model.add_clause(&[(both, false), (ceq_z, true)]);
-                    self.model.add_clause(&[(both, false), (z_sov_ge_t, true)]);
-                    cl.push((both, true));
-                } else {
-                    cl.push((ceq_z, true));
-                }
-            }
-            self.model.add_clause(&cl);
-        }
-    }
-
-    fn cached_mccormick(&mut self, wb: i32, key_id: i32, expr: &MipExpr) -> MipExpr {
-        if let Some(cached) = self.mccormick_cache.get(&(wb, key_id)) {
-            return cached.clone();
-        }
-        let prod = self.model.add_mccormick_product(wb, expr);
-        self.mccormick_cache.insert((wb, key_id), prod.clone());
-        prod
-    }
-
-    #[allow(clippy::type_complexity)]
-    fn post_one_sov_spec(
-        &mut self,
-        spec: DeferredMccormickSov,
-        gated: bool,
-    ) -> Vec<(Vec<(i32, bool)>, i32, i32, Vec<(usize, i32)>)> {
-        let i = spec.club;
-        let mut fixed_i_expr = MipExpr::constant(0);
-        let mut fixed_i_den = 0i64;
-        let mut open_games_i: Vec<usize> = Vec::new();
-        for &g in &self.idx.team_games[i] {
-            if self.col_of_game[g].is_some() {
-                open_games_i.push(g);
-            } else {
-                let i_won = (self.idx.home[g] == i && self.base.result[g] == Outcome::HomeWin)
-                    || (self.idx.away[g] == i && self.base.result[g] == Outcome::AwayWin);
-                if i_won {
-                    let opp = self.idx.opponent(g, i);
-                    fixed_i_expr.add_scaled(&self.pts_exprs[opp], 1);
-                    fixed_i_den += 2 * i64::from(self.idx.scheduled_games_count[opp]);
-                }
-            }
-        }
-
-        let mut factor = spec.t_sov_den;
-        if fixed_i_den > 0 {
-            factor = gcd_i64(factor, fixed_i_den);
-        }
-        for &g in &open_games_i {
-            let opp = self.idx.opponent(g, i);
-            factor = gcd_i64(factor, 2 * i64::from(self.idx.scheduled_games_count[opp]));
-        }
-        factor = factor.max(1);
-        let dt = spec.t_sov_den / factor;
-        let di = fixed_i_den / factor;
-
-        let mut sov_diff = MipExpr::constant(0);
-        sov_diff.add_scaled(&fixed_i_expr, dt);
-        sov_diff.add_scaled(&spec.t_sov_var_expr, -di);
-
-        let open_len = open_games_i.len() as i64;
-        if open_len > 0 && spec.need >= 2 {
-            if spec.need == 2 * open_len {
-                // Every open game of `i` must be won when `eq0[i] == 1`: 100% linear!
-                for &g in &open_games_i {
-                    let opp = self.idx.opponent(g, i);
-                    let so = (2 * i64::from(self.idx.scheduled_games_count[opp])) / factor;
-                    sov_diff.add_scaled(&self.pts_exprs[opp], dt);
-                    sov_diff.add_scaled(&spec.t_sov_var_expr, -so);
-                }
-            } else {
-                let s0 = 2 * i64::from(
-                    self.idx.scheduled_games_count[self.idx.opponent(open_games_i[0], i)],
-                );
-                let fixed_den = spec.need == 2 * open_len - 1
-                    && open_games_i.iter().all(|&g| {
-                        2 * i64::from(self.idx.scheduled_games_count[self.idx.opponent(g, i)])
-                            == s0
-                    });
-                if fixed_den {
-                    let extra = ((open_len - 1) * s0) / factor;
-                    sov_diff.add_scaled(&spec.t_sov_var_expr, -extra);
-                }
-                for &g in &open_games_i {
-                    let opp = self.idx.opponent(g, i);
-                    let gk = self.col_of_game[g].unwrap();
-                    let wb = if self.idx.home[g] == i {
-                        self.wh_cols[gk]
-                    } else if let Some(cached_wa) = self.mccormick_cache.get(&(self.wha_cols[gk], -1)) {
-                        cached_wa.terms[0].0
-                    } else {
-                        let wa = self.model.add_binary_var();
-                        let mut s = MipExpr::var(wa, 1);
-                        s.add_term(self.wha_cols[gk], 1);
-                        self.model.add_eq(&s, 1);
-                        self.mccormick_cache
-                            .insert((self.wha_cols[gk], -1), MipExpr::var(wa, 1));
-                        wa
-                    };
-                    let opp_expr = self.pts_exprs[opp].clone();
-                    let z_opp = self.cached_mccormick(wb, opp as i32, &opp_expr);
-                    sov_diff.add_scaled(&z_opp, dt);
-                    if !fixed_den {
-                        let so = (2 * i64::from(self.idx.scheduled_games_count[opp])) / factor;
-                        let q_t = self.cached_mccormick(
-                            wb,
-                            10_000 + spec.t_sov_var,
-                            &spec.t_sov_var_expr,
-                        );
-                        sov_diff.add_scaled(&q_t, -so);
-                    }
-                }
-            }
-        }
-
-        let i_sov_ge_t = self.imply_ge_col(&sov_diff, 0);
-        self.sov_ge_team_cache
-            .insert((i, spec.t_sov_var), i_sov_ge_t);
-
-        let sov_ok = self.imply_ge_col(&sov_diff.negated(), 0);
-        let mut cl = spec.base_clause.clone();
-        if gated {
-            cl.push((self.sov_gate_col, true));
-        }
-        cl.push((sov_ok, true));
-        self.model.add_clause(&cl);
-
-        if !spec.strict_unless_rescuers.is_empty() {
-            let sov_gt = self.imply_ge_col(&sov_diff.negated(), 1);
-            spec.strict_unless_rescuers
-                .into_iter()
-                .map(|r_list| (spec.base_clause.clone(), sov_gt, spec.t_sov_var, r_list))
-                .collect()
-        } else {
-            Vec::new()
         }
     }
 
@@ -2418,14 +1545,6 @@ impl<'a> QuestionModel<'a> {
                     if holds {
                         break Turn::Possible(self.scratch.result.clone());
                     }
-                    // A candidate that fails at strength of victory or of schedule may hold once the games that
-                    // touch neither the team nor its level rivals are turned its way; that is tried before the
-                    // model is corrected.
-                    let step = |id: StepId| trace.iter().any(|d| d.step == DecisionKind::Step(id));
-                    let at_strength = step(StepId::StrengthOfVictory) || step(StepId::StrengthOfSchedule);
-                    if at_strength && self.try_polish_sov_candidate(way, &trace) {
-                        break Turn::Possible(self.scratch.result.clone());
-                    }
                     // Progress: this assignment of the open games is not a counterexample and cannot come back.
                     let rejected = self.assignment_lits(&vals);
                     self.model.add_clause(&rejected);
@@ -2472,447 +1591,6 @@ impl<'a> QuestionModel<'a> {
             }
         }
         asked
-    }
-
-    /// Fast in-memory SOV/SOS polisher: tilts open games whose endpoints stay strictly away from `team`'s
-    /// record (`< team` vs `> team` invariant preserved, so H2H/Div/Conf/Common of all tied clubs stay untouched!)
-    /// to maximize `team`'s SOV/SOS against the tied rivals, certifying any hit via `verify_completion`.
-    fn try_polish_sov_candidate(&mut self, cube: &[u8], trace: &[StepDecision]) -> bool {
-        let g_t = i64::from(self.idx.scheduled_games_count[self.team]);
-        if g_t == 0 {
-            return false;
-        }
-        let t_pts = self.scratch.pct_num(self.team);
-        let conf = self.idx.conf_of[self.team];
-        let own_div = self.idx.div_of[self.team];
-
-        let mut allowed_of_open = vec![MASK_ANY; self.open_games.len()];
-        for (v, &m) in cube.iter().enumerate() {
-            if let Some(k) = self.week_col[v] {
-                allowed_of_open[k] = m & MASK_ANY;
-            }
-        }
-
-        // Target ONLY the rivals that actually entered a `StrengthOfVictory` / `StrengthOfSchedule` step in `trace`!
-        let mut active_set = ClubSet::EMPTY;
-        for dec in trace {
-            if matches!(
-                dec.step,
-                DecisionKind::Step(StepId::StrengthOfVictory | StepId::StrengthOfSchedule)
-            ) {
-                for c in dec.clubs.iter() {
-                    if c != self.team {
-                        active_set.insert(c);
-                    }
-                }
-            }
-        }
-        let mut tied_rivals: Vec<usize> = if active_set.is_empty() {
-            self.rivals
-                .iter()
-                .copied()
-                .filter(|&r| {
-                    let g_r = i64::from(self.idx.scheduled_games_count[r]);
-                    self.scratch.pct_num(r) * g_t == t_pts * g_r
-                })
-                .collect()
-        } else {
-            active_set.iter().collect()
-        };
-        if tied_rivals.is_empty() {
-            return false;
-        }
-
-        let sov_score = |st: &SeasonState, tr: &[usize]| -> i64 {
-            let ratio = |c: usize| -> (i64, i64) {
-                let mut a = 0i64;
-                let mut b = 0i64;
-                for o in ClubSet(st.beaten_mask[c]).iter() {
-                    let w = i64::from(st.h2h_w[c * MAX_TEAMS + o]);
-                    a += w * st.pct_num(o);
-                    b += w * st.pct_den(o);
-                }
-                (a, b.max(1))
-            };
-            let (tn, td) = ratio(self.team);
-            if self.want_make {
-                let mut worst = i64::MAX;
-                let mut sum = 0i64;
-                let mut swept_tied_at_zero = false;
-                let mut closest_rescuer_abs = i64::MAX;
-                for &r in tr {
-                    let (rn, rd) = ratio(r);
-                    let diff = (tn * rd - rn * td) / g_t;
-                    worst = worst.min(diff);
-                    sum += diff;
-                    let r_beat_t = st.h2h_w[r * MAX_TEAMS + self.team] > 0
-                        && st.h2h_w[self.team * MAX_TEAMS + r] == 0;
-                    if r_beat_t && diff <= 0 {
-                        swept_tied_at_zero = true;
-                    } else if !r_beat_t {
-                        closest_rescuer_abs = closest_rescuer_abs.min(diff.abs());
-                    }
-                }
-                let rescuer_pen = if swept_tied_at_zero && closest_rescuer_abs < i64::MAX {
-                    -200 * closest_rescuer_abs
-                } else {
-                    0
-                };
-                120 * worst + 6 * sum + rescuer_pen
-            } else {
-                let mut best = i64::MIN;
-                let mut sum = 0i64;
-                for &r in tr {
-                    let (rn, rd) = ratio(r);
-                    let diff = (rn * td - tn * rd) / g_t;
-                    best = best.max(diff);
-                    sum += diff;
-                }
-                120 * best + 6 * sum
-            }
-        };
-
-        let mut rel_mask = self.scratch.beaten_mask[self.team];
-        for &r in &tied_rivals {
-            rel_mask |= self.scratch.beaten_mask[r];
-        }
-
-        let mut candidate = self.scratch.clone();
-        if self.want_make && self.target != ClinchTarget::Division {
-            let mut free_open = vec![false; self.idx.game_ids.len()];
-            for (k, &g) in self.open_games.iter().enumerate() {
-                if allowed_of_open[k] == MASK_ANY
-                    && self.idx.home[g] != self.team
-                    && self.idx.away[g] != self.team
-                {
-                    free_open[g] = true;
-                }
-            }
-            let mut check_trace = Vec::new();
-            for &d in &self.idx.divs_of_conf[conf] {
-                if d == own_div {
-                    continue;
-                }
-                let mut div_mask = 0u64;
-                for c in self.idx.div_teams[d].iter() {
-                    let g_c = i64::from(self.idx.scheduled_games_count[c]);
-                    if candidate.pct_num(c) * g_t >= t_pts * g_c {
-                        div_mask |= 1u64 << c;
-                    }
-                }
-                if div_mask == 0 {
-                    continue;
-                }
-                let mut trial = candidate.clone();
-                let mut drained_all = true;
-                for _it in 0..12 {
-                    let Some(r0) = ClubSet(div_mask).iter().find(|&c| {
-                        let g_c = i64::from(self.idx.scheduled_games_count[c]);
-                        trial.pct_num(c) * g_t >= t_pts * g_c
-                    }) else {
-                        break;
-                    };
-                    let mut visited: u64 = (1u64 << r0) | (1u64 << self.team);
-                    let mut queue = [0usize; MAX_TEAMS];
-                    let (mut qh, mut qt) = (0usize, 1usize);
-                    queue[0] = r0;
-                    let mut pu = [0usize; MAX_TEAMS];
-                    let mut pg = [0usize; MAX_TEAMS];
-                    let mut po = [Outcome::HomeWin; MAX_TEAMS];
-                    let mut sink: Option<usize> = None;
-                    'cbfs: while qh < qt {
-                        let u = queue[qh];
-                        qh += 1;
-                        for &g in &self.idx.team_games[u] {
-                            if !free_open[g] {
-                                continue;
-                            }
-                            let v = self.idx.opponent(g, u);
-                            if (visited & (1u64 << v)) != 0 {
-                                continue;
-                            }
-                            let u_home = self.idx.home[g] == u;
-                            let hp = trial.result[g].home_points();
-                            let u_pts = if u_home { hp } else { 2 - hp };
-                            if u_pts == 0 || (u != r0 && u_pts < 2) {
-                                continue;
-                            }
-                            let new_out = if u_home {
-                                Outcome::AwayWin
-                            } else {
-                                Outcome::HomeWin
-                            };
-                            let v_sink = self.idx.conf_of[v] != conf
-                                || (trial.pct_num(v) + i64::from(u_pts)) * g_t
-                                    < t_pts * i64::from(self.idx.scheduled_games_count[v]);
-                            pu[v] = u;
-                            pg[v] = g;
-                            po[v] = new_out;
-                            visited |= 1u64 << v;
-                            if v_sink {
-                                sink = Some(v);
-                                break 'cbfs;
-                            }
-                            if u_pts == 2 {
-                                queue[qt] = v;
-                                qt += 1;
-                            }
-                        }
-                    }
-                    let Some(mut cur) = sink else {
-                        drained_all = false;
-                        break;
-                    };
-                    while cur != r0 {
-                        let g = pg[cur];
-                        trial.unapply(self.idx, g);
-                        trial.apply(self.idx, g, po[cur], None);
-                        cur = pu[cur];
-                    }
-                }
-                if drained_all
-                    && ClubSet(div_mask).iter().all(|c| {
-                        let g_c = i64::from(self.idx.scheduled_games_count[c]);
-                        trial.pct_num(c) * g_t < t_pts * g_c
-                    })
-                {
-                    check_trace.clear();
-                    if verify_completion(
-                        self.idx,
-                        &trial,
-                        self.rules,
-                        self.team,
-                        self.target,
-                        self.want_make,
-                        false,
-                        Some(&mut check_trace),
-                    ) {
-                        self.scratch = trial;
-                        return true;
-                    }
-                    // ONLY keep `trial` if `self.team` STILL reaches `StrengthOfVictory` / `StrengthOfSchedule`
-                    // (never clobber a necessary `7-5` conference-record rescuer like `KC`!)!
-                    let mut new_active = ClubSet::EMPTY;
-                    for dec in &check_trace {
-                        if dec.clubs.contains(self.team)
-                            && matches!(
-                                dec.step,
-                                DecisionKind::Step(
-                                    StepId::StrengthOfVictory | StepId::StrengthOfSchedule
-                                )
-                            )
-                        {
-                            for c in dec.clubs.iter() {
-                                if c != self.team {
-                                    new_active.insert(c);
-                                }
-                            }
-                        }
-                    }
-                    if !new_active.is_empty() {
-                        candidate = trial;
-                        active_set = new_active;
-                        tied_rivals = active_set.iter().collect();
-                    }
-                }
-            }
-        }
-        let is_rival_fixed_rel = |c: usize, old_pts: i64, new_pts: i64| -> bool {
-            if c == self.team {
-                return false;
-            }
-            if self.idx.conf_of[c] != conf
-                || (self.target == ClinchTarget::Division && self.idx.div_of[c] != own_div)
-            {
-                return true;
-            }
-            let g_c = i64::from(self.idx.scheduled_games_count[c]);
-            let old_rel = (old_pts * g_t).cmp(&(t_pts * g_c));
-            if old_rel == std::cmp::Ordering::Equal {
-                return self.want_make
-                    && !active_set.contains(c)
-                    && new_pts * g_t < t_pts * g_c;
-            }
-            (new_pts * g_t).cmp(&(t_pts * g_c)) == old_rel
-        };
-        // Next: if `want_make`, try swapping any active rival `r`'s post-week win against a strong opponent
-        // with a post-week loss against a weak opponent (same `conference_game` flag, non-division, keeping both
-        // opponents strictly `< t_pts`) so `SOV(r)` drops dramatically without altering `r`'s record or conf record!
-        if self.want_make {
-            for &r in &tied_rivals {
-                let r_div = self.idx.div_of[r];
-                let r_post_open: Vec<usize> = self
-                    .open_games
-                    .iter()
-                    .enumerate()
-                    .filter(|&(k, &g)| {
-                        allowed_of_open[k] == MASK_ANY
-                            && (self.idx.home[g] == r || self.idx.away[g] == r)
-                            && self.idx.opponent(g, r) != self.team
-                            && self.idx.div_of[self.idx.opponent(g, r)] != r_div
-                    })
-                    .map(|(_, &g)| g)
-                    .collect();
-                for &g_win in &r_post_open {
-                    let r_won = (self.idx.home[g_win] == r && candidate.result[g_win] == Outcome::HomeWin)
-                        || (self.idx.away[g_win] == r && candidate.result[g_win] == Outcome::AwayWin);
-                    if !r_won {
-                        continue;
-                    }
-                    let opp_hi = self.idx.opponent(g_win, r);
-                    let g_opp_hi = i64::from(self.idx.scheduled_games_count[opp_hi]);
-                    if self.idx.conf_of[opp_hi] == conf
-                        && (candidate.pct_num(opp_hi) + 2) * g_t >= t_pts * g_opp_hi
-                    {
-                        continue;
-                    }
-                    for &g_loss in &r_post_open {
-                        if g_loss == g_win
-                            || self.idx.conference_game[g_loss] != self.idx.conference_game[g_win]
-                        {
-                            continue;
-                        }
-                        let r_lost = (self.idx.home[g_loss] == r
-                            && candidate.result[g_loss] == Outcome::AwayWin)
-                            || (self.idx.away[g_loss] == r
-                                && candidate.result[g_loss] == Outcome::HomeWin);
-                        if !r_lost {
-                            continue;
-                        }
-                        let opp_lo = self.idx.opponent(g_loss, r);
-                        if candidate.pct_num(opp_hi) <= candidate.pct_num(opp_lo) + 2 {
-                            continue;
-                        }
-                        let prev_w = candidate.result[g_win];
-                        let prev_l = candidate.result[g_loss];
-                        let flip_w = if self.idx.home[g_win] == r {
-                            Outcome::AwayWin
-                        } else {
-                            Outcome::HomeWin
-                        };
-                        let flip_l = if self.idx.home[g_loss] == r {
-                            Outcome::HomeWin
-                        } else {
-                            Outcome::AwayWin
-                        };
-                        let before = sov_score(&candidate, &tied_rivals);
-                        candidate.unapply(self.idx, g_win);
-                        candidate.unapply(self.idx, g_loss);
-                        candidate.apply(self.idx, g_win, flip_w, None);
-                        candidate.apply(self.idx, g_loss, flip_l, None);
-                        if verify_completion(
-                            self.idx,
-                            &candidate,
-                            self.rules,
-                            self.team,
-                            self.target,
-                            self.want_make,
-                            false,
-                            None,
-                        ) {
-                            self.scratch = candidate;
-                            return true;
-                        }
-                        if sov_score(&candidate, &tied_rivals) <= before {
-                            candidate.unapply(self.idx, g_win);
-                            candidate.unapply(self.idx, g_loss);
-                            candidate.apply(self.idx, g_win, prev_w, None);
-                            candidate.apply(self.idx, g_loss, prev_l, None);
-                        } else {
-                            break;
-                        }
-                    }
-                }
-            }
-            rel_mask = candidate.beaten_mask[self.team] | candidate.played_opp_mask[self.team];
-            for &r in &tied_rivals {
-                rel_mask |= candidate.beaten_mask[r] | candidate.played_opp_mask[r];
-            }
-        }
-        let mut cur_sc = sov_score(&candidate, &tied_rivals);
-        for _pass in 0..4 {
-            let mut improved = false;
-            for (k, &g) in self.open_games.iter().enumerate() {
-                let m = allowed_of_open[k];
-                if m.count_ones() <= 1 {
-                    continue;
-                }
-                let h = self.idx.home[g];
-                let a = self.idx.away[g];
-                if h == self.team
-                    || a == self.team
-                    || (rel_mask & ((1u64 << h) | (1u64 << a))) == 0
-                {
-                    continue;
-                }
-                let old_out = candidate.result[g];
-                let old_h = candidate.pct_num(h);
-                let old_a = candidate.pct_num(a);
-                candidate.unapply(self.idx, g);
-                let base_h = candidate.pct_num(h);
-                let base_a = candidate.pct_num(a);
-
-                let mut best_out = old_out;
-                let mut best_sc = cur_sc;
-                for (bit, try_out, add_h, add_a) in [
-                    (MASK_HOME, Outcome::HomeWin, 2i64, 0i64),
-                    (MASK_AWAY, Outcome::AwayWin, 0i64, 2i64),
-                    (MASK_TIE, Outcome::Tie, 1i64, 1i64),
-                ] {
-                    if (m & bit) == 0 || try_out == old_out {
-                        continue;
-                    }
-                    if !is_rival_fixed_rel(h, old_h, base_h + add_h)
-                        || !is_rival_fixed_rel(a, old_a, base_a + add_a)
-                    {
-                        continue;
-                    }
-                    candidate.apply(self.idx, g, try_out, None);
-                    if verify_completion(
-                        self.idx,
-                        &candidate,
-                        self.rules,
-                        self.team,
-                        self.target,
-                        self.want_make,
-                        false,
-                        None,
-                    ) {
-                        self.scratch = candidate;
-                        return true;
-                    }
-                    let sc = sov_score(&candidate, &tied_rivals);
-                    candidate.unapply(self.idx, g);
-                    if sc > best_sc {
-                        best_sc = sc;
-                        best_out = try_out;
-                    }
-                }
-                candidate.apply(self.idx, g, best_out, None);
-                if best_out != old_out {
-                    cur_sc = best_sc;
-                    improved = true;
-                }
-            }
-            if !improved {
-                break;
-            }
-        }
-
-        if verify_completion(
-            self.idx,
-            &candidate,
-            self.rules,
-            self.team,
-            self.target,
-            self.want_make,
-            false,
-            None,
-        ) {
-            self.scratch = candidate;
-            return true;
-        }
-        false
     }
 
     /// The rejection cut learned from a candidate that the seeding code refuses.
@@ -3315,10 +1993,6 @@ impl<'a> QuestionModel<'a> {
                     }
                 }
                 StepId::StrengthOfVictory => {
-                    self.model.set_temp_col_bounds(self.sov_gate_col, 0, 0);
-                    if self.optional_rows && !self.reduced {
-                        self.flush_deferred_sov(vals, dec.clubs);
-                    }
                     let (active_clubs, active_surv) = if is_terminal_team_loss {
                         let w = dec.survivors.first().unwrap();
                         let mut ac = ClubSet::EMPTY;
@@ -3329,43 +2003,28 @@ impl<'a> QuestionModel<'a> {
                         (dec.clubs, dec.survivors)
                     };
 
-                    if !self.push_exact_sov_survivor_negations(
-                        active_clubs,
-                        active_surv,
-                        has_unknowable,
-                        &mut neg_clause,
-                    ) {
-                        for c in active_clubs.iter() {
-                            for &g in &self.idx.team_games[c] {
-                                if let Some(k) = self.col_of_game[g] {
-                                    let v = vals[k];
-                                    if self.idx.home[g] == c {
-                                        neg_clause.push((self.wh_cols[k], v != 2));
-                                    } else {
-                                        neg_clause.push((self.wha_cols[k], v == 0));
-                                    }
+                    // The games of the clubs at this step stay as the candidate has them; with those, the row is
+                    // about the records of the clubs they beat.
+                    for c in active_clubs.iter() {
+                        for &g in &self.idx.team_games[c] {
+                            if let Some(k) = self.col_of_game[g] {
+                                let v = vals[k];
+                                if self.idx.home[g] == c {
+                                    neg_clause.push((self.wh_cols[k], v != 2));
+                                } else {
+                                    neg_clause.push((self.wha_cols[k], v == 0));
                                 }
                             }
                         }
-                        let exprs: Vec<(usize, MipExpr, i64)> = active_clubs
-                            .iter()
-                            .map(|c| {
-                                let (e, d) = self.sov_expr_for_scratch(c);
-                                (c, e, d)
-                            })
-                            .collect();
-                        self.push_ratio_survivor_negations(
-                            &exprs,
-                            active_surv,
-                            has_unknowable,
-                            &mut neg_clause,
-                        );
                     }
-                    for w in dec.survivors.iter() {
-                        if w != self.team {
-                            self.try_post_local_sov_dominance(w, vals);
-                        }
-                    }
+                    let exprs: Vec<(usize, MipExpr, i64)> = active_clubs
+                        .iter()
+                        .map(|c| {
+                            let (e, d) = self.sov_expr_for_scratch(c);
+                            (c, e, d)
+                        })
+                        .collect();
+                    self.push_ratio_survivor_negations(&exprs, active_surv, has_unknowable, &mut neg_clause);
                 }
                 StepId::HeadToHead => {
                     let exprs: Vec<(usize, MipExpr, i64)> = dec
@@ -3521,135 +2180,6 @@ impl<'a> QuestionModel<'a> {
             .collect()
     }
 
-    fn get_or_build_exact_sov(&mut self, club: usize) -> Option<(i32, i64, Vec<(i32, i64)>)> {
-        if !self.enable_mccormick {
-            return None;
-        }
-        if let Some(ref cached) = self.exact_sov_vars[club] {
-            return Some(cached.clone());
-        }
-        let mut base_den_scaled = 0i64;
-        let mut num_expr = MipExpr::constant(0);
-        let mut open_games_c = Vec::new();
-        for &g in &self.idx.team_games[club] {
-            if self.col_of_game[g].is_some() {
-                open_games_c.push(g);
-            } else {
-                let won = (self.idx.home[g] == club && self.base.result[g] == Outcome::HomeWin)
-                    || (self.idx.away[g] == club && self.base.result[g] == Outcome::AwayWin);
-                if won {
-                    let opp = self.idx.opponent(g, club);
-                    num_expr.add_scaled(&self.pts_exprs[opp], 1);
-                    base_den_scaled +=
-                        (2 * i64::from(self.idx.scheduled_games_count[opp])) / self.opp_den_gcd;
-                }
-            }
-        }
-        if base_den_scaled <= 0 {
-            return None;
-        }
-
-        let mut open_terms = Vec::with_capacity(open_games_c.len());
-        for g in open_games_c {
-            let opp = self.idx.opponent(g, club);
-            let gk = self.col_of_game[g].unwrap();
-            let wb = if self.idx.home[g] == club {
-                self.wh_cols[gk]
-            } else if let Some(cached_wa) = self.mccormick_cache.get(&(self.wha_cols[gk], -1)) {
-                cached_wa.terms[0].0
-            } else {
-                let wa = self.model.add_binary_var();
-                let mut s = MipExpr::var(wa, 1);
-                s.add_term(self.wha_cols[gk], 1);
-                self.model.add_eq(&s, 1);
-                self.mccormick_cache
-                    .insert((self.wha_cols[gk], -1), MipExpr::var(wa, 1));
-                wa
-            };
-            let opp_expr = self.pts_exprs[opp].clone();
-            let z_opp = self.cached_mccormick(wb, opp as i32, &opp_expr);
-            num_expr.add_scaled(&z_opp, 1);
-            let d_opp = (2 * i64::from(self.idx.scheduled_games_count[opp])) / self.opp_den_gcd;
-            open_terms.push((wb, d_opp));
-        }
-
-        let (lo, hi) = num_expr.bounds(&self.model.col_int_bounds);
-        let v_col = self.model.add_int_var(lo, hi);
-        let mut eq = num_expr;
-        eq.add_term(v_col, -1);
-        self.model.add_eq(&eq, 0);
-
-        let entry = (v_col, base_den_scaled, open_terms);
-        self.exact_sov_vars[club] = Some(entry.clone());
-        Some(entry)
-    }
-
-    fn exact_sov_diff(&mut self, a: usize, b: usize) -> Option<MipExpr> {
-        let (v_a, base_da, open_a) = self.get_or_build_exact_sov(a)?;
-        let (v_b, base_db, open_b) = self.get_or_build_exact_sov(b)?;
-        let mut diff = MipExpr::constant(0);
-        diff.add_term(v_a, base_db);
-        let expr_va = MipExpr::var(v_a, 1);
-        for (wb_b, d_opp) in open_b {
-            let p = self.cached_mccormick(wb_b, 20_000 + v_a, &expr_va);
-            diff.add_scaled(&p, d_opp);
-        }
-        diff.add_term(v_b, -base_da);
-        let expr_vb = MipExpr::var(v_b, 1);
-        for (wb_a, d_opp) in open_a {
-            let p = self.cached_mccormick(wb_a, 20_000 + v_b, &expr_vb);
-            diff.add_scaled(&p, -d_opp);
-        }
-        Some(diff)
-    }
-
-    fn push_exact_sov_survivor_negations(
-        &mut self,
-        clubs: ClubSet,
-        survivors: ClubSet,
-        has_unknowable: bool,
-        neg_clause: &mut Vec<(i32, bool)>,
-    ) -> bool {
-        let rep = if survivors.contains(self.team) {
-            self.team
-        } else {
-            let Some(r) = survivors.first() else {
-                return false;
-            };
-            r
-        };
-        for c in clubs.iter() {
-            if self.get_or_build_exact_sov(c).is_none() {
-                return false;
-            }
-        }
-        let team_must_survive = !has_unknowable
-            && self.want_make
-            && (self.target == ClinchTarget::TopSeed || self.target == ClinchTarget::Division)
-            && rep == self.team;
-        // Gate with `sov_gate_col` so Cut #0 (`sov_gate_col == 1`) dual presolve fixes all one-sided
-        // implication binaries to `0` and strips the entire McCormick subgraph in 0.1ms (~15ms solve!).
-        neg_clause.push((self.sov_gate_col, true));
-        for c in clubs.iter() {
-            if c == rep {
-                continue;
-            }
-            let diff = self.exact_sov_diff(rep, c).unwrap();
-            if survivors.contains(c) {
-                if !team_must_survive {
-                    let lt0 = self.imply_ge_col(&diff.negated(), 1);
-                    neg_clause.push((lt0, true));
-                }
-                let gt0 = self.imply_ge_col(&diff, 1);
-                neg_clause.push((gt0, true));
-            } else {
-                let le0 = self.imply_ge_col(&diff.negated(), 0);
-                neg_clause.push((le0, true));
-            }
-        }
-        true
-    }
-
     fn push_ratio_survivor_negations(
         &mut self,
         exprs: &[(usize, MipExpr, i64)],
@@ -3706,175 +2236,6 @@ impl<'a> QuestionModel<'a> {
         // zero here the comparison was left out of the premises and the row excluded real counterexamples (Codex,
         // review of phase 1 step 2; the season `winless-club-at-strength-of-victory`).
         (total, den.max(1))
-    }
-
-    fn try_post_local_sov_dominance(&mut self, w: usize, vals: &[i32]) {
-        if !self.optional_rows || self.reduced || !self.want_make {
-            return;
-        }
-        if self.target != ClinchTarget::Playoffs && self.target != ClinchTarget::TopSeed {
-            return;
-        }
-        let own_div = self.idx.div_of[self.team];
-        let div_w = self.idx.div_of[w];
-        if div_w == own_div || self.can_ever_beat(self.team, w) {
-            return;
-        }
-
-        let g_t = i64::from(self.idx.scheduled_games_count[self.team]);
-        let t_num = self.scratch.pct_num(self.team);
-        let g_w = i64::from(self.idx.scheduled_games_count[w]);
-        if self.scratch.pct_num(w) * g_t != t_num * g_w {
-            return;
-        }
-        for &r in &self.rivals {
-            if self.idx.div_of[r] == div_w && r != w {
-                let g_r = i64::from(self.idx.scheduled_games_count[r]);
-                if self.scratch.pct_num(r) * g_t == t_num * g_r {
-                    return;
-                }
-            }
-        }
-
-        let common = ClubSet(self.idx.scheduled_opp_mask[self.team] & self.idx.scheduled_opp_mask[w]);
-        let (_, cmd_t) = self.common_expr(self.team, common);
-        let (_, cmd_w) = self.common_expr(w, common);
-        let mut multi_common_masks: Vec<u64> = Vec::new();
-        if cmd_t >= 8 && cmd_w >= 8 {
-            if self.target != ClinchTarget::TopSeed || !self.already_swept_by(w, self.team) {
-                return;
-            }
-            let conf = self.idx.conf_of[self.team];
-            let other_divs: Vec<usize> = self.idx.divs_of_conf[conf]
-                .iter()
-                .copied()
-                .filter(|&d| d != own_div && d != div_w)
-                .collect();
-            let in_other: Vec<Vec<usize>> = other_divs
-                .iter()
-                .map(|&d| {
-                    self.rivals
-                        .iter()
-                        .copied()
-                        .filter(|&c| self.idx.div_of[c] == d)
-                        .collect()
-                })
-                .collect();
-            for grp in &in_other {
-                for &z in grp {
-                    let cm3 = common.0 & self.idx.scheduled_opp_mask[z];
-                    if [self.team, w, z]
-                        .into_iter()
-                        .all(|c| self.common_expr(c, ClubSet(cm3)).1 >= 8)
-                        && !multi_common_masks.contains(&cm3)
-                    {
-                        multi_common_masks.push(cm3);
-                    }
-                }
-            }
-            if in_other.len() == 2 {
-                for &z1 in &in_other[0] {
-                    for &z2 in &in_other[1] {
-                        let cm4 = common.0
-                            & self.idx.scheduled_opp_mask[z1]
-                            & self.idx.scheduled_opp_mask[z2];
-                        if [self.team, w, z1, z2]
-                            .into_iter()
-                            .all(|c| self.common_expr(c, ClubSet(cm4)).1 >= 8)
-                            && !multi_common_masks.contains(&cm4)
-                        {
-                            multi_common_masks.push(cm4);
-                        }
-                    }
-                }
-            }
-        }
-
-        let t_cden = 2 * i64::from(self.idx.scheduled_conf_games_count[self.team]);
-        let w_cden = 2 * i64::from(self.idx.scheduled_conf_games_count[w]);
-        if t_cden == 0 || w_cden == 0 {
-            return;
-        }
-        let t_cnum = 2 * i64::from(self.scratch.cw[self.team]) + i64::from(self.scratch.ct[self.team]);
-        let w_cnum = 2 * i64::from(self.scratch.cw[w]) + i64::from(self.scratch.ct[w]);
-        if w_cnum * t_cden < t_cnum * w_cden {
-            return;
-        }
-
-        let (sov_t_e, sov_t_d) = self.sov_expr_for_scratch(self.team);
-        let (sov_w_e, sov_w_d) = self.sov_expr_for_scratch(w);
-        if sov_t_d <= 0 || sov_w_d <= 0 {
-            return;
-        }
-        // Check `SOV(w) > SOV(team)` in `self.scratch`
-        let mut t_snum = 0i64;
-        for o in ClubSet(self.scratch.beaten_mask[self.team]).iter() {
-            t_snum += i64::from(self.scratch.h2h_w[self.team * MAX_TEAMS + o]) * self.scratch.pct_num(o);
-        }
-        let mut w_snum = 0i64;
-        for o in ClubSet(self.scratch.beaten_mask[w]).iter() {
-            w_snum += i64::from(self.scratch.h2h_w[w * MAX_TEAMS + o]) * self.scratch.pct_num(o);
-        }
-        if w_snum * sov_t_d <= t_snum * sov_w_d {
-            return;
-        }
-
-        let mut cl: Vec<(i32, bool)> = Vec::new();
-        cl.push((self.eq0_cols[w].unwrap(), false));
-        for &r in &self.rivals {
-            if self.idx.div_of[r] == div_w && r != w {
-                cl.push((self.eq0_cols[r].unwrap(), true));
-            }
-        }
-
-        let cdiff_t_gt_w = MipExpr::cross_diff(&self.conf_exprs[self.team], w_cden, &self.conf_exprs[w], t_cden);
-        cl.push((self.imply_ge_col(&cdiff_t_gt_w, 1), true));
-
-        for c in [self.team, w] {
-            for &g in &self.idx.team_games[c] {
-                if let Some(k) = self.col_of_game[g] {
-                    let v = vals[k];
-                    if self.idx.home[g] == c {
-                        cl.push((self.wh_cols[k], v != 2));
-                    } else {
-                        cl.push((self.wha_cols[k], v == 0));
-                    }
-                }
-            }
-        }
-
-        for cm_mask in multi_common_masks {
-            let (ct_e, ct_d) = self.common_expr(self.team, ClubSet(cm_mask));
-            let (cw_e, cw_d) = self.common_expr(w, ClubSet(cm_mask));
-            // Verify `common(w) >= common(team)` in `self.scratch`
-            let mut t_cm = 0i64;
-            let mut w_cm = 0i64;
-            for &g in &self.idx.team_games[self.team] {
-                if (cm_mask & (1u64 << self.idx.opponent(g, self.team))) != 0 {
-                    let hp = i64::from(self.scratch.result[g].home_points());
-                    t_cm += if self.idx.home[g] == self.team { hp } else { 2 - hp };
-                }
-            }
-            for &g in &self.idx.team_games[w] {
-                if (cm_mask & (1u64 << self.idx.opponent(g, w))) != 0 {
-                    let hp = i64::from(self.scratch.result[g].home_points());
-                    w_cm += if self.idx.home[g] == w { hp } else { 2 - hp };
-                }
-            }
-            if w_cm * ct_d < t_cm * cw_d {
-                return;
-            }
-            let cmdiff_t_gt_w = MipExpr::cross_diff(&ct_e, cw_d, &cw_e, ct_d);
-            cl.push((self.imply_ge_col(&cmdiff_t_gt_w, 1), true));
-        }
-
-        let sov_t_ge_w = MipExpr::cross_diff(&sov_t_e, sov_w_d, &sov_w_e, sov_t_d);
-        cl.push((self.imply_ge_col(&sov_t_ge_w, 0), true));
-
-        if self.target == ClinchTarget::Playoffs {
-            cl.push((self.cnt_cols[w].unwrap(), true));
-        }
-        self.model.add_clause(&cl);
     }
 
     fn sos_expr(&self, club: usize) -> (MipExpr, i64) {

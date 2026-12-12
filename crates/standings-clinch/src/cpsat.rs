@@ -580,7 +580,6 @@ impl Helper {
         remote: &mut Remote,
         rows: &[Row],
         bounds: &[(i64, i64)],
-        preferred: &[(i32, bool)],
         limits: SolveLimits,
         presolve: bool,
         out: &mut Vec<i64>,
@@ -645,12 +644,7 @@ impl Helper {
             let _ = writeln!(msg, "B {id}{changed}");
         }
         let limit = |l: Option<f64>| l.map_or("-".to_string(), |v| format!("{v:e}"));
-        let _ = write!(msg, "S {id} {} {} {}", u8::from(presolve), limit(limits.effort), limit(limits.seconds));
-        for &(col, low) in preferred {
-            let (lo, hi) = bounds[col as usize];
-            let _ = write!(msg, " {col} {}", if low { lo } else { hi });
-        }
-        msg.push('\n');
+        let _ = writeln!(msg, "S {id} {} {} {}", u8::from(presolve), limit(limits.effort), limit(limits.seconds));
 
         let stopped = || Failure::Lost("the CP-SAT helper stopped".to_string());
         self.asked = true;
@@ -769,7 +763,6 @@ pub(crate) fn solve(
     remote: &mut Remote,
     rows: &[Row],
     bounds: &[(i64, i64)],
-    preferred: &[(i32, bool)],
     limits: SolveLimits,
     presolve: bool,
     out: &mut Vec<i64>,
@@ -788,7 +781,7 @@ pub(crate) fn solve(
         let mut lost_once = false;
         loop {
             let failure = match ensure(&mut slot, wait.map(|(until, _)| until)) {
-                Ok(helper) => match helper.solve(remote, rows, bounds, preferred, limits, presolve, out, wait) {
+                Ok(helper) => match helper.solve(remote, rows, bounds, limits, presolve, out, wait) {
                     Ok((result, effort)) => return Ok((result, effort + lost)),
                     Err(failure) => failure,
                 },

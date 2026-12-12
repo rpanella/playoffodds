@@ -27,7 +27,6 @@ use crate::implicants::{MASK_ANY, MASK_AWAY, MASK_HOME, MASK_TIE};
 use crate::points_bnb::{exact_combinatorial_search, exact_combinatorial_search_game_only, points_branch_and_bound};
 use crate::status_search::{status_first_search, status_first_search_counted, status_first_search_takes};
 use crate::turns::{breathe, worked};
-use crate::witness::WitnessSearch;
 
 /// Which completions count.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -60,9 +59,9 @@ pub enum Proof {
     Search,
     /// The lean model: the proof rests on no row written to make the solver faster.
     LeanSolver,
-    /// The reduced model (`ModelOptions::reduced`), corrected with exact assignments only: the proof rests on neither
-    /// the rows that model leaves out nor the code that writes correction rows.
-    ReducedSolver,
+    /// A model with the list's rows, corrected with exact assignments only: the proof does not rest on the code that
+    /// writes correction rows.
+    ExactSolver,
     /// A copy of the list's model, made for this way.
     Solver,
 }
@@ -111,8 +110,8 @@ pub struct AskOptions {
     /// A turn that is still running at this time is cut and dropped, as one whose allowance ran out, and the
     /// question is stopped. Without it a stop waits for the turn in progress, which in a late round runs for
     /// minutes. A cut is not an answer, so no answer depends on a clock. The cut is cooperative: the solver and
-    /// the searches look at the time themselves, the witness search runs to its node limit, and nothing limits
-    /// the wait for the helper's reply. It bounds the overrun and is not a hard ceiling.
+    /// the searches look at the time themselves, and the wait for the helper's reply has a limit of its own
+    /// (`cpsat::silent_after`). It bounds the overrun and is not a hard ceiling.
     pub cut_at: Option<Instant>,
     pub second_proof: SecondProof,
     /// The lean model of a second proof is corrected with exact assignments only, by no general row.
@@ -166,11 +165,11 @@ const TURN_EFFORT: f64 = 0.05;
 const NODES_PER_EFFORT: f64 = 100_000.0;
 /// Rounds after which the allowances are beyond any use, and a question that is still open is a fault.
 const MOST_ROUNDS: u32 = 20;
-/// The turns the search, the lean model and the reduced model get in a second proof, before a copy of the list's
-/// model is left to prove the way.
+/// The turns the search, the lean model and the model with exact corrections get in a second proof, before a copy
+/// of the list's model is left to prove the way.
 const SECOND_PROOF_SEARCH_TURNS: u32 = 1;
 const SECOND_PROOF_LEAN_TURNS: u32 = 2;
-const SECOND_PROOF_REDUCED_TURNS: u32 = 2;
+const SECOND_PROOF_EXACT_TURNS: u32 = 2;
 
 /// Whether `wide` allows every result that `way` allows, game by game.
 fn contains(wide: &[u8], way: &[u8]) -> bool {
@@ -211,10 +210,9 @@ impl Stage {
     }
 }
 
-const WITNESS: usize = 0;
-const STATUS: usize = 1;
-const STATUS_PLAIN: usize = 2;
-const EXACT: usize = 3;
+const STATUS: usize = 0;
+const STATUS_PLAIN: usize = 1;
+const EXACT: usize = 2;
 
 /// Answers the questions of one list: one team, one target, clinch or elimination, one week.
 pub struct Asker<'a> {
@@ -235,16 +233,15 @@ pub struct Asker<'a> {
     scratch: SeasonState,
     open_games: Vec<usize>,
     col_of_game: Vec<Option<usize>>,
-    rivals: Vec<usize>,
     model: Option<QuestionModel<'a>>,
     /// The models of second proofs that are kept for the list, each in the place of its prover: those that correct
-    /// with exact assignments (the reduced model; the lean one where it is asked to). A model is built when it is
-    /// first needed and does second proofs only.
+    /// with exact assignments (the model with exact corrections; the lean one where it is asked to). A model is
+    /// built when it is first needed and does second proofs only.
     second_models: [Option<QuestionModel<'a>>; 3],
-    /// Whether the search, the lean model and the reduced model deliver in second proofs on this list.
+    /// Whether the search, the lean model and the model with exact corrections deliver in second proofs on this list.
     second_stages: [Stage; 3],
     options: AskOptions,
-    stages: [Stage; 4],
+    stages: [Stage; 3],
     /// The questions that came to turns: one bit each, set when the search answered, newest lowest.
     turn_answers: u16,
     turn_questions: u32,
@@ -297,11 +294,6 @@ impl<'a> Asker<'a> {
                 }
             })
             .collect();
-        let (conf, own_div) = (idx.conf_of[team], idx.div_of[team]);
-        let rivals = idx.conf_teams[conf]
-            .iter()
-            .filter(|&i| i != team && (target != ClinchTarget::Division || idx.div_of[i] == own_div))
-            .collect();
         Self {
             idx,
             rules,
@@ -315,12 +307,11 @@ impl<'a> Asker<'a> {
             base,
             open_games,
             col_of_game,
-            rivals,
             model: None,
             second_models: [None, None, None],
             second_stages: [Stage::default(); 3],
             options,
-            stages: [Stage::default(); 4],
+            stages: [Stage::default(); 3],
             turn_answers: 0,
             turn_questions: 0,
             stats: AskStats::default(),
@@ -455,15 +446,15 @@ impl<'a> Asker<'a> {
     ///
     /// 1. the search, for one turn: its proof shares nothing with the solver's model;
     /// 2. a lean model, for two turns: only the rows that count clubs by their records;
-    /// 3. a reduced model (`ModelOptions::reduced`), for two turns, corrected with exact assignments only, so that
-    ///    the proof does not rest on the code that writes correction rows;
+    /// 3. a model with the list's rows, for two turns, corrected with exact assignments only, so that the proof
+    ///    does not rest on the code that writes correction rows;
     /// 4. a copy of the list's model, until it answers.
     ///
     /// The lean model proves what counting proves. A way whose proof needs the tiebreak rows does not finish on it:
     /// a mid-season way that the list's model proved in 0.4 s was open after 135 s of search and lean model, which
     /// is why the later provers exist and the earlier ones are kept short. One of the first three that has settled
     /// neither of its last two ways on a list sits out, and is tried again every eighth time (on top-seed lists
-    /// the search, the lean and the reduced model together spent about ten seconds a way without settling one).
+    /// the search, the lean model and the third model together spent about ten seconds a way without settling one).
     ///
     /// No model of a second proof has a correction of the list's own model. A model that corrects with exact
     /// assignments is kept for the list's later second proofs: all it carries from one way to the next is that
@@ -538,12 +529,12 @@ impl<'a> Asker<'a> {
             return Err(Stop::Fault(format!("no second proof in {MOST_ROUNDS} rounds ({})", self.describe(&asked))));
         }
 
-        let lean = ModelOptions { exact_sov: false, lean: true, reduced: false, exact_corrections: self.options.exact_second_proof };
-        let reduced = ModelOptions { exact_sov: false, lean: false, reduced: true, exact_corrections: true };
+        let lean = ModelOptions { lean: true, exact_corrections: self.options.exact_second_proof };
+        let exact = ModelOptions { lean: false, exact_corrections: true };
         let provers = [
             (lean, SECOND_PROOF_LEAN_TURNS, Proof::LeanSolver),
-            (reduced, SECOND_PROOF_REDUCED_TURNS, Proof::ReducedSolver),
-            (ModelOptions::of_list(self.want_make), MOST_ROUNDS, Proof::Solver),
+            (exact, SECOND_PROOF_EXACT_TURNS, Proof::ExactSolver),
+            (ModelOptions::of_list(), MOST_ROUNDS, Proof::Solver),
         ];
         for (slot, (options, turns, proof)) in provers.into_iter().enumerate() {
             let (turns, sits_out) = match only {
@@ -775,27 +766,6 @@ impl<'a> Asker<'a> {
             return self.possible(way, results, Method::Search, "the points bound").map(Some);
         }
 
-        // A search for a counterexample only.
-        if self.stages[WITNESS].on(2) {
-            let found = WitnessSearch {
-                idx,
-                rules,
-                base: &self.base,
-                scratch: &mut self.scratch,
-                team,
-                target,
-                want_make,
-                rivals: &self.rivals,
-                open_games: &self.open_games,
-                week_games: &self.week_games,
-            }
-            .find(way);
-            self.stages[WITNESS].record(found.is_some());
-            if let Some(results) = found {
-                return self.possible(way, results, Method::Search, "the witness search").map(Some);
-            }
-        }
-
         // The two exact searches.
         for (stage, conditional, nodes) in [(STATUS, true, STATUS_NODES), (STATUS_PLAIN, false, STATUS_PLAIN_NODES)] {
             if !self.stages[stage].on(2) {
@@ -923,8 +893,7 @@ impl<'a> Asker<'a> {
         }
     }
 
-    /// The list's model, built when the solver is first needed. Elimination questions use the one with exact
-    /// strength-of-victory rows.
+    /// The list's model, built when the solver is first needed.
     fn build_model(&mut self) {
         if self.model.is_none() && !self.open_games.is_empty() {
             let week_col: Vec<Option<usize>> = self.week_games.iter().map(|&g| self.col_of_game[g]).collect();
@@ -939,7 +908,7 @@ impl<'a> Asker<'a> {
                 self.col_of_game.clone(),
                 self.week_games.clone(),
                 week_col,
-                ModelOptions::of_list(self.want_make),
+                ModelOptions::of_list(),
             );
         }
     }

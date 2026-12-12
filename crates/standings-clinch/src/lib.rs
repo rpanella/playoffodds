@@ -13,7 +13,6 @@ pub mod reprove;
 pub mod scenarios;
 pub mod status_search;
 pub mod turns;
-mod witness;
 
 pub use digest::input_digest;
 pub use earlier::{EarlierReport, EarlierScenarios, earlier_ways};

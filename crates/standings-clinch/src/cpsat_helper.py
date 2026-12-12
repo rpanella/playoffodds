@@ -5,8 +5,8 @@ writes is `ok <version>`, or `bad <reason>` and it stops. After that it reads re
 
   A <model> <bytes>\\n<text>         add to the model: `variables{..}` and `constraints{..}` in protobuf text format
   B <model> <col> <lo> <hi> ...     replace the domains of columns
-  S <model> <presolve 0|1> <deterministic time|-> <seconds|-> <col> <value> ...
-                                    solve; the pairs are hints. Answer: `<status> <deterministic time> <n> <values>`
+  S <model> <presolve 0|1> <deterministic time|-> <seconds|->
+                                    solve. Answer: `<status> <deterministic time> <n> <values>`
                                     with status 0 (limit reached), 2 or 4 (a solution follows) or 3 (infeasible)
   D <model>                         forget the model
 
@@ -92,10 +92,6 @@ def main():
                     params.max_deterministic_time = float(f[3])
                 if f[4] != b"-":
                     params.max_time_in_seconds = float(f[4])
-                m.clear_solution_hint()
-                if len(f) > 5:
-                    m.solution_hint.vars.extend(map(int, f[5::2]))
-                    m.solution_hint.values.extend(map(int, f[6::2]))
                 solver = cmh.SolveWrapper()
                 solver.set_parameters(params)
                 response = solver.solve(m)

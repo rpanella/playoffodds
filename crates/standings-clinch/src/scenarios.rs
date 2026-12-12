@@ -3123,7 +3123,7 @@ fn prove_to_keep(
             record_known_unsat(search_proven, way);
             Ok(false)
         }
-        Proof::LeanSolver | Proof::ReducedSolver | Proof::Solver => Ok(true),
+        Proof::LeanSolver | Proof::ExactSolver | Proof::Solver => Ok(true),
     }
 }
 

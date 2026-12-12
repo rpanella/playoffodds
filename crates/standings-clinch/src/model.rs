@@ -161,9 +161,6 @@ pub struct IntModel {
     /// The number of rows each column appears in.
     pub col_in_rows: Vec<u32>,
     rows: Vec<Row>,
-    /// Columns with a preferred end of their bounds (`true`: the low end), given to the solver as a hint for its
-    /// first solution. It steers which solution is found, never whether one exists.
-    preferred: Vec<(i32, bool)>,
     /// A row that no assignment satisfies, or a column whose domain is empty.
     infeasible: bool,
     /// Scratch for a solve: each column's bounds for that solve.
@@ -188,7 +185,6 @@ impl IntModel {
             temp_bounds: Vec::with_capacity(256),
             col_in_rows: Vec::with_capacity(256),
             rows: Vec::with_capacity(256),
-            preferred: Vec::new(),
             infeasible: false,
             effective: Vec::new(),
             remote: cpsat::Remote::default(),
@@ -239,12 +235,6 @@ impl IntModel {
     pub fn solve_bounds(&self, col: i32) -> (i64, i64) {
         let ((dl, du), (tl, tu)) = (self.col_int_bounds[col as usize], self.temp_bounds[col as usize]);
         (dl.max(tl), du.min(tu))
-    }
-
-    /// Asks the solver to look first where `expr` is small (`minimize`) or large.
-    pub fn set_objective(&mut self, expr: &MipExpr, minimize: bool) {
-        self.preferred.clear();
-        self.preferred.extend(expr.terms.iter().map(|&(col, coeff)| (col, (coeff > 0) == minimize)));
     }
 
     fn add_row(&mut self, lo: Option<i64>, hi: Option<i64>, expr: &MipExpr) {
@@ -330,33 +320,6 @@ impl IntModel {
         b
     }
 
-    /// The product `bin * expr` as a linear expression: `lo * bin + w`, with a new column `w = bin * (expr - lo)`.
-    pub fn add_mccormick_product(&mut self, bin_col: i32, expr: &MipExpr) -> MipExpr {
-        let (lo, hi) = expr.bounds(&self.col_int_bounds);
-        if lo == hi {
-            return MipExpr::var(bin_col, lo);
-        }
-        let span = narrow(i128::from(hi) - i128::from(lo));
-        let w = self.add_int_var(0, span);
-        // w <= span * bin
-        let mut r1 = MipExpr::var(w, 1);
-        r1.add_term(bin_col, -span);
-        self.add_le(&r1, 0);
-        // w <= expr - lo
-        let mut r2 = MipExpr::var(w, 1);
-        r2.add_scaled(expr, -1);
-        self.add_le(&r2, narrow(-i128::from(lo)));
-        // w >= (expr - lo) - span * (1 - bin)
-        let mut r3 = MipExpr::var(w, 1);
-        r3.add_scaled(expr, -1);
-        r3.add_term(bin_col, -span);
-        self.add_ge(&r3, narrow(-i128::from(hi)));
-
-        let mut out = MipExpr::var(w, 1);
-        out.add_term(bin_col, lo);
-        out
-    }
-
     /// A clause over literals `(col, positive)`: at least one of them holds.
     pub fn add_clause(&mut self, lits: &[(i32, bool)]) {
         let mut expr = MipExpr::constant(0);
@@ -390,7 +353,7 @@ impl IntModel {
             }
             self.effective.push((lo, hi));
         }
-        match cpsat::solve(&mut self.remote, &self.rows, &self.effective, &self.preferred, limits, presolve, out) {
+        match cpsat::solve(&mut self.remote, &self.rows, &self.effective, limits, presolve, out) {
             Ok((result, effort)) => {
                 self.effort_used += effort;
                 result

@@ -209,7 +209,7 @@ impl<'a> List<'a> {
         if opts.wrong_row {
             askers.iter_mut().for_each(Asker::add_wrong_row_for_test);
         }
-        let mut one_prover = [Proof::Search, Proof::LeanSolver, Proof::ReducedSolver, Proof::Solver].map(|proof| {
+        let mut one_prover = [Proof::Search, Proof::LeanSolver, Proof::ExactSolver, Proof::Solver].map(|proof| {
             let options = AskOptions { second_proof: SecondProof::Only(proof), ..AskOptions::default() };
             Asker::new(&s.idx, &s.baseline, s.rules, self.team, self.target, self.want_make, self.mode, &s.week, options)
         });
@@ -249,8 +249,8 @@ impl<'a> List<'a> {
             // The second proof, as if the solver had called this way impossible: it proves the way when that is
             // right, and comes back with a counterexample when it is not. Six times: as the engine runs it, by
             // its models without the search, and by each of the four provers alone (on a small season the search
-            // would otherwise leave the models next to nothing, and the lean model the two after it). The reduced
-            // model is kept from one way of the list to the next, which this checks too.
+            // would otherwise leave the models next to nothing, and the lean model the two after it). The model
+            // with exact corrections is kept from one way of the list to the next, which this checks too.
             if sample % 4 == 0 {
                 for which in 0..6 {
                     let (asker, name) = match which {
@@ -258,12 +258,12 @@ impl<'a> List<'a> {
                         1 => (&mut askers[2], "second proof by the solver"),
                         2 => (&mut one_prover[0], "second proof by the search alone"),
                         3 => (&mut one_prover[1], "second proof by the lean model alone"),
-                        4 => (&mut one_prover[2], "second proof by the reduced model alone"),
+                        4 => (&mut one_prover[2], "second proof by the model with exact corrections alone"),
                         _ => (&mut one_prover[3], "second proof by a copy of the list's model alone"),
                     };
                     report.second_proofs += 1;
                     // A forced prover is the one that proves, unless the way never reaches a prover.
-                    let forced = (which >= 2).then(|| [Proof::Search, Proof::LeanSolver, Proof::ReducedSolver, Proof::Solver][which - 2]);
+                    let forced = (which >= 2).then(|| [Proof::Search, Proof::LeanSolver, Proof::ExactSolver, Proof::Solver][which - 2]);
                     let no_prover = asker.second_proof_needs_no_prover(&way);
                     if no_prover {
                         report.without_prover += 1;

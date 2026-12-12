@@ -118,6 +118,10 @@ fn the_checker_passes_a_true_way() {
 ///   the rules skip that step.
 /// - The two ties `with-a-club-without-a-conference-game` (Codex's seasons): the same for the conference-record step.
 ///   Since then a season whose schedule lacks what every NFL schedule has gets the lean model.
+/// - `wildcard-tie-of-a-winless-club-after-a-loss`: a club that has beaten nobody, with one game left, ends level
+///   with a club of another division only if it loses, and then takes the last wild card on its conference record.
+///   The rows of the wild-card race are written for every rival the team can end level with; before the
+///   strength-of-victory rows went, a winless team's rivals were looked at for its win only.
 #[test]
 fn the_row_test_is_clean_on_the_small_seasons() {
     let seasons = [
@@ -132,6 +136,7 @@ fn the_row_test_is_clean_on_the_small_seasons() {
         ("division-tie-with-a-club-outside-the-head-to-head", "W3"),
         ("top-seed-tie-with-a-club-without-a-conference-game", "T"),
         ("wildcard-tie-with-a-club-without-a-conference-game", "T"),
+        ("wildcard-tie-of-a-winless-club-after-a-loss", "T"),
     ];
     assert_eq!(seasons.map(|(name, _)| name.to_string()).to_vec(), {
         let mut stored = data_names("seasons", ".input.json");

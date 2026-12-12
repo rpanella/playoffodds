@@ -59,13 +59,12 @@ impl RowReport {
     }
 }
 
-/// The models the engine asks a list's questions of (without and with exact strength-of-victory rows), and the lean
-/// and the reduced model of a second proof.
-const MODELS: [(ModelOptions, &str); 4] = [
-    (ModelOptions { exact_sov: false, lean: false, reduced: false, exact_corrections: false }, "linear"),
-    (ModelOptions { exact_sov: true, lean: false, reduced: false, exact_corrections: false }, "full"),
-    (ModelOptions { exact_sov: false, lean: true, reduced: false, exact_corrections: false }, "lean"),
-    (ModelOptions { exact_sov: false, lean: false, reduced: true, exact_corrections: true }, "reduced"),
+/// The model the engine asks a list's questions of, and the two other models of a second proof: the lean one, and
+/// the one with the list's rows that is corrected with exact assignments only.
+const MODELS: [(ModelOptions, &str); 3] = [
+    (ModelOptions { lean: false, exact_corrections: false }, "list"),
+    (ModelOptions { lean: true, exact_corrections: false }, "lean"),
+    (ModelOptions { lean: false, exact_corrections: true }, "exact"),
 ];
 /// An allowance no question of the test comes near: a turn then ends with an answer.
 const NO_LIMIT: f64 = 1.0e12;
