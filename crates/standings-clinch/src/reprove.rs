@@ -1,5 +1,5 @@
 //! Independent first-principles combinatorial reproof of solver-settled claims (`D73`, `D78`).
-//! Never calls the solver or `pumpkin-core`, verifying claims strictly via
+//! Never calls the solver, verifying claims strictly via
 //! `exact_combinatorial_search` (`points_branch_and_bound` + `verify_completion`).
 
 use std::time::{Duration, Instant};

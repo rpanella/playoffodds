@@ -8,16 +8,6 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use pumpkin_conflict_resolvers::resolvers::ResolutionResolver;
-use pumpkin_constraints::less_than_or_equals;
-use pumpkin_core::constraints::Constraint;
-use pumpkin_core::predicates::Predicate;
-use pumpkin_core::results::{
-    ProblemSolution, SatisfactionResult, SatisfactionResultUnderAssumptions,
-};
-use pumpkin_core::termination::Indefinite;
-use pumpkin_core::variables::{DomainId, Literal, TransformableVariable};
-use pumpkin_core::{Solver, predicate};
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
@@ -32,6 +22,7 @@ use crate::digest::input_digest;
 use crate::earlier::{EarlierReport, EarlierScenarios, earlier_ways, results_to_mask};
 use crate::fullset::{PAIRS_IN_A_RUN, check_proof_records, check_written, inside_union};
 use crate::cpsat::solver_available;
+use crate::map::{self, Map};
 use crate::implicants::{
     Cube, MASK_ANY, MASK_AWAY, MASK_HOME, MASK_TIE, absorb, allowed_count, covers, games_set, meets, prime_implicants,
 };
@@ -809,6 +800,14 @@ pub fn compute_scenarios(
     let rules = select_rules(&input.league, input.season).map_err(InputError)?;
     let (idx, baseline) = prepare_season(input, Some(rules.conferences))?;
     let (week, week_games, carried) = select_this_week(&idx, &baseline)?;
+    // A list keeps the results of its week in a map of at most this many games.
+    if week_games.len() > map::MOST_GAMES {
+        return Err(InputError(format!(
+            "the week has {} games still to play; the lists take a week of at most {}",
+            week_games.len(),
+            map::MOST_GAMES
+        )));
+    }
 
     let mut targets = vec![ClinchTarget::Playoffs, ClinchTarget::Division];
     if rules.byes > 0 {
@@ -1260,23 +1259,10 @@ fn solve_scenario_list(
     // What stopped this list, if the engine contradicted itself on it. Such a list is not written.
     let mut fault: Option<String> = None;
 
-    let mut map_solver = Solver::default();
-    let m_vars: Vec<DomainId> = (0..w)
-        .map(|_| map_solver.new_bounded_integer(0, 2))
-        .collect();
-    let mut map_resolver = ResolutionResolver::default();
-    let mut map_exhausted = false;
-
-    let mut dev_lits: Vec<Literal> = Vec::new();
-    for v in 0..w {
-        if weights[v] > 0 {
-            let fav = fav_pts[v];
-            let mv = m_vars[v];
-            let tag = map_solver.new_constraint_tag();
-            let dev = map_solver.new_literal_for_predicate(predicate![mv != fav], tag);
-            dev_lits.push(dev);
-        }
-    }
+    // The results of the week that nothing the list knows of covers yet (`map`). Its bottom-up order starts from
+    // the result of each game that is favourable to the claim, over the games that count for the order.
+    let favourable: Vec<Option<u8>> = (0..w).map(|v| (weights[v] > 0).then(|| pts_to_mask(fav_pts[v]))).collect();
+    let mut map = Map::new(&favourable, list_deadline);
 
     let mut kept_cubes: Vec<Cube> = Vec::new();
     // The ways that a search proved: those the list was handed as such, from an earlier run and from the stronger
@@ -1295,7 +1281,7 @@ fn solve_scenario_list(
 
     // Seed carried ways from `earlier_scenarios` (`D86`) without re-searching them!
     for c in earlier_carried {
-        block_cube_in_map(&mut map_solver, &m_vars, &mut map_exhausted, c);
+        map.block(c);
         known_unsat_cubes.push(c.clone());
         kept_cubes.push(c.clone());
     }
@@ -1304,7 +1290,7 @@ fn solve_scenario_list(
     // Once the list is stopped, the borrowed ways that are left stay as they were borrowed.
     let mut stopped_in_borrowed = false;
     for inh in inherited_kept {
-        if map_exhausted {
+        if map.exhausted() {
             break;
         }
         // A borrowed way is looked at before anything is done with it, whether it is then widened or kept as it is:
@@ -1370,7 +1356,7 @@ fn solve_scenario_list(
                 }
             }
         };
-        block_cube_in_map(&mut map_solver, &m_vars, &mut map_exhausted, &widened);
+        map.block(&widened);
         known_unsat_cubes.push(widened.clone());
         if by_search && !kept_by_search.iter().any(|proven| covers(proven, &widened)) {
             kept_by_search.push(widened.clone());
@@ -1378,9 +1364,6 @@ fn solve_scenario_list(
         kept_cubes.push(widened);
     }
 
-    let max_dev = dev_lits.len();
-    let mut cur_dev_bound: usize = 0;
-    let mut bound_lit_cache: Vec<Option<Literal>> = vec![None; max_dev + 1];
     let mut scratch_generalize = SeasonState::new(idx);
     let mut scratch_adapt = SeasonState::new(idx);
 
@@ -1643,6 +1626,10 @@ fn solve_scenario_list(
                 break 'topdown;
             };
 
+            // Where nothing is open any more, the list is done, whatever the time is.
+            if map.exhausted() {
+                break 'topdown;
+            }
             if let Some(dl) = list_deadline
                 && Instant::now() >= dl
             {
@@ -1669,43 +1656,15 @@ fn solve_scenario_list(
                     break 'examine;
                 }
 
-                // A combination of results inside the way that is still open on the map.
-                let probe_pt: Cube;
-                {
-                    if map_exhausted {
-                        break 'examine;
+                // A combination of results inside the way that is still open on the map. Where there is none, the
+                // way is done with, unless the list was stopped while the map looked.
+                let Some(probe_pt) = map.open_inside(&cube) else {
+                    if map.stopped() {
+                        complete = false;
+                        break 'topdown;
                     }
-                    let mut cube_assumps: Vec<Predicate> = Vec::with_capacity(w);
-                    for (v, &mask) in cube.iter().enumerate() {
-                        if mask != MASK_ANY {
-                            cube_assumps.push(mask_to_predicate(m_vars[v], mask));
-                        }
-                    }
-                    let mut map_brancher = map_solver.default_brancher();
-                    match map_solver.satisfy_under_assumptions(
-                        &mut map_brancher,
-                        &mut Indefinite,
-                        &mut map_resolver,
-                        &cube_assumps,
-                    ) {
-                        SatisfactionResultUnderAssumptions::Satisfiable(sat) => {
-                            let sol = sat.solution();
-                            probe_pt = m_vars.iter().map(|&mv| pts_to_mask(sol.get_integer_value(mv))).collect();
-                        }
-                        SatisfactionResultUnderAssumptions::UnsatisfiableUnderAssumptions(_) => {
-                            break 'examine;
-                        }
-                        SatisfactionResultUnderAssumptions::Unsatisfiable(_) => {
-                            map_exhausted = true;
-                            break 'examine;
-                        }
-                        SatisfactionResultUnderAssumptions::Unknown(_) => {
-                            fault = Some(no_answer_from_the_map(&asker, &cube));
-                            complete = false;
-                            break 'topdown;
-                        }
-                    }
-                }
+                    break 'examine;
+                };
 
                 if let NarrowState::Meet(r_idx) = narrow_st {
                     let reg_ref = &learned_regions[r_idx];
@@ -1746,7 +1705,7 @@ fn solve_scenario_list(
                             complete = false;
                             break 'topdown;
                         }
-                        block_cube_in_map(&mut map_solver, &m_vars, &mut map_exhausted, &wide_reg);
+                        map.block(&wide_reg);
                         learn_region(&mut learned_regions, wide_reg);
                         ruled_out_hit = true;
                         break;
@@ -1906,7 +1865,7 @@ fn solve_scenario_list(
                                         complete = false;
                                         break 'topdown;
                                     }
-                                    block_cube_in_map(&mut map_solver, &m_vars, &mut map_exhausted, &reg);
+                                    map.block(&reg);
                                     learn_region(&mut learned_regions, reg);
                                 }
                             }
@@ -1934,7 +1893,7 @@ fn solve_scenario_list(
                                 }
                             }
                             record_known_unsat(&mut known_unsat_cubes, &prime);
-                            block_cube_in_map(&mut map_solver, &m_vars, &mut map_exhausted, &prime);
+                            map.block(&prime);
                             kept_cubes.push(prime);
                             break 'examine;
                         }
@@ -2004,7 +1963,7 @@ fn solve_scenario_list(
                         complete = false;
                         break 'topdown;
                     }
-                    block_cube_in_map(&mut map_solver, &m_vars, &mut map_exhausted, &alive_region);
+                    map.block(&alive_region);
                     learn_region(&mut learned_regions, alive_region);
                     if open_in_cube > 0 && is_new_region {
                         continue 'examine;
@@ -2029,7 +1988,7 @@ fn solve_scenario_list(
                                 complete = false;
                                 break 'topdown;
                             }
-                            block_cube_in_map(&mut map_solver, &m_vars, &mut map_exhausted, &wide_reg);
+                            map.block(&wide_reg);
                             learn_region(&mut learned_regions, wide_reg);
                             break 'examine;
                         }
@@ -2047,7 +2006,7 @@ fn solve_scenario_list(
     }
     if post_non_team_open.len() <= 32 && fault.is_none() {
     'marco: loop {
-        if map_exhausted {
+        if map.exhausted() {
             break 'marco;
         }
         if let Some(dl) = list_deadline
@@ -2057,87 +2016,14 @@ fn solve_scenario_list(
             break 'marco;
         }
 
-        let point_pts: Option<Vec<i32>> = loop {
-            if map_exhausted {
-                break None;
-            }
-            // The map is asked again each time the number of games that may differ goes up, and it has no limit
-            // of its own. So the stop of the list is looked at before each time.
-            if list_deadline.is_some_and(|dl| Instant::now() >= dl) {
-                complete = false;
-                break None;
-            }
-            if cur_dev_bound < max_dev && bound_lit_cache[cur_dev_bound].is_none() {
-                let b_lit = map_solver.new_literal();
-                let tag = map_solver.new_constraint_tag();
-                let views: Vec<_> = dev_lits
-                    .iter()
-                    .map(|l| l.get_integer_variable().scaled(1))
-                    .collect();
-                less_than_or_equals(views, cur_dev_bound as i32, tag)
-                    .implied_by(&mut map_solver, b_lit);
-                if map_solver.is_inconsistent() {
-                    map_exhausted = true;
-                    break None;
-                }
-                bound_lit_cache[cur_dev_bound] = Some(b_lit);
-            }
-
-            let mut map_brancher = map_solver.default_brancher();
-            if cur_dev_bound < max_dev {
-                let b_pred = bound_lit_cache[cur_dev_bound].unwrap().get_true_predicate();
-                match map_solver.satisfy_under_assumptions(
-                    &mut map_brancher,
-                    &mut Indefinite,
-                    &mut map_resolver,
-                    &[b_pred],
-                ) {
-                    SatisfactionResultUnderAssumptions::Satisfiable(sat) => {
-                        let sol = sat.solution();
-                        let pts: Vec<i32> =
-                            m_vars.iter().map(|&mv| sol.get_integer_value(mv)).collect();
-                        break Some(pts);
-                    }
-                    SatisfactionResultUnderAssumptions::UnsatisfiableUnderAssumptions(_) => {
-                        cur_dev_bound += 1;
-                    }
-                    SatisfactionResultUnderAssumptions::Unsatisfiable(_) => {
-                        map_exhausted = true;
-                        break None;
-                    }
-                    SatisfactionResultUnderAssumptions::Unknown(_) => {
-                        fault = Some(no_answer_from_the_map(&asker, &vec![MASK_ANY; w]));
-                        complete = false;
-                        break None;
-                    }
-                }
-            } else {
-                match map_solver.satisfy(&mut map_brancher, &mut Indefinite, &mut map_resolver) {
-                    SatisfactionResult::Satisfiable(sat) => {
-                        let sol = sat.solution();
-                        let pts: Vec<i32> =
-                            m_vars.iter().map(|&mv| sol.get_integer_value(mv)).collect();
-                        break Some(pts);
-                    }
-                    SatisfactionResult::Unsatisfiable(_, _, _) => {
-                        map_exhausted = true;
-                        break None;
-                    }
-                    SatisfactionResult::Unknown(_, _, _) => {
-                        fault = Some(no_answer_from_the_map(&asker, &vec![MASK_ANY; w]));
-                        complete = false;
-                        break None;
-                    }
-                }
-            }
-        };
-
-        let Some(pts) = point_pts else {
+        // The combination of results that is still open on the map and has the fewest games off the result that is
+        // favourable to the claim.
+        let Some(point_cube) = map.open_nearest() else {
+            // The map was not exhausted a moment ago, so the stop of the list cut the request.
+            complete = false;
             break 'marco;
         };
-
         cubes_examined += 1;
-        let point_cube: Cube = pts.iter().map(|&p| pts_to_mask(p)).collect();
 
         // Fast microsecond pure-Rust post-week witness repair before invoking solver!
         if let Some(adapted_witness) = try_adapt_saved_witnesses(
@@ -2186,7 +2072,7 @@ fn solve_scenario_list(
                 complete = false;
                 break 'marco;
             }
-            block_cube_in_map(&mut map_solver, &m_vars, &mut map_exhausted, &alive_region);
+            map.block(&alive_region);
             record_sat_region(&mut learned_regions, alive_region);
             continue 'marco;
         }
@@ -2260,7 +2146,7 @@ fn solve_scenario_list(
                         break 'marco;
                     }
                 }
-                block_cube_in_map(&mut map_solver, &m_vars, &mut map_exhausted, &prime);
+                map.block(&prime);
                 record_known_unsat(&mut known_unsat_cubes, &prime);
                 kept_cubes.push(prime);
             }
@@ -2306,7 +2192,7 @@ fn solve_scenario_list(
                     complete = false;
                     break 'marco;
                 }
-                block_cube_in_map(&mut map_solver, &m_vars, &mut map_exhausted, &alive_region);
+                map.block(&alive_region);
                 record_sat_region(&mut learned_regions, alive_region);
             }
         }
@@ -2519,6 +2405,7 @@ pub fn wording_fits(idx: &SeasonIndex, condition: &GameCondition) -> bool {
     said == results_to_mask(&condition.results)
 }
 
+/// The result of a game as a way has it, from the home side's points.
 #[inline]
 fn pts_to_mask(pts: i32) -> u8 {
     match pts {
@@ -2526,34 +2413,6 @@ fn pts_to_mask(pts: i32) -> u8 {
         0 => MASK_AWAY,
         1 => MASK_TIE,
         _ => unreachable!(),
-    }
-}
-
-fn block_cube_in_map(
-    map_solver: &mut Solver,
-    m_vars: &[DomainId],
-    map_exhausted: &mut bool,
-    cube: &[u8],
-) {
-    if *map_exhausted {
-        return;
-    }
-    let mut clause_preds: Vec<Predicate> = Vec::new();
-    for (v, &mask) in cube.iter().enumerate() {
-        if mask == MASK_ANY {
-            continue;
-        }
-        let pred = mask_to_predicate(m_vars[v], mask);
-        clause_preds.push(!pred);
-    }
-    if clause_preds.is_empty() {
-        *map_exhausted = true;
-        return;
-    }
-    let tag = map_solver.new_constraint_tag();
-    map_solver.add_clause(clause_preds, tag);
-    if map_solver.is_inconsistent() {
-        *map_exhausted = true;
     }
 }
 
@@ -3194,20 +3053,6 @@ fn direct_contenders(
     direct_contenders
 }
 
-/// The map's condition for a game that a way leaves with one or two of its three results (the map counts the home
-/// side's points: 2, 1 or 0).
-fn mask_to_predicate(p_var: DomainId, mask: u8) -> Predicate {
-    match mask & MASK_ANY {
-        1 => predicate![p_var >= 2],
-        2 => predicate![p_var <= 0],
-        4 => predicate![p_var == 1],
-        5 => predicate![p_var >= 1],
-        6 => predicate![p_var <= 1],
-        3 => predicate![p_var != 1],
-        m => panic!("a way's condition allows every result or none: {m}"),
-    }
-}
-
 /// The two sources of a completion that does not come from a question, as a fault names them
 /// (`Asker::replayed`).
 const SAVED_LATER_SEARCH: &str = "the search with the later games of a saved completion";
@@ -3286,13 +3131,6 @@ fn prove_to_keep(
 /// possible. One of the two answers is wrong, and the list cannot tell which.
 fn contradiction(asker: &Asker<'_>, way: &[u8]) -> String {
     format!("a way that counts as impossible holds results the list found possible ({})", asker.describe(way))
-}
-
-/// The fault of a list whose map of the week's results gave no answer. The map is asked without a limit of steps or
-/// time, so it has an answer to every question: which results are still open inside a way, or that none are. A
-/// list that went on without one could leave results unasked and call itself complete.
-fn no_answer_from_the_map(asker: &Asker<'_>, way: &[u8]) -> String {
-    format!("the map of the week's results gave no answer ({})", asker.describe(way))
 }
 
 /// The fault of a list on which a region of results counts as possible and a way that shares a combination of
@@ -5260,5 +5098,64 @@ mod tests {
                 _ => MASK_TIE,
             };
         assert!(asker.replayed(&elsewhere, &results, MOVED_COMPLETION).unwrap_err().starts_with("the move of a saved completion"));
+    }
+
+    /// A week of more games than the 21 that fit a word of 64 bits at three bits a game. Two clubs of one division
+    /// play each other, and two clubs of the other conference play each other 21 times: the map of the list holds
+    /// all 22 games, and each list is the one game that decides. A week of more games than the map holds is an
+    /// error of the input, for every list alike.
+    #[test]
+    fn a_week_of_twenty_two_games_is_listed_and_one_too_long_for_the_map_is_refused() {
+        use standings_core::{GameInput, GameStatus, SeasonType, TeamInput};
+
+        let club = |id: &str, conference: &str| TeamInput {
+            id: id.to_string(),
+            name: None,
+            conference: conference.to_string(),
+            division: format!("{conference} East"),
+        };
+        let game = |n: usize, home: &str, away: &str| GameInput {
+            id: format!("g{n}"),
+            week: Some(1),
+            start: Some(format!("2024-09-08T17:{n:02}:00Z")),
+            season_type: SeasonType::Regular,
+            home: home.to_string(),
+            away: away.to_string(),
+            neutral: None,
+            status: GameStatus::Scheduled,
+            home_score: None,
+            away_score: None,
+        };
+        let week_of = |others: usize| {
+            let mut games = vec![game(0, "a", "b")];
+            games.extend((1..=others).map(|n| game(n, "c", "d")));
+            StandingsInput {
+                schema: None,
+                league: "nfl".to_string(),
+                season: 2024,
+                as_of: None,
+                teams: vec![club("a", "AFC"), club("b", "AFC"), club("c", "NFC"), club("d", "NFC")],
+                games,
+            }
+        };
+        let lists = |others: usize| compute_scenarios(&week_of(others), &ScenarioOptions { teams: Some(vec!["a".to_string()]), ..ScenarioOptions::default() });
+
+        let longest = lists(map::MOST_GAMES - 1).unwrap();
+        assert!(longest.faults.is_empty() && longest.games.len() == map::MOST_GAMES, "a week of as many games as the map holds: {:?}", longest.faults);
+        let refused = lists(map::MOST_GAMES).unwrap_err().0;
+        assert!(refused.contains(&format!("the week has {} games", map::MOST_GAMES + 1)), "{refused}");
+
+        let out = lists(21).unwrap();
+        assert!(out.faults.is_empty(), "{:?}", out.faults);
+        assert_eq!(out.games.len(), 22, "every game of the week is a game of the lists");
+        let ways = |outcome: ScenarioOutcome| -> Vec<Vec<(String, Vec<GameResult>)>> {
+            let lists: Vec<&Scenario> =
+                out.scenarios.iter().filter(|s| s.team == "a" && s.target == ClinchTarget::Division && s.outcome == outcome).collect();
+            assert_eq!(lists.len(), 1, "one list of the division for {outcome:?}");
+            assert!(lists[0].complete);
+            lists[0].alternatives.iter().map(|way| way.iter().map(|c| (c.game.clone(), c.results.clone())).collect()).collect()
+        };
+        assert_eq!(ways(ScenarioOutcome::Clinch), vec![vec![("g0".to_string(), vec![GameResult::Home])]]);
+        assert_eq!(ways(ScenarioOutcome::Eliminate), vec![vec![("g0".to_string(), vec![GameResult::Away])]]);
     }
 }

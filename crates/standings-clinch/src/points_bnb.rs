@@ -1,7 +1,7 @@
 //! First-principles points-only dominance branch-and-bound (`problem.ts` + `solvers.ts`) and
 //! solver-free exact combinatorial tiebreaker search (`exact.ts` / `reprove.ts`).
 //!
-//! Neither routine touches `pumpkin-core` or the solver, so any `Unsat` proved here is a pure
+//! Neither routine touches the solver, so any `Unsat` proved here is a pure
 //! combinatorial proof (`by_solver = false`) and serves as the independent oracle in `reprove`.
 
 use std::time::Instant;
@@ -1218,7 +1218,7 @@ fn settle_ties_for_state(
 /// Pure first-principles combinatorial branch-and-bound tiebreaker search (`by_solver = false`).
 /// Uses `points_branch_and_bound` (`ties = true` and `ties = false`) as dual bounds at every node,
 /// branches on `team` -> crossing rivals -> ambiguous division leaders -> critical SOV/SOS games,
-/// and evaluates leaves via `verify_completion`. Zero `pumpkin-core`, no solver.
+/// and evaluates leaves via `verify_completion`. No solver.
 #[allow(clippy::too_many_arguments)]
 pub fn exact_combinatorial_search(
     idx: &SeasonIndex,

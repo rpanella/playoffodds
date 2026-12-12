@@ -7,7 +7,7 @@
 //! - Open `StrengthOfVictory` / `StrengthOfSchedule` steps among `ST_L` clubs are bounded and settled
 //!   directly over the flow's base polyhedron via exact `i128` greedy maximization (`optimize_i128` +
 //!   24-round Lagrangian multiplier updates `realise_exact`).
-//! - 100% solver-free (`by_solver = false`): no solver, zero `pumpkin-core`, every `Sat` witness
+//! - 100% solver-free (`by_solver = false`): no solver, every `Sat` witness
 //!   concretely verified by `standings_core::verify_completion`.
 
 use std::collections::HashMap;

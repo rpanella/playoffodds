@@ -5,6 +5,7 @@ pub mod earlier;
 pub mod fullset;
 pub mod question_model;
 pub mod implicants;
+mod map;
 pub mod model;
 pub mod panics;
 pub mod points_bnb;
