@@ -22,6 +22,12 @@ use crate::implicants::{MASK_ANY, MASK_AWAY, MASK_HOME, MASK_TIE};
 /// conference record. Rows went on from there once: a head-to-head sweep as a way out, common games, strength of
 /// victory. Wrong ones were found among those of the wild-card race, and measured on weeks they were not written
 /// for they did not shorten the lists.
+///
+/// Which question gets which: every model has the chain for a tie with one club of the team's own division, and a
+/// question that has the team reach its target (an elimination list) also the head-to-head rows for a tie of three
+/// or more clubs there. The rows against the leader of another division are those of the two elimination questions
+/// for the top seed and for the playoffs. The clinch questions for the top seed and for the playoffs, and both
+/// questions for the division, have nothing beyond the rows inside the team's division.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ModelOptions {
     /// Only the rows that count clubs by their records: none of the rows written to make the solver faster. This is
@@ -108,8 +114,6 @@ pub struct QuestionModel<'a> {
     top_dw_cols: [Option<i32>; MAX_TEAMS],
     /// Per-rival `(dw[i] && conf(i) >= conf(team))` binary for `(ClinchTarget::TopSeed, true)`.
     top_dw_ceq_cols: [Option<i32>; MAX_TEAMS],
-    /// Per-rival division-winner-at-`ge0` binary `dw[i]` for `(ClinchTarget::Playoffs, false)`.
-    wc_miss_dw_cols: [Option<i32>; MAX_TEAMS],
     /// The rows written to make the solver faster are in the model (it is not a lean one).
     optional_rows: bool,
     exact_corrections: bool,
@@ -212,7 +216,6 @@ impl<'a> QuestionModel<'a> {
             imply_cache: HashMap::new(),
             top_dw_cols: [None; MAX_TEAMS],
             top_dw_ceq_cols: [None; MAX_TEAMS],
-            wc_miss_dw_cols: [None; MAX_TEAMS],
             optional_rows,
             exact_corrections: options.exact_corrections,
             effort: 0.0,
@@ -532,31 +535,6 @@ impl<'a> QuestionModel<'a> {
                     .map(|&i| (self.cnt_cols[i].unwrap(), true))
                     .collect();
                 self.model.add_clause(&lits);
-                if self.optional_rows {
-                    let t_conf_den = 2 * i64::from(self.idx.scheduled_conf_games_count[self.team]);
-                    if t_conf_den > 0 {
-                        for &i in &rivals {
-                            if self.idx.div_of[i] == own_div || self.can_ever_beat(i, self.team) {
-                                continue;
-                            }
-                            let i_conf_den = 2 * i64::from(self.idx.scheduled_conf_games_count[i]);
-                            if i_conf_den > 0 {
-                                let idiff = MipExpr::cross_diff(
-                                    &self.conf_exprs[i],
-                                    t_conf_den,
-                                    &self.conf_exprs[self.team],
-                                    i_conf_den,
-                                );
-                                let i_ge_t = self.ge_col(&idiff, 0);
-                                self.model.add_clause(&[
-                                    (self.cnt_cols[i].unwrap(), false),
-                                    (self.gt_cols[i].unwrap(), true),
-                                    (i_ge_t, true),
-                                ]);
-                            }
-                        }
-                    }
-                }
             }
             (ClinchTarget::Playoffs, true) => {
                 let conf = self.idx.conf_of[self.team];
@@ -603,14 +581,10 @@ impl<'a> QuestionModel<'a> {
             (ClinchTarget::Playoffs, false) => {
                 let conf = self.idx.conf_of[self.team];
                 let divs = self.idx.divs_of_conf[conf].clone();
-                let t_conf_den = 2 * i64::from(self.idx.scheduled_conf_games_count[self.team]);
                 let mut wc_sum = MipExpr::constant(0);
                 for &i in &rivals {
                     wc_sum.add_term(self.cnt_cols[i].unwrap(), 1);
                 }
-
-                let mut wc_eq_of = [None::<i32>; MAX_TEAMS];
-                let mut other_div_groups: Vec<(usize, Vec<usize>, Vec<i32>)> = Vec::new();
 
                 for &d in &divs {
                     let in_d: Vec<usize> = rivals
@@ -631,146 +605,8 @@ impl<'a> QuestionModel<'a> {
                     self.model.add_clause(&cov);
                     if d == own_div {
                         self.model.set_col_bounds(wd, 1, 1);
-                    } else if self.optional_rows && t_conf_den > 0 {
-                        let mut dw_sum = MipExpr::constant(0);
-                        let mut dw_cols = Vec::with_capacity(in_d.len());
-                        let ge_cols_d: Vec<i32> =
-                            in_d.iter().map(|&i| self.ge0_cols[i].unwrap()).collect();
-                        let no_gt_guard: Vec<(i32, bool)> =
-                            in_d.iter().map(|&u| (self.gt_cols[u].unwrap(), true)).collect();
-                        for &i in &in_d {
-                            let dw_i = self.model.add_binary_var();
-                            self.wc_miss_dw_cols[i] = Some(dw_i);
-                            dw_sum.add_term(dw_i, 1);
-                            dw_cols.push(dw_i);
-                            self.model
-                                .add_clause(&[(dw_i, false), (self.ge0_cols[i].unwrap(), true)]);
-                            for &k in &in_d {
-                                if k != i {
-                                    self.model.add_clause(&[
-                                        (dw_i, false),
-                                        (self.gt_cols[i].unwrap(), true),
-                                        (self.gt_cols[k].unwrap(), false),
-                                    ]);
-                                }
-                            }
-
-                            let eq_i = self.eq0_cols[i].unwrap();
-                            let wc_eq = self.model.add_binary_var();
-                            self.model.add_clause(&[(wc_eq, false), (eq_i, true)]);
-                            self.model.add_clause(&[(wc_eq, false), (dw_i, false)]);
-                            self.model
-                                .add_clause(&[(eq_i, false), (dw_i, true), (wc_eq, true)]);
-                            wc_eq_of[i] = Some(wc_eq);
-                        }
-                        self.model.add_le(&dw_sum, 1);
-                        for &ge in &ge_cols_d {
-                            let mut cl = vec![(ge, false)];
-                            for &dw in &dw_cols {
-                                cl.push((dw, true));
-                            }
-                            self.model.add_clause(&cl);
-                        }
-                        self.post_intra_div_leader_ordering(
-                            &in_d,
-                            &ge_cols_d,
-                            &dw_cols,
-                            &no_gt_guard,
-                        );
-                        other_div_groups.push((d, in_d, dw_cols));
                     }
                     wc_sum.add_term(wd, -1);
-                }
-
-                let mut own_pruned_guard: Vec<(i32, bool)> = Vec::with_capacity(own_rivals.len());
-                if self.optional_rows && own_rivals.len() >= 2 {
-                    for &u in &own_rivals {
-                        let eq_u = self.eq0_cols[u].unwrap();
-                        let own_ahead = self.model.add_binary_var();
-                        self.model.add_clause(&[(own_ahead, false), (eq_u, true)]);
-                        let mut div_ord_guard = vec![(eq_u, false)];
-                        for &j in &own_rivals {
-                            if j != u {
-                                div_ord_guard.push((self.eq0_cols[j].unwrap(), true));
-                            }
-                        }
-                        self.post_eager_two_club_chain(&div_ord_guard, u, Some(own_ahead), true);
-
-                        let pruned_by_u = self.model.add_binary_var();
-                        self.model
-                            .add_clause(&[(pruned_by_u, false), (own_ahead, true)]);
-                        let mut other_ge = vec![(pruned_by_u, false)];
-                        for &w in &own_rivals {
-                            if w != u {
-                                other_ge.push((self.ge0_cols[w].unwrap(), true));
-                            }
-                        }
-                        self.model.add_clause(&other_ge);
-                        own_pruned_guard.push((pruned_by_u, true));
-                    }
-                }
-
-                for (d, in_d, dw_cols) in other_div_groups {
-                    let third_div_eqs: Vec<(i32, bool)> = rivals
-                        .iter()
-                        .copied()
-                        .filter(|&z| self.idx.div_of[z] != own_div && self.idx.div_of[z] != d)
-                        .filter_map(|z| wc_eq_of[z].map(|c| (c, true)))
-                        .collect();
-
-                    for (idx_i, &i) in in_d.iter().enumerate() {
-                        let dw_i = dw_cols[idx_i];
-                        let cnt_i = self.cnt_cols[i].unwrap();
-                        let gt_i = self.gt_cols[i].unwrap();
-                        let eq_i = self.eq0_cols[i].unwrap();
-
-                        let mut two_guard =
-                            vec![(dw_i, true), (gt_i, true), (eq_i, false)];
-                        two_guard.extend_from_slice(&own_pruned_guard);
-                        two_guard.extend_from_slice(&third_div_eqs);
-                        self.post_eager_two_club_chain(&two_guard, i, Some(cnt_i), false);
-
-                        let open_it: Vec<usize> = self.idx.team_games[self.team]
-                            .iter()
-                            .copied()
-                            .filter(|&g| {
-                                self.col_of_game[g].is_some()
-                                    && self.idx.opponent(g, self.team) == i
-                            })
-                            .collect();
-                        if self.base.h2h_w[i * MAX_TEAMS + self.team] == 0 && open_it.len() <= 1 {
-                            let opt_i_wins_g0 = open_it.first().map(|&g0| {
-                                let gk = self.col_of_game[g0].unwrap();
-                                if self.idx.home[g0] == i {
-                                    (self.wh_cols[gk], true)
-                                } else {
-                                    (self.wha_cols[gk], false)
-                                }
-                            });
-                            let i_conf_den =
-                                2 * i64::from(self.idx.scheduled_conf_games_count[i]);
-                            if i_conf_den > 0 {
-                                let idiff = MipExpr::cross_diff(
-                                    &self.conf_exprs[i],
-                                    t_conf_den,
-                                    &self.conf_exprs[self.team],
-                                    i_conf_den,
-                                );
-                                let i_ge_t = self.ge_col(&idiff, 0);
-                                let mut cge_cl = vec![
-                                    (cnt_i, false),
-                                    (dw_i, true),
-                                    (gt_i, true),
-                                    (i_ge_t, true),
-                                ];
-                                cge_cl.extend_from_slice(&own_pruned_guard);
-                                if let Some(iw) = opt_i_wins_g0 {
-                                    cge_cl.push(iw);
-                                }
-                                self.model.add_clause(&cge_cl);
-                            }
-                        }
-                    }
                 }
                 self.model.add_ge(&wc_sum, self.rules.wild_cards as i64);
             }
@@ -1740,36 +1576,6 @@ impl<'a> QuestionModel<'a> {
                     && self.sol_buf[dw_c as usize] == 0
                 {
                     spoofed_div = Some((self.idx.div_of[c_win], dw_c));
-                    break;
-                }
-            }
-        } else if self.target == ClinchTarget::Playoffs
-            && !self.want_make
-            && !won_own_div
-            && self.optional_rows
-            && !has_div_unknowable
-        {
-            let conf = self.idx.conf_of[self.team];
-            for &d in &self.idx.divs_of_conf[conf] {
-                if d == own_div || div_has_above[d] || !div_has_eq[d] {
-                    continue;
-                }
-                if let Some(c_win) = self.rivals.iter().copied().find(|&u| {
-                    self.idx.div_of[u] == d
-                        && verify_completion(
-                            self.idx,
-                            &self.scratch,
-                            self.rules,
-                            u,
-                            ClinchTarget::Division,
-                            true,
-                            false,
-                            None,
-                        )
-                }) && let Some(dw_c) = self.wc_miss_dw_cols[c_win]
-                    && self.sol_buf[dw_c as usize] == 0
-                {
-                    spoofed_div = Some((d, dw_c));
                     break;
                 }
             }
