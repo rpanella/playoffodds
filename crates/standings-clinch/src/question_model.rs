@@ -1,4 +1,6 @@
-//! Persistent warm-started 64-bit HiGHS MIP + Exact Trace-Inequality CEGAR backend.
+//! The model of a question: rows that every completion answering it meets, kept from solve to solve, and the
+//! corrections learned from the candidates that the seeding code refuses. It is an exact integer model (`model.rs`),
+//! solved by CP-SAT (`cpsat.rs`).
 
 use std::collections::HashMap;
 use std::time::Instant;
@@ -101,7 +103,7 @@ pub enum Turn {
 /// It also makes sure that a turn of solves CP-SAT counts as nothing comes to an end.
 const SOLVE_CHARGE: f64 = 0.0015;
 
-pub struct HighsCegarBackend<'a> {
+pub struct QuestionModel<'a> {
     idx: &'a SeasonIndex,
     rules: &'a RulesModule,
     base: SeasonState,
@@ -167,7 +169,7 @@ pub struct HighsCegarBackend<'a> {
     pub total_cuts_added: usize,
 }
 
-impl<'a> HighsCegarBackend<'a> {
+impl<'a> QuestionModel<'a> {
     /// The model of one list's questions. It is a model of the plain reading of a tie the rules cannot break (a
     /// completion is a counterexample when some resolution makes it one) and of no other: its correction rows are
     /// written for that reading, which is why there is no parameter for it.
@@ -326,7 +328,7 @@ impl<'a> HighsCegarBackend<'a> {
 
     /// Cached one-sided implication `b == 1 => expr >= rhs` (`b = 0` is unconstrained!).
     /// Use ONLY when `b` appears strictly positively `(b, true)` in clauses (`sum lits >= 1`),
-    /// allowing HiGHS dual presolve to fix `b = 0` and eliminate unused McCormick/tiebreak rows!
+    /// so that the solver's presolve can fix `b = 0` and drop the McCormick and tiebreak rows nothing uses.
     fn imply_ge_col(&mut self, expr: &MipExpr, rhs: i64) -> i32 {
         let mut terms = expr.terms.clone();
         let mut rhs_adj = rhs - expr.constant;
@@ -1311,7 +1313,8 @@ impl<'a> HighsCegarBackend<'a> {
         }
 
         // 1. Division-wide conference-record escape / win_eq (unconditional even when w_own == 0 or 1,
-        //    Wait: `cnt[r]` means `r` finishes ahead of `team` in wild-card / overall seeding; in `cegar.rs`
+        //    Wait: `cnt[r]` means `r` finishes ahead of `team` in wild-card / overall seeding; in the model this
+        //    one was ported from (the deleted `cegar.rs`)
         //    `cnt` is simply an indicator bounded by `gt <= cnt <= ge0` whose sum `wc_sum` is ONLY enforced
         //    when `w_own == 1`!).
         for &d in &divs {
@@ -2912,7 +2915,7 @@ impl<'a> HighsCegarBackend<'a> {
         false
     }
 
-    /// Exact CEGAR rejection cut matching `SeasonCegarSolver::learn_rejection_cut`.
+    /// The rejection cut learned from a candidate that the seeding code refuses.
     fn learn_rejection_cut(&mut self, vals: &[i32], trace: &[StepDecision]) {
         // Negated premises (`!p_1 || !p_2 || ...`): each entry `(col, positive_in_clause)`.
         let mut neg_clause: Vec<(i32, bool)> = Vec::new();

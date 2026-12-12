@@ -6,7 +6,7 @@
 //! completion, or "impossible".
 //!
 //! Two exact methods answer. The searches need nothing but the seeding rules. The solver loop solves the rule model
-//! (`highs_cegar.rs`) with CP-SAT, replays every candidate through the seeding code and corrects the model where a
+//! (`question_model.rs`) with CP-SAT, replays every candidate through the seeding code and corrects the model where a
 //! candidate fails. Neither is the faster one on every list, so after a few cheap searches the two take turns, with
 //! allowances that grow from round to round, until one of them answers.
 //!
@@ -22,7 +22,7 @@ use std::time::Instant;
 use standings_core::{ClinchTarget, Outcome, RulesModule, SeasonIndex, SeasonState, verify_completion};
 
 use crate::cpsat::solver_available;
-use crate::highs_cegar::{HighsCegarBackend, ModelOptions, Turn};
+use crate::question_model::{QuestionModel, ModelOptions, Turn};
 use crate::implicants::{MASK_ANY, MASK_AWAY, MASK_HOME, MASK_TIE};
 use crate::points_bnb::{exact_combinatorial_search, exact_combinatorial_search_game_only, points_branch_and_bound};
 use crate::status_search::{status_first_search, status_first_search_counted, status_first_search_takes};
@@ -236,11 +236,11 @@ pub struct Asker<'a> {
     open_games: Vec<usize>,
     col_of_game: Vec<Option<usize>>,
     rivals: Vec<usize>,
-    model: Option<HighsCegarBackend<'a>>,
+    model: Option<QuestionModel<'a>>,
     /// The models of second proofs that are kept for the list, each in the place of its prover: those that correct
     /// with exact assignments (the reduced model; the lean one where it is asked to). A model is built when it is
     /// first needed and does second proofs only.
-    second_models: [Option<HighsCegarBackend<'a>>; 3],
+    second_models: [Option<QuestionModel<'a>>; 3],
     /// Whether the search, the lean model and the reduced model deliver in second proofs on this list.
     second_stages: [Stage; 3],
     options: AskOptions,
@@ -560,7 +560,7 @@ impl<'a> Asker<'a> {
                 Some(model) if kept => Some(model),
                 _ => {
                     let week_col: Vec<Option<usize>> = self.week_games.iter().map(|&g| self.col_of_game[g]).collect();
-                    HighsCegarBackend::new(
+                    QuestionModel::new(
                         self.idx,
                         &self.base,
                         self.rules,
@@ -602,7 +602,7 @@ impl<'a> Asker<'a> {
     /// A proof is two answers of "impossible", with and then without presolve, each for a way that contains `asked`.
     fn second_proof_on(
         &mut self,
-        model: &mut HighsCegarBackend<'a>,
+        model: &mut QuestionModel<'a>,
         asked: &[u8],
         turns: u32,
     ) -> Result<Option<Result<(), Vec<Outcome>>>, Stop> {
@@ -755,7 +755,7 @@ impl<'a> Asker<'a> {
         // The bound on points alone. Where it rules the way out, each condition it does not need is dropped, and
         // the wider way is proven by the same bound.
         let bound = |base: &SeasonState, weeks: &[usize], way: &[u8], level_counts: bool, nodes: usize| {
-            points_branch_and_bound(idx, base, rules, team, target, want_make, false, level_counts, weeks, way, None, nodes, cut_at)
+            points_branch_and_bound(idx, base, rules, team, target, want_make, level_counts, weeks, way, nodes, cut_at)
         };
         if let Some((false, _)) = bound(&self.base, &self.week_games, way, true, BOUND_NODES) {
             let mut wide = way.to_vec();
@@ -803,7 +803,7 @@ impl<'a> Asker<'a> {
                 continue;
             }
             let found = status_first_search(
-                idx, &self.base, rules, team, target, want_make, false, false, conditional, &self.week_games, way, nodes, cut_at,
+                idx, &self.base, rules, team, target, want_make, false, conditional, &self.week_games, way, nodes, cut_at,
             );
             self.stages[stage].record(matches!(found, Some((false, _)) | Some((true, Some(_)))));
             match found {
@@ -929,7 +929,7 @@ impl<'a> Asker<'a> {
     fn build_model(&mut self) {
         if self.model.is_none() && !self.open_games.is_empty() {
             let week_col: Vec<Option<usize>> = self.week_games.iter().map(|&g| self.col_of_game[g]).collect();
-            self.model = HighsCegarBackend::new(
+            self.model = QuestionModel::new(
                 self.idx,
                 &self.base,
                 self.rules,

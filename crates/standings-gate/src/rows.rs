@@ -13,7 +13,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use standings_clinch::highs_cegar::{HighsCegarBackend, ModelOptions, Turn};
+use standings_clinch::question_model::{QuestionModel, ModelOptions, Turn};
 use standings_clinch::implicants::MASK_ANY;
 use standings_core::{ClinchTarget, Outcome, SeasonState, verify_completion};
 
@@ -145,7 +145,7 @@ struct Question<'a> {
 impl<'a> Question<'a> {
     fn new(season: &'a Season, list: &'a List) -> Self {
         let idx = &season.idx;
-        // As `SeasonCegarSolver::new` prepares a week question: the team's games after this week are won when a
+        // As `Asker::new` prepares a week question: the team's games after this week are won when a
         // completion that makes the target is looked for (or the team wins out), and lost otherwise.
         let mut in_week = vec![false; idx.game_ids.len()];
         for &g in &season.week {
@@ -169,10 +169,10 @@ impl<'a> Question<'a> {
 
     /// The model. Every open game is handed over as a game of the way, so a way pins the whole model; the rows do
     /// not depend on which games those are.
-    fn build(&self, options: ModelOptions, wrong_row: bool) -> HighsCegarBackend<'a> {
+    fn build(&self, options: ModelOptions, wrong_row: bool) -> QuestionModel<'a> {
         let cols: Vec<Option<usize>> = (0..self.open.len()).map(Some).collect();
         let List { team, target, want_make, .. } = *self.list;
-        let mut model = HighsCegarBackend::new(
+        let mut model = QuestionModel::new(
             &self.season.idx,
             &self.base,
             self.season.rules,
@@ -192,7 +192,7 @@ impl<'a> Question<'a> {
         model
     }
 
-    fn models(&self, wrong_row: bool) -> Vec<HighsCegarBackend<'a>> {
+    fn models(&self, wrong_row: bool) -> Vec<QuestionModel<'a>> {
         MODELS.iter().map(|&(options, _)| self.build(options, wrong_row)).collect()
     }
 
@@ -287,8 +287,8 @@ fn one_list(season: &Season, list: &List, opts: &RowOptions, rng: &mut Rng, repo
 
     report.lists += 1;
     let mut kept = 0;
-    let mut plain: Option<Vec<HighsCegarBackend<'_>>> = None;
-    let mut taught: Option<Vec<HighsCegarBackend<'_>>> = None;
+    let mut plain: Option<Vec<QuestionModel<'_>>> = None;
+    let mut taught: Option<Vec<QuestionModel<'_>>> = None;
     let mut seen: Vec<Vec<Outcome>> = Vec::new();
 
     for s in 0..opts.samples {

@@ -3,7 +3,7 @@ pub mod cpsat;
 pub mod digest;
 pub mod earlier;
 pub mod fullset;
-pub mod highs_cegar;
+pub mod question_model;
 pub mod implicants;
 pub mod model;
 pub mod panics;

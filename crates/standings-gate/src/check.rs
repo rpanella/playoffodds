@@ -159,7 +159,7 @@ impl<'a> Ctx<'a> {
         let (idx, baseline, rules) = (&self.season.idx, &self.season.baseline, self.season.rules);
         for conditional in [true, false] {
             if let Some((true, Some(w))) = status_first_search(
-                idx, baseline, rules, team, target, want_make, false, false, conditional, &self.week, cube, nodes, None,
+                idx, baseline, rules, team, target, want_make, false, conditional, &self.week, cube, nodes, None,
             ) && self.replays(&w, team, target, want_make, cube)
             {
                 return Some(w);
@@ -181,7 +181,7 @@ impl<'a> Ctx<'a> {
             return false;
         }
         let (idx, baseline, rules) = (&self.season.idx, &self.season.baseline, self.season.rules);
-        let a = status_first_search(idx, baseline, rules, team, target, want_make, false, false, true, &self.week, pt, DECIDED_NODES, None);
+        let a = status_first_search(idx, baseline, rules, team, target, want_make, false, true, &self.week, pt, DECIDED_NODES, None);
         let b = exact_combinatorial_search(idx, baseline, rules, team, target, want_make, false, &self.week, pt, DECIDED_NODES, None);
         matches!(a, Some((false, _))) && !matches!(b, Some((true, _))) || matches!(b, Some((false, _))) && !matches!(a, Some((true, _)))
     }

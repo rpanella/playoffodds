@@ -10,7 +10,7 @@
 //!
 //! Seeds from 2,000,000 make a third kind: the second kind on a schedule that has what every NFL schedule has, a
 //! game between any two clubs of a division. Only on such a schedule does the solver's model have the rows written
-//! to make it faster (`schedule_is_regular` in `highs_cegar.rs`); the first two kinds mostly test the lean model.
+//! to make it faster (`schedule_is_regular` in `question_model.rs`); the first two kinds mostly test the lean model.
 
 use standings_core::{GameInput, GameStatus, SeasonType, StandingsInput, TeamInput};
 

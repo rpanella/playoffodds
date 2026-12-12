@@ -7,7 +7,7 @@
 //! - Open `StrengthOfVictory` / `StrengthOfSchedule` steps among `ST_L` clubs are bounded and settled
 //!   directly over the flow's base polyhedron via exact `i128` greedy maximization (`optimize_i128` +
 //!   24-round Lagrangian multiplier updates `realise_exact`).
-//! - 100% solver-free (`by_solver = false`): zero `HiGHS`, zero `pumpkin-core`, every `Sat` witness
+//! - 100% solver-free (`by_solver = false`): no solver, zero `pumpkin-core`, every `Sat` witness
 //!   concretely verified by `standings_core::verify_completion`.
 
 use std::collections::HashMap;
@@ -96,7 +96,6 @@ struct StatusCtx<'a> {
     team: usize,
     target: ClinchTarget,
     want_make: bool,
-    all_ties: bool,
     use_conditional: bool,
     nfl_wc: bool,
     own_div: usize,
@@ -1356,7 +1355,7 @@ impl<'a> StatusCtx<'a> {
             self.team,
             self.target,
             self.want_make,
-            self.all_ties,
+            false,
             None,
         ) {
             Some(concrete.result)
@@ -1438,7 +1437,7 @@ impl<'a> StatusCtx<'a> {
                     self.team,
                     self.target,
                     self.want_make,
-                    self.all_ties,
+                    false,
                     None,
                 ) {
                     return RealiseResult::Witness(concrete.result);
@@ -1459,7 +1458,7 @@ impl<'a> StatusCtx<'a> {
     fn order_clubs_for_choice(&self, clubs: &[usize]) -> Vec<usize> {
         let mut ordered = clubs.to_vec();
         ordered.sort_by_key(|&c| usize::from(c == self.team));
-        if self.want_make != self.all_ties {
+        if self.want_make {
             ordered.reverse();
         }
         ordered
@@ -1467,7 +1466,7 @@ impl<'a> StatusCtx<'a> {
 
     fn order_sets_for_choice(&self, sets: &[Vec<usize>]) -> Vec<usize> {
         let mut indices: Vec<usize> = (0..sets.len()).collect();
-        let team_first = self.want_make != self.all_ties;
+        let team_first = self.want_make;
         indices.sort_by_key(|&idx_s| {
             let has_t = sets[idx_s].contains(&self.team);
             if team_first { !has_t } else { has_t }
@@ -2307,8 +2306,7 @@ impl<'a> StatusCtx<'a> {
     }
 
     fn judge_status(&mut self, s: &mut SeasonState) -> ExactSearchOutcome {
-        if !self.all_ties
-            && self.open_count > 0
+        if self.open_count > 0
             && let Some(w_res) = self.try_concrete(s, 0)
         {
             return Some((true, Some(w_res)));
@@ -2321,7 +2319,7 @@ impl<'a> StatusCtx<'a> {
                 self.team,
                 self.target,
                 self.want_make,
-                self.all_ties,
+                false,
                 None,
             );
             return Some((ok, if ok { Some(s.result.clone()) } else { None }));
@@ -2365,56 +2363,39 @@ impl<'a> StatusCtx<'a> {
             if open_choice.is_some()
                 && pending_games.is_none()
                 && pending_conf.is_none()
-                && (if self.all_ties { !hit } else { hit })
+                && hit
                 && !run_aim.is_empty()
             {
-                let judge_it = !self.all_ties && hit;
-                rests = self.realise_exact(s, &run_aim, judge_it);
+                rests = self.realise_exact(s, &run_aim, true);
             }
 
             match rests {
                 RealiseResult::Witness(w_res) => return Some((true, Some(w_res))),
                 RealiseResult::Impossible => {}
                 RealiseResult::Unknown => {
-                    if !self.all_ties {
-                        if hit && open_choice.is_none() && pending_games.is_none() && pending_conf.is_none() {
-                            if let Some(w_res) = self.try_concrete(s, 0) {
+                    if hit && open_choice.is_none() && pending_games.is_none() && pending_conf.is_none() {
+                        if let Some(w_res) = self.try_concrete(s, 0) {
+                            return Some((true, Some(w_res)));
+                        }
+                        for _ in 0..4 {
+                            self.concrete_tries = self.concrete_tries.wrapping_add(1);
+                            let seed = self.concrete_tries.wrapping_mul(2654435761).wrapping_add(1);
+                            if let Some(w_res) = self.try_concrete(s, seed) {
                                 return Some((true, Some(w_res)));
                             }
-                            for _ in 0..4 {
-                                self.concrete_tries = self.concrete_tries.wrapping_add(1);
-                                let seed = self.concrete_tries.wrapping_mul(2654435761).wrapping_add(1);
-                                if let Some(w_res) = self.try_concrete(s, seed) {
-                                    return Some((true, Some(w_res)));
-                                }
-                            }
-                            saw_unconfirmed_hit = true;
                         }
-                        if need_games.is_none() && need_conf.is_none() {
-                            if hit {
-                                need_games = open_choice;
-                                need_mandatory = false;
-                            } else if let Some(mc) = pending_conf {
-                                need_conf = Some(mc);
-                                need_mandatory = true;
-                            } else if let Some(pg) = pending_games {
-                                need_games = Some(pg);
-                                need_mandatory = true;
-                            }
-                        }
-                    } else if !hit {
-                        let undecided = pending_games.or(open_choice);
-                        if undecided.is_none() && pending_conf.is_none() {
-                            return Some((false, None));
-                        }
-                        if need_games.is_none() && need_conf.is_none() {
-                            if let Some(mc) = pending_conf {
-                                need_conf = Some(mc);
-                                need_mandatory = true;
-                            } else {
-                                need_mandatory = undecided.as_ref().is_some_and(|u| !u.is_empty());
-                                need_games = undecided;
-                            }
+                        saw_unconfirmed_hit = true;
+                    }
+                    if need_games.is_none() && need_conf.is_none() {
+                        if hit {
+                            need_games = open_choice;
+                            need_mandatory = false;
+                        } else if let Some(mc) = pending_conf {
+                            need_conf = Some(mc);
+                            need_mandatory = true;
+                        } else if let Some(pg) = pending_games {
+                            need_games = Some(pg);
+                            need_mandatory = true;
                         }
                     }
                 }
@@ -2435,20 +2416,12 @@ impl<'a> StatusCtx<'a> {
         }
 
         if need_games.is_none() && need_conf.is_none() {
-            if !self.all_ties {
-                if saw_unconfirmed_hit {
-                    self.hit_refine_limit = true;
-                    self.hit_limit = true;
-                    return None;
-                }
-                return Some((false, None));
+            if saw_unconfirmed_hit {
+                self.hit_refine_limit = true;
+                self.hit_limit = true;
+                return None;
             }
-            if let Some(w_res) = self.try_concrete(s, 0) {
-                return Some((true, Some(w_res)));
-            }
-            self.hit_refine_limit = true;
-            self.hit_limit = true;
-            return None;
+            return Some((false, None));
         }
 
         if need_mandatory {
@@ -2463,7 +2436,7 @@ impl<'a> StatusCtx<'a> {
             }
         }
 
-        if !self.all_ties && self.open_count > 0 {
+        if self.open_count > 0 {
             for _ in 0..CONCRETE_TRIES {
                 self.concrete_tries = self.concrete_tries.wrapping_add(1);
                 let seed = self.concrete_tries.wrapping_mul(2654435761).wrapping_add(1);
@@ -2544,13 +2517,11 @@ impl<'a> StatusCtx<'a> {
                 self.team,
                 self.target,
                 self.want_make,
-                false,
                 true,
                 ls_opt,
                 None,
                 &[],
                 &[],
-                None,
                 512,
                 self.deadline,
             ) {
@@ -2569,12 +2540,10 @@ impl<'a> StatusCtx<'a> {
                 self.target,
                 self.want_make,
                 false,
-                false,
                 None,
                 None,
                 &[],
                 &[],
-                None,
                 512,
                 self.deadline,
             ) {
@@ -2591,7 +2560,7 @@ impl<'a> StatusCtx<'a> {
                     self.team,
                     self.target,
                     self.want_make,
-                    self.all_ties,
+                    false,
                     None,
                 ) {
                     return Some((true, Some(w_res)));
@@ -2643,13 +2612,11 @@ impl<'a> StatusCtx<'a> {
                 self.team,
                 self.target,
                 self.want_make,
-                false,
                 true,
                 ls_opt,
                 Some(&self.allowed),
                 &[],
                 &[],
-                None,
                 256,
                 self.deadline,
             ) {
@@ -2752,13 +2719,11 @@ impl<'a> StatusCtx<'a> {
                             ctx_ref.team,
                             ctx_ref.target,
                             ctx_ref.want_make,
-                            false,
                             true,
                             Some(ls),
                             Some(&ctx_ref.allowed),
                             &[],
                             &[],
-                            None,
                             192,
                             ctx_ref.deadline,
                         ),
@@ -2976,7 +2941,6 @@ pub fn status_first_search(
     target: ClinchTarget,
     want_make: bool,
     wins_out: bool,
-    all_ties: bool,
     use_conditional: bool,
     week_games: &[usize],
     cube: &[u8],
@@ -2991,7 +2955,6 @@ pub fn status_first_search(
         target,
         want_make,
         wins_out,
-        all_ties,
         use_conditional,
         week_games,
         cube,
@@ -3026,7 +2989,7 @@ pub fn status_first_search_counted(
     cut_at: Option<Instant>,
 ) -> (ExactSearchOutcome, SearchWork) {
     let (out, gave_up, nodes) = status_first_search_run(
-        idx, s, rules, team, target, want_make, false, false, use_conditional, week_games, cube, node_limit, cut_at,
+        idx, s, rules, team, target, want_make, false, use_conditional, week_games, cube, node_limit, cut_at,
         DEFAULT_REFINE_DEPTH,
     );
     (out, SearchWork { nodes, gave_up })
@@ -3041,7 +3004,6 @@ fn status_first_search_run(
     target: ClinchTarget,
     want_make: bool,
     wins_out: bool,
-    all_ties: bool,
     use_conditional: bool,
     week_games: &[usize],
     cube: &[u8],
@@ -3195,7 +3157,6 @@ fn status_first_search_run(
         team,
         target,
         want_make,
-        all_ties,
         use_conditional,
         nfl_wc: rules.id == "nfl@2020",
         own_div,

@@ -1,7 +1,7 @@
 //! First-principles points-only dominance branch-and-bound (`problem.ts` + `solvers.ts`) and
 //! solver-free exact combinatorial tiebreaker search (`exact.ts` / `reprove.ts`).
 //!
-//! Neither routine touches `pumpkin-core` or `HiGHS`, so any `Unsat` proved here is a pure
+//! Neither routine touches `pumpkin-core` or the solver, so any `Unsat` proved here is a pure
 //! combinatorial proof (`by_solver = false`) and serves as the independent oracle in `reprove`.
 
 use std::time::Instant;
@@ -15,7 +15,8 @@ use crate::implicants::{MASK_ANY, MASK_AWAY, MASK_HOME, MASK_TIE, allowed_count}
 
 /// Outcome of a points-only or exact combinatorial search:
 /// - `Some((true, Some(witness)))`: a completion achieving the search goal exists.
-/// - `Some((true, None))`: a witness exists under optimistic point bounds (`fixed_worst` non-empty).
+/// - `Some((true, None))`: the point bounds leave a completion possible, and none was built (the bound was asked
+///   with clubs' statuses, `status_of`, or with `ties_for_search`).
 /// - `Some((false, None))`: proved impossible — no completion can achieve the goal.
 /// - `None`: hit `node_limit` or `deadline` before settling.
 pub type ExactSearchOutcome = Option<(bool, Option<Vec<Outcome>>)>;
@@ -136,7 +137,7 @@ fn dominant_home_points(mask: u8, favor_home: bool) -> i64 {
 }
 
 /// Exact port of `problem.ts` + `solvers.ts` (`branchAndBound` + `allStayBelow`), generalized to
-/// arbitrary per-game `cube` masks and returning a concrete `SeasonState` witness when `fixed_worst` is empty.
+/// arbitrary per-game `cube` masks and returning a concrete `SeasonState` witness when it builds one.
 #[allow(clippy::too_many_arguments)]
 pub fn points_branch_and_bound(
     idx: &SeasonIndex,
@@ -145,11 +146,9 @@ pub fn points_branch_and_bound(
     team: usize,
     target: ClinchTarget,
     want_make: bool,
-    wins_out: bool,
     ties_for_search: bool,
     week_games: &[usize],
     cube: &[u8],
-    fixed_worst: Option<&[bool]>,
     node_limit: usize,
     deadline: Option<Instant>,
 ) -> ExactSearchOutcome {
@@ -160,12 +159,10 @@ pub fn points_branch_and_bound(
         team,
         target,
         want_make,
-        wins_out,
         ties_for_search,
         None,
         week_games,
         cube,
-        fixed_worst,
         node_limit,
         deadline,
     )
@@ -179,12 +176,10 @@ pub fn points_branch_and_bound_settled(
     team: usize,
     target: ClinchTarget,
     want_make: bool,
-    wins_out: bool,
     ties_for_search: bool,
     level_settled: Option<&[i8; MAX_TEAMS]>,
     week_games: &[usize],
     cube: &[u8],
-    fixed_worst: Option<&[bool]>,
     node_limit: usize,
     deadline: Option<Instant>,
 ) -> ExactSearchOutcome {
@@ -195,13 +190,11 @@ pub fn points_branch_and_bound_settled(
         team,
         target,
         want_make,
-        wins_out,
         ties_for_search,
         level_settled,
         None,
         week_games,
         cube,
-        fixed_worst,
         node_limit,
         deadline,
     )
@@ -238,13 +231,11 @@ pub fn points_branch_and_bound_with_status(
     team: usize,
     target: ClinchTarget,
     want_make: bool,
-    wins_out: bool,
     ties_for_search: bool,
     level_settled: Option<&[i8; MAX_TEAMS]>,
     status_of: Option<&[u8; MAX_TEAMS]>,
     week_games: &[usize],
     cube: &[u8],
-    fixed_worst: Option<&[bool]>,
     node_limit: usize,
     deadline: Option<Instant>,
 ) -> ExactSearchOutcome {
@@ -254,7 +245,7 @@ pub fn points_branch_and_bound_with_status(
     if n_games > MAX_STACK_GAMES {
         return None;
     }
-    let need_witness = fixed_worst.is_none() && status_of.is_none() && !ties_for_search;
+    let need_witness = status_of.is_none() && !ties_for_search;
 
     let mut allowed_mask = [MASK_ANY; MAX_STACK_GAMES];
     let mut g_res = [Outcome::Unplayed; MAX_STACK_GAMES];
@@ -288,8 +279,8 @@ pub fn points_branch_and_bound_with_status(
         }
     }
 
-    // Fix `team`'s own remaining games by dominance (`make` or `wins_out` => maximize `team`, `miss` => minimize `team`).
-    let max_team = want_make || wins_out;
+    // Fix `team`'s own remaining games by dominance (`make` => maximize `team`, `miss` => minimize `team`).
+    let max_team = want_make;
     for &g in &idx.team_games[team] {
         if g_res[g] != Outcome::Unplayed {
             continue;
@@ -316,7 +307,6 @@ pub fn points_branch_and_bound_with_status(
     let mut c_level_counts = [false; MAX_TEAMS];
     let mut c_forced = [false; MAX_TEAMS];
     let mut local = [-1i32; MAX_TEAMS];
-    let mut worst_pts = [0i64; MAX_TEAMS];
     for i in idx.conf_teams[conf].iter() {
         if i == team || (target == ClinchTarget::Division && idx.div_of[i] != own_div) {
             continue;
@@ -326,17 +316,9 @@ pub fn points_branch_and_bound_with_status(
             if g_res[g] != Outcome::Unplayed {
                 continue;
             }
-            if fixed_worst.is_some_and(|fw| fw[g]) {
-                worst_pts[i] += if want_make {
-                    max_points_for_club_in_mask(idx, g, i, allowed_mask[g])
-                } else {
-                    min_points_for_club_in_mask(idx, g, i, allowed_mask[g])
-                };
-            } else {
-                max_gain += max_points_for_club_in_mask(idx, g, i, allowed_mask[g]);
-            }
+            max_gain += max_points_for_club_in_mask(idx, g, i, allowed_mask[g]);
         }
-        let lhs = (cur_pts[i] + worst_pts[i] + max_gain) * team_games;
+        let lhs = (cur_pts[i] + max_gain) * team_games;
         let rhs = team_points * i64::from(idx.scheduled_games_count[i]);
         let level_here = match level_settled.map(|ls| ls[i]).unwrap_or(0) {
             1 => true,
@@ -360,14 +342,11 @@ pub fn points_branch_and_bound_with_status(
         }
     }
 
-    // Fix all open non-fixed_worst games that do NOT have two contender endpoints, and collect contender-vs-contender games.
+    // Fix all open games that do NOT have two contender endpoints, and collect contender-vs-contender games.
     let mut branch = [(0usize, 0usize, 0usize, 0u8); MAX_STACK_GAMES];
     let mut m_len = 0usize;
     for g in 0..n_games {
         if g_res[g] != Outcome::Unplayed {
-            continue;
-        }
-        if fixed_worst.is_some_and(|fw| fw[g]) {
             continue;
         }
         let h = idx.home[g];
@@ -408,7 +387,7 @@ pub fn points_branch_and_bound_with_status(
         c_div[k] = d_pos;
         c_rival[k] = d == own_div;
         c_games[k] = i64::from(idx.scheduled_games_count[c]);
-        base_pts[k] = cur_pts[c] + worst_pts[c];
+        base_pts[k] = cur_pts[c];
         if c_forced[k] && team_games > 0 {
             base_pts[k] = base_pts[k].max((team_points * c_games[k]).div_euclid(team_games) + 1);
         }
@@ -1239,7 +1218,7 @@ fn settle_ties_for_state(
 /// Pure first-principles combinatorial branch-and-bound tiebreaker search (`by_solver = false`).
 /// Uses `points_branch_and_bound` (`ties = true` and `ties = false`) as dual bounds at every node,
 /// branches on `team` -> crossing rivals -> ambiguous division leaders -> critical SOV/SOS games,
-/// and evaluates leaves via `verify_completion`. Zero `pumpkin-core`, zero `HiGHS`.
+/// and evaluates leaves via `verify_completion`. Zero `pumpkin-core`, no solver.
 #[allow(clippy::too_many_arguments)]
 pub fn exact_combinatorial_search(
     idx: &SeasonIndex,
@@ -1700,12 +1679,10 @@ fn exact_combinatorial_search_inner(
             ctx.team,
             ctx.target,
             ctx.want_make,
-            false,
             true,
             settled_opt,
             &ctx.r_games,
             &ctx.r_masks,
-            None,
             bnb_cap,
             ctx.deadline,
         ) {
@@ -1721,11 +1698,9 @@ fn exact_combinatorial_search_inner(
             ctx.target,
             ctx.want_make,
             false,
-            false,
             None,
             &ctx.r_games,
             &ctx.r_masks,
-            None,
             bnb_cap,
             ctx.deadline,
         ) {
@@ -2132,7 +2107,6 @@ fn exact_combinatorial_search_inner(
                     target,
                     want_make,
                     wins_out,
-                    all_ties,
                     true,
                     week_games,
                     cube,
@@ -2154,7 +2128,6 @@ fn exact_combinatorial_search_inner(
                     target,
                     want_make,
                     wins_out,
-                    all_ties,
                     false,
                     week_games,
                     cube,

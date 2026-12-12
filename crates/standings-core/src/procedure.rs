@@ -468,11 +468,6 @@ impl LazyOrder {
     }
 
     #[inline]
-    pub fn position_of(&self, team: usize) -> Option<usize> {
-        self.order[..self.order_len].iter().position(|&t| t == team)
-    }
-
-    #[inline]
     pub fn slice(&self) -> &[usize] {
         &self.order[..self.order_len]
     }

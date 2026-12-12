@@ -58,16 +58,6 @@ impl ClubSet {
     }
 
     #[inline]
-    pub fn from_slice(teams: &[usize]) -> Self {
-        let mut m = 0u64;
-        for &t in teams {
-            debug_assert!(t < MAX_TEAMS);
-            m |= 1u64 << t;
-        }
-        Self(m)
-    }
-
-    #[inline]
     pub const fn insert(&mut self, team: usize) {
         self.0 |= 1u64 << team;
     }
