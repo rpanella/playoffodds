@@ -155,7 +155,6 @@ pub struct AskStats {
 const BOUND_NODES: usize = 32_768;
 const BOUND_WIDEN_NODES: usize = 8_192;
 const STATUS_NODES: usize = 2_000;
-const STATUS_PLAIN_NODES: usize = 500;
 const EXACT_NODES: usize = 2_000;
 // The first round's allowances; each later round has four times the one before.
 const TURN_NODES: usize = 32_000;
@@ -211,8 +210,7 @@ impl Stage {
 }
 
 const STATUS: usize = 0;
-const STATUS_PLAIN: usize = 1;
-const EXACT: usize = 2;
+const EXACT: usize = 1;
 
 /// Answers the questions of one list: one team, one target, clinch or elimination, one week.
 pub struct Asker<'a> {
@@ -241,7 +239,7 @@ pub struct Asker<'a> {
     /// Whether the search, the lean model and the model with exact corrections deliver in second proofs on this list.
     second_stages: [Stage; 3],
     options: AskOptions,
-    stages: [Stage; 3],
+    stages: [Stage; 2],
     /// The questions that came to turns: one bit each, set when the search answered, newest lowest.
     turn_answers: u16,
     turn_questions: u32,
@@ -311,7 +309,7 @@ impl<'a> Asker<'a> {
             second_models: [None, None, None],
             second_stages: [Stage::default(); 3],
             options,
-            stages: [Stage::default(); 3],
+            stages: [Stage::default(); 2],
             turn_answers: 0,
             turn_questions: 0,
             stats: AskStats::default(),
@@ -767,14 +765,11 @@ impl<'a> Asker<'a> {
         }
 
         // The two exact searches.
-        for (stage, conditional, nodes) in [(STATUS, true, STATUS_NODES), (STATUS_PLAIN, false, STATUS_PLAIN_NODES)] {
-            if !self.stages[stage].on(2) {
-                continue;
-            }
+        if self.stages[STATUS].on(2) {
             let found = status_first_search(
-                idx, &self.base, rules, team, target, want_make, false, conditional, &self.week_games, way, nodes, cut_at,
+                idx, &self.base, rules, team, target, want_make, false, true, &self.week_games, way, STATUS_NODES, cut_at,
             );
-            self.stages[stage].record(matches!(found, Some((false, _)) | Some((true, Some(_)))));
+            self.stages[STATUS].record(matches!(found, Some((false, _)) | Some((true, Some(_)))));
             match found {
                 Some((false, _)) => return Ok(Some(Answer::Impossible { way: way.to_vec(), by: Method::Search })),
                 Some((true, Some(results))) => {

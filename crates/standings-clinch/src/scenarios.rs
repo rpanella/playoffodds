@@ -1968,31 +1968,6 @@ fn solve_scenario_list(
                     if open_in_cube > 0 && is_new_region {
                         continue 'examine;
                     }
-                    if open_in_cube > 0 {
-                        build_later_from(&mut later_scratch, &relaxed_w);
-                        if later_state_holds_for_region(
-                            idx,
-                            &later_scratch,
-                            rules,
-                            team,
-                            target,
-                            want_make,
-                            week_games,
-                            &cube,
-                            8_192,
-                            list_deadline,
-                        ) {
-                            let wide_reg = widen_ruled_out(&cube, &later_scratch, list_deadline);
-                            if let Err(why) = note_region(&mut possible_regions, &wide_reg, &relaxed_w, &known_unsat_cubes, &kept_cubes, &asker) {
-                                fault = Some(why);
-                                complete = false;
-                                break 'topdown;
-                            }
-                            map.block(&wide_reg);
-                            learn_region(&mut learned_regions, wide_reg);
-                            break 'examine;
-                        }
-                    }
                 }
 
                 if open_in_cube > 0
