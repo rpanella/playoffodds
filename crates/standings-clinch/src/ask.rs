@@ -785,7 +785,6 @@ impl<'a> Asker<'a> {
                 team,
                 target,
                 want_make,
-                all_ties: false,
                 rivals: &self.rivals,
                 open_games: &self.open_games,
                 week_games: &self.week_games,

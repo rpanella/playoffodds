@@ -617,7 +617,6 @@ dependencies = [
 name = "standings-clinch"
 version = "0.1.0"
 dependencies = [
- "flate2",
  "pumpkin-conflict-resolvers",
  "pumpkin-constraints",
  "pumpkin-core",

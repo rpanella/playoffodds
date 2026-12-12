@@ -18,7 +18,6 @@ pub(crate) struct WitnessSearch<'s, 'a> {
     pub team: usize,
     pub target: ClinchTarget,
     pub want_make: bool,
-    pub all_ties: bool,
     pub rivals: &'s [usize],
     /// The games open in `base`.
     pub open_games: &'s [usize],
@@ -92,7 +91,6 @@ impl WitnessSearch<'_, '_> {
             own_div: usize,
             target: ClinchTarget,
             want_make: bool,
-            all_ties: bool,
             rival_mask: u64,
             allowed_of_game: &'b [u8],
             rem_open: &'b [usize],
@@ -283,7 +281,7 @@ impl WitnessSearch<'_, '_> {
                     ctx.team,
                     ctx.target,
                     ctx.want_make,
-                    ctx.all_ties,
+                    false,
                     None,
                 );
                 let res = if ok { Some(s.result.clone()) } else { None };
@@ -368,7 +366,6 @@ impl WitnessSearch<'_, '_> {
                 own_div,
                 target: self.target,
                 want_make: self.want_make,
-                all_ties: self.all_ties,
                 rival_mask,
                 allowed_of_game: &allowed_of_game,
                 rem_open: &rem_open,
@@ -404,7 +401,7 @@ impl WitnessSearch<'_, '_> {
                 self.team,
                 self.target,
                 self.want_make,
-                self.all_ties,
+                false,
                 None,
             );
             return if ok {
@@ -704,7 +701,7 @@ impl WitnessSearch<'_, '_> {
                     self.team,
                     self.target,
                     self.want_make,
-                    self.all_ties,
+                    false,
                     None,
                 ) {
                     return Some(trial.result);
@@ -795,7 +792,7 @@ impl WitnessSearch<'_, '_> {
                                     self.team,
                                     self.target,
                                     self.want_make,
-                                    self.all_ties,
+                                    false,
                                     None,
                                 )
                             {
@@ -890,7 +887,7 @@ impl WitnessSearch<'_, '_> {
                     self.team,
                     self.target,
                     self.want_make,
-                    self.all_ties,
+                    false,
                     None,
                 ) {
                     return Some(trial.result);
