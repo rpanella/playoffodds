@@ -11,7 +11,8 @@ use Illuminate\Foundation\Queue\Queueable;
 /**
  * The eliminations a snapshot's integer program proved (D73), searched again by the exact search alone, on the clinch
  * queue and worker. Nothing waits on it: it only logs and records what it finds. A failed one isn't retried at once;
- * `snapshot:clinch` queues it again for a current snapshot while some of its claims are still unsearched.
+ * `snapshot:clinch` queues it again for a current snapshot while some of its claims are still unsearched. A claim it
+ * leaves undecided goes to the long search (`ReproveSolverClaimsLong`).
  */
 class ReproveSolverClaims implements ShouldBeUnique, ShouldQueue
 {
@@ -39,6 +40,7 @@ class ReproveSolverClaims implements ShouldBeUnique, ShouldQueue
         $snapshot = Snapshot::find($this->snapshotId);
         if ($snapshot !== null) {
             $reproof->run($snapshot);
+            SolverReproof::queueLongIfWanted($snapshot);
         }
     }
 }

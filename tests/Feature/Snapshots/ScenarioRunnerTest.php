@@ -445,6 +445,76 @@ it('keeps the first ways of a list, those a search proved before those that rest
     expect([count($shown['alternatives']), $shown['more'], $shown['complete']])->toBe([4, 1, true]);
 });
 
+it('shows a way that rests on the solver once a search has confirmed the kept way with its conditions, and counts those the row does not hold', function () {
+    Queue::fake();
+    config(['snapshots.scenarios.ways' => 3]);
+    $snapshot = ($this->run)()->snapshot;
+    app(ClinchRunner::class)->run($snapshot);
+    // Four ways, each one condition on Denver's game; all but the win rest on the solver.
+    $way = fn (array $results, string $result): array => [($this->denver)($results, $result)];
+    $this->partialMock(EngineCli::class, fn (MockInterface $engine) => $engine->shouldReceive('scenarios')->once()->andReturn(($this->output)([[
+        'team' => 'nfl-den', 'target' => 'playoffs', 'outcome' => 'clinch', 'complete' => true, 'by_solver' => true,
+        'alternatives' => [$way(['tie'], 'tie'), $way(['home'], 'win'), $way(['away', 'tie'], 'loss_or_tie'), $way(['away'], 'loss')],
+        'ways_by_solver' => [true, false, true, true],
+        // The ways to prove: two of the written ways (one with its results in another order), and one that isn't written.
+        'solver_kept' => [$way(['tie', 'away'], 'loss_or_tie'), $way(['away'], 'loss'), $way(['home', 'away'], 'win_or_loss')],
+    ]])));
+
+    app(ScenarioRunner::class)->run($snapshot->refresh());
+
+    $row = ClinchScenario::where(['snapshot_id' => $snapshot->id, 'season_team_id' => ($this->team)('DEN'), 'target' => 'playoffs', 'outcome' => 'clinch'])->sole();
+    $shown = fn (): array => [array_map(fn (array $way): array => $way[0]['results'], $row->shownAlternatives()), $row->moreWays(), $row->shownComplete()];
+    // The row holds the win and the first two ways that rest on the solver, and shows the win.
+    expect(array_map(fn (array $way): array => $way[0]['results'], $row->alternatives))->toBe([['home'], ['tie'], ['away', 'tie']])
+        ->and($row->kept_written)->toBe([true, true, false])
+        ->and($shown())->toBe([[['home']], 0, false]);
+
+    // A search confirms "loss or tie": that way is shown, while the list waits for the others.
+    $row->update(['kept_reproof' => ['confirmed', null, null]]);
+    expect($shown())->toBe([[['home'], ['away', 'tie']], 0, false]);
+    // Then the loss, which the row doesn't hold: it is shown from the kept ways. The third isn't settled.
+    $row->update(['kept_reproof' => ['confirmed', 'confirmed', 'undecided'], 'reproof' => 'undecided']);
+    expect($shown())->toBe([[['home'], ['away', 'tie'], ['away']], 0, false]);
+    $page = collect(app(LeagueOdds::class)->scenarios($this->season, $snapshot->refresh(), SeasonTeam::find(($this->team)('DEN')))['lists'])
+        ->first(fn (array $list): bool => $list['target'] === 'playoffs' && $list['outcome'] === 'clinch');
+    expect([array_map(fn (array $way): string => $way[0]['text'], $page['alternatives']), $page['more'], $page['complete']])->toBe([['DEN win', 'DEN loss or tie', 'DEN loss'], 0, false]);
+    // With room for one way, the page counts the two others that are proved.
+    config(['snapshots.scenarios.ways' => 1]);
+    expect($shown())->toBe([[['home']], 2, false]);
+    config(['snapshots.scenarios.ways' => 3]);
+    // A row from before it was kept which kept ways are written shows and counts the confirmed ways it holds.
+    $row->update(['kept_written' => null]);
+    expect($shown())->toBe([[['home'], ['away', 'tie']], 0, false]);
+
+    // A confirmed kept way that isn't one of the written ways shows none of them.
+    $row->update(['kept_written' => [true, true, false], 'kept_reproof' => ['undecided_long', 'undecided', 'confirmed'], 'reproof' => 'undecided']);
+    expect($shown())->toBe([[['home']], 0, false]);
+
+    // A list with no way a search proved at first, whose row holds one way that isn't settled: the way confirmed
+    // since is shown, not a list that couldn't be worked out with one more way.
+    config(['snapshots.scenarios.ways' => 1]);
+    $row->update(['alternatives' => [$row->alternatives[1]], 'ways_by_solver' => [true], 'ways_total' => 3, 'ways_proven' => 0, 'kept_reproof' => ['undecided', 'confirmed', 'undecided']]);
+    expect($shown())->toBe([[['away']], 0, false]);
+});
+
+it('refuses a list that gives a way twice', function (array $list) {
+    Queue::fake();
+    $snapshot = ($this->run)()->snapshot;
+    app(ClinchRunner::class)->run($snapshot);
+    $ways = ['win' => [($this->denver)(['home'], 'win')], 'tie' => [($this->denver)(['tie'], 'tie')]];
+    $given = fn (array $names): array => array_map(fn (string $name): array => $ways[$name], $names);
+    $this->partialMock(EngineCli::class, fn (MockInterface $engine) => $engine->shouldReceive('scenarios')->once()->andReturn(($this->output)([[
+        'team' => 'nfl-den', 'target' => 'playoffs', 'outcome' => 'clinch', 'complete' => true, 'alternatives' => $given($list['alternatives']),
+    ] + (isset($list['solver_kept']) ? ['by_solver' => true, 'ways_by_solver' => [false, true], 'solver_kept' => $given($list['solver_kept'])] : [])])));
+
+    expect(fn () => app(ScenarioRunner::class)->run($snapshot->refresh()))->toThrow(SnapshotException::class, 'with a way given twice');
+    expect(ClinchScenario::where('snapshot_id', $snapshot->id)->count())->toBe(0);
+})->with([
+    'among its ways' => [['alternatives' => ['win', 'win']]],
+    // A search would be asked the same claim twice, and the page count one way as two.
+    'among its ways to prove' => [['alternatives' => ['win', 'tie'], 'solver_kept' => ['tie', 'tie']]],
+]);
+
 it('refuses a way with two conditions on one game', function (array $list) {
     Queue::fake();
     $snapshot = ($this->run)()->snapshot;

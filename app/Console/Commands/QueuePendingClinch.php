@@ -77,9 +77,12 @@ class QueuePendingClinch extends Command
             LongScenarioRunner::queueIfWanted($snapshot);
         }
 
-        // The solver's eliminations not yet searched again without it (D73), should a dispatch have been lost.
+        // The solver's eliminations not yet searched again without it (D73), should a dispatch have been lost; and the
+        // long search of those the search left undecided, which ends when its time is up or the long scenarios run
+        // needs the worker, and goes on from here.
         foreach (Snapshot::whereIn('id', $current->keys())->get() as $snapshot) {
             SolverReproof::queueIfNeeded($snapshot);
+            SolverReproof::queueLongIfWanted($snapshot);
         }
 
         return self::SUCCESS;

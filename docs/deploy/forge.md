@@ -177,7 +177,9 @@ Set these up after the first deploy, once the site's `current` directory exists.
   - queue `clinch`, timeout `420`: the clinch searches queued after a publish with new results (02 §3 step 8), and
     then that snapshot's clinching scenarios (step 9), then, when any of its claims rest on the engine's solver, a
     search of those again without it (D73). Such a claim is pending until that search has confirmed it: pages show
-    nothing of it before, and a claim the search contradicts is never shown and is logged as an error. Each job takes
+    nothing of it before, and a claim the search contradicts is never shown and is logged as an error; a list with
+    such a way then shows none of its ways. A claim the search doesn't settle in its 30 seconds goes to the long
+    worker (below). Each job takes
     up to about 4–5 minutes, so they have their own worker and never hold up an odds run. The engine works on
     `SNAPSHOT_ENGINE_WORKERS` lists at once (2 by default), each with a Python helper of its own for the solver; the
     clinch and scenario diagnostics record `solver: false` when it ran without one. On the t3.small the two workers
@@ -199,6 +201,16 @@ Set these up after the first deploy, once the site's `current` directory exists.
     diagnostics (`long_scenarios`). One left `running` after a restart is queued again once by `snapshot:clinch`
     (after its limit and two hours), then marked failed; a failed one isn't retried, and the next snapshot with an
     incomplete list takes another.
+
+    The same worker runs the long search: each claim of the current snapshot that the clinch worker's search left
+    undecided is searched once more, for up to 15 minutes (`SNAPSHOT_LONG_REPROOF_SEARCH_MS`), one claim at a time on
+    one vCPU, at the lowest priority. A way of a list is shown as soon as its own search has confirmed it; the list
+    says it isn't complete until every one of its ways is proved. A claim this search doesn't settle either stays
+    pending. It has 6 hours for the claims on one set of results (`SNAPSHOT_LONG_REPROOF_TOTAL_MS`: no search starts
+    without the time for one left), waits while a long scenarios run is queued or running, and stops when new results
+    come in or a deploy restarts the workers; `snapshot:clinch` queues it again while it has a claim to search. Its
+    counts are in the snapshot's diagnostics (`reproof.long`); a search that fails is reported, counted there
+    (`failed`) and tried again last. `SNAPSHOT_LONG_REPROOF=false` turns it off. It needs nothing new on the server.
 - **After a deploy that adds or changes the scenarios:** snapshots published before it have none, and pages say
   they're being worked out until the next run with a new engine build publishes. Start one with
   `php artisan snapshot:run nfl`; the clinch worker then computes the statuses and the scenarios.

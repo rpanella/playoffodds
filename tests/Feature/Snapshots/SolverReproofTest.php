@@ -4,15 +4,20 @@
 // season with the last week unplayed. Its week 17 needs no solver, so the tests mark some claims as resting on it.
 
 use App\Jobs\ComputeClinch;
+use App\Jobs\ComputeLongScenarios;
+use App\Jobs\RefreshScenarios;
 use App\Jobs\ReproveSolverClaims;
+use App\Jobs\ReproveSolverClaimsLong;
 use App\Models\ClinchContradiction;
 use App\Models\ClinchScenario;
 use App\Models\ClinchStatus;
 use App\Models\Game;
 use App\Models\Snapshot;
+use App\Services\Site\LeagueOdds;
 use App\Services\Snapshots\ClinchRunner;
 use App\Services\Snapshots\EngineCli;
 use App\Services\Snapshots\InputBuilder;
+use App\Services\Snapshots\LongScenarioRunner;
 use App\Services\Snapshots\ScenarioOutputs;
 use App\Services\Snapshots\ScenarioRunner;
 use App\Services\Snapshots\SnapshotException;
@@ -20,7 +25,9 @@ use App\Services\Snapshots\SnapshotRunner;
 use App\Services\Snapshots\SolverReproof;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Events\QueryExecuted;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Exceptions;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Process;
 use Illuminate\Support\Facades\Queue;
@@ -146,14 +153,15 @@ it('never shows a claim that a completion contradicts, keeps the completion, and
 
     Log::shouldHaveReceived('error')->twice()->withArgs(fn (string $message, array $context): bool => str_contains($message, 'contradicts')
         && $context['snapshot_id'] === $this->snapshot->id && in_array($context['results'], $against, true));
-    // The status stays as it shows while pending, for good; so does the list, without the way.
+    // The status stays as it shows while pending, for good. The list shows none of its ways: the engine contradicted
+    // itself on it.
     expect($this->status->refresh()->reproof)->toBe('contradicted')
         ->and($this->status->shownStatus())->toBe('alive')
         ->and($this->status->contradiction)->toBe(['status' => $against['status']])
         ->and($this->list->refresh()->reproof)->toBe('contradicted')
         ->and($this->list->kept_reproof)->toBe(['contradicted'])
         ->and($this->list->contradiction)->toBe([['way' => 0, 'results' => $against['way']]])
-        ->and($this->list->shownAlternatives())->toBe(array_slice($this->list->alternatives, 1))
+        ->and($this->list->shownAlternatives())->toBe([])
         ->and($this->list->shownComplete())->toBeFalse()
         ->and($this->snapshot->refresh()->diagnostics['reproof'])->toMatchArray(['contradicted' => 2, 'undecided' => 0, 'confirmed' => 0])
         // Each contradicted claim has a row of its own, with its completion, and is in the snapshot's diagnostics.
@@ -424,4 +432,547 @@ it('queues the statuses from the clinch job, though the scenarios failed', funct
     (new ComputeClinch($this->snapshot->id))->handle(app(ClinchRunner::class));
 
     Queue::assertPushed(ReproveSolverClaims::class, fn (ReproveSolverClaims $job): bool => $job->snapshotId === $this->snapshot->id);
+});
+
+// The long search (`snapshots.reproof.long`): one more search, much longer, of each claim the search left undecided.
+
+it('searches a claim the search left undecided once more at length, and counts it once that has confirmed it', function () {
+    // As the search leaves them when it doesn't settle them in its time.
+    $this->status->update(['reproof' => 'undecided']);
+    $this->list->update(['kept_reproof' => ['undecided'], 'reproof' => 'undecided']);
+    expect($this->status->shownStatus())->toBe('alive')->and($this->list->shownComplete())->toBeFalse();
+
+    app(SolverReproof::class)->runLong($this->snapshot->season_id);
+
+    expect($this->status->refresh()->reproof)->toBe('confirmed')
+        ->and($this->status->shownStatus())->toBe('eliminated')
+        ->and($this->list->refresh()->kept_reproof)->toBe(['confirmed'])
+        ->and($this->list->reproof)->toBe('confirmed')
+        ->and($this->list->shownComplete())->toBeTrue()
+        // Counted apart from the search's own.
+        ->and($this->snapshot->refresh()->diagnostics['reproof']['long'])->toMatchArray(['claims' => 2, 'confirmed' => 2, 'undecided' => 0, 'contradicted' => 0])
+        ->and($this->snapshot->diagnostics['reproof'])->not->toHaveKey('claims');
+});
+
+it('asks the long search one claim at a time, keeps each answer as it comes, and leaves one it does not settle pending for good', function () {
+    $ways = $this->list->alternatives;
+    $this->status->update(['reproof' => 'undecided']);
+    // Two ways to prove, which are the list's first two ways as written.
+    $this->list->update([
+        'ways_by_solver' => array_map(fn (int $way): bool => $way < 2, array_keys($ways)),
+        'solver_kept' => [$ways[0], $ways[1]], 'kept_reproof' => ['undecided', 'undecided'], 'reproof' => 'undecided',
+    ]);
+    $asked = [];
+    // A plain closure: an arrow function would take `$asked` by value.
+    $this->partialMock(EngineCli::class, function (MockInterface $engine) use (&$asked): void {
+        $engine->shouldReceive('reproveLong')->times(3)->andReturnUsing(function (array $input, int $searchMs) use (&$asked): array {
+            // What the rows had when this claim was asked: the answers before it are kept already.
+            $asked[] = [count($input['claims']), $searchMs, $this->status->refresh()->reproof, $this->list->refresh()->kept_reproof];
+            $claim = $input['claims'][0];
+
+            return [
+                'schema' => 'reprove-output/1',
+                'input_digest' => (new EngineCli)->inputDigest($input),
+                // The status and the first way are confirmed; the second way isn't settled.
+                'results' => [['answer' => count($asked) < 3 ? 'confirmed' : 'undecided', 'searched' => true] + $claim],
+                'runtime_ms' => 7,
+            ];
+        });
+    });
+    config(['snapshots.reproof.long.search_ms' => 5000]);
+
+    app(SolverReproof::class)->runLong($this->snapshot->season_id);
+
+    expect($asked)->toBe([
+        [1, 5000, 'undecided', ['undecided', 'undecided']],
+        [1, 5000, 'confirmed', ['undecided', 'undecided']],
+        [1, 5000, 'confirmed', ['confirmed', 'undecided']],
+    ])
+        ->and($this->list->refresh()->kept_reproof)->toBe(['confirmed', 'undecided_long'])
+        ->and($this->list->reproof)->toBe('undecided_long')
+        // The way the long search confirmed is shown with the ways a search had proved; the list isn't complete.
+        ->and($this->list->shownAlternatives())->toBe([...array_slice($ways, 2), $ways[0]])
+        ->and($this->list->shownComplete())->toBeFalse()
+        ->and($this->snapshot->refresh()->diagnostics['reproof']['long'])->toBe(['claims' => 3, 'confirmed' => 2, 'undecided' => 1, 'contradicted' => 0, 'runtime_ms' => 21]);
+
+    // Neither search takes the way up again.
+    Queue::fake([ReproveSolverClaims::class, ReproveSolverClaimsLong::class]);
+    SolverReproof::queueIfNeeded($this->snapshot);
+    SolverReproof::queueLongIfWanted($this->snapshot);
+    app(SolverReproof::class)->runLong($this->snapshot->season_id);
+    Queue::assertNothingPushed();
+});
+
+it('queues the long search after the search and from snapshot:clinch, for the season of a current snapshot with an undecided claim', function () {
+    Queue::fake([ReproveSolverClaimsLong::class]);
+    ($this->answering)(['answer' => 'confirmed'], ['answer' => 'undecided']);
+
+    (new ReproveSolverClaims($this->snapshot->id))->handle(app(SolverReproof::class));
+
+    expect($this->list->refresh()->reproof)->toBe('undecided');
+    Queue::assertPushedOn('scenarios-long', ReproveSolverClaimsLong::class, fn (ReproveSolverClaimsLong $job): bool => $job->seasonId === $this->snapshot->season_id);
+
+    Queue::fake([ReproveSolverClaimsLong::class]); // as if the dispatch were lost
+    $this->artisan('snapshot:clinch')->assertSuccessful();
+    Queue::assertPushed(ReproveSolverClaimsLong::class, fn (ReproveSolverClaimsLong $job): bool => $job->seasonId === $this->snapshot->season_id);
+
+    // Not for a snapshot that is no longer the current one: the long search is of the current one's claims.
+    Queue::fake([ReproveSolverClaimsLong::class]);
+    fakeOdds(pHome: 0.60);
+    ($this->run)($this->asOf->addMinutes(20));
+    Queue::fake([ReproveSolverClaimsLong::class]);
+    SolverReproof::queueLongIfWanted($this->snapshot);
+    Queue::assertNotPushed(ReproveSolverClaimsLong::class);
+});
+
+it('holds the long search back', function (string $while) {
+    Queue::fake([ReproveSolverClaimsLong::class, ComputeLongScenarios::class, RefreshScenarios::class]);
+    $this->list->update(['kept_reproof' => ['undecided'], 'reproof' => 'undecided']);
+    $current = $this->snapshot;
+    match ($while) {
+        'turned off' => config(['snapshots.reproof.long.enabled' => false]),
+        'a long scenarios run of the season is queued' => $this->snapshot->update(['long_scenarios_status' => Snapshot::LONG_SCENARIOS_PENDING]),
+        // The run is done, and the job that computes the lists again from it is still to come.
+        'the lists are about to be computed again from a long scenarios run' => (function (): void {
+            config(['snapshots.scenarios.long.total_ms' => 120000, 'snapshots.scenarios.long.check_seconds' => 1]);
+            $this->snapshot->update(['long_scenarios_status' => Snapshot::LONG_SCENARIOS_PENDING]);
+            app(LongScenarioRunner::class)->run($this->snapshot);
+            expect($this->snapshot->refresh()->long_scenarios_status)->toBe(Snapshot::LONG_SCENARIOS_DONE);
+            Queue::assertPushed(RefreshScenarios::class);
+        })(),
+        // All but the time of one more search, less a millisecond, so a search could run past the time there is. It
+        // was spent on the snapshot these lists were copied from: the copy has the same claims.
+        'the claims on these results have had their time' => (function () use (&$current): void {
+            $this->snapshot->update(['diagnostics' => array_replace_recursive($this->snapshot->diagnostics, ['reproof' => ['long' => ['runtime_ms' => config('snapshots.reproof.long.total_ms') - config('snapshots.reproof.long.search_ms') + 1]]])]);
+            fakeOdds(pHome: 0.60);
+            $current = ($this->run)($this->asOf->addMinutes(20));
+            expect($current->diagnostics['scenarios']['copied_from'])->toBe($this->snapshot->id);
+        })(),
+    };
+    $list = ClinchScenario::where(['snapshot_id' => $current->id, 'by_solver' => true])->sole();
+    expect($list->reproof)->toBe('undecided');
+    $this->partialMock(EngineCli::class, fn (MockInterface $engine) => $engine->shouldNotReceive('reproveLong'));
+
+    SolverReproof::queueLongIfWanted($current);
+    app(SolverReproof::class)->runLong($current->season_id);
+
+    Queue::assertNotPushed(ReproveSolverClaimsLong::class);
+    expect($list->refresh()->kept_reproof)->toBe(['undecided']);
+})->with([
+    'turned off',
+    'a long scenarios run of the season is queued',
+    'the lists are about to be computed again from a long scenarios run',
+    'the claims on these results have had their time',
+]);
+
+it('gives the answer to a copy that became current while the long search ran, and goes on with the copy', function (string $claim) {
+    Queue::fake([ReproveSolverClaimsLong::class]);
+    $ways = $this->list->alternatives;
+    if ($claim === 'a status') {
+        $this->status->update(['reproof' => 'undecided']);
+        $this->list->update(['by_solver' => false]);
+    } else {
+        $this->status->update(['by_solver' => false]);
+        $this->list->update(['solver_kept' => [$ways[0], $ways[1]], 'kept_reproof' => ['undecided', 'undecided'], 'reproof' => 'undecided']);
+    }
+    $copy = null;
+    $this->partialMock(EngineCli::class, function (MockInterface $engine) use (&$copy, $claim): void {
+        $engine->shouldReceive('reproveLong')->times($claim === 'a status' ? 1 : 2)->andReturnUsing(function (array $input) use (&$copy): array {
+            // While the first search runs, only the odds move: the next snapshot copies the claims, still undecided.
+            if ($copy === null) {
+                fakeOdds(pHome: 0.60);
+                $copy = ($this->run)($this->asOf->addMinutes(20));
+            }
+
+            return [
+                'schema' => 'reprove-output/1',
+                'input_digest' => (new EngineCli)->inputDigest($input),
+                'results' => [['answer' => 'confirmed', 'searched' => true] + $input['claims'][0]],
+                'runtime_ms' => 5,
+            ];
+        });
+    });
+
+    app(SolverReproof::class)->runLong($this->snapshot->season_id);
+
+    // The copy has the answer of the search it was made during, with no search of its own for it.
+    if ($claim === 'a status') {
+        expect($this->status->refresh()->reproof)->toBe('confirmed')
+            ->and(ClinchStatus::where(['snapshot_id' => $copy->id, 'by_solver' => true])->sole()->shownStatus())->toBe('eliminated')
+            ->and($copy->refresh()->diagnostics)->not->toHaveKey('reproof');
+
+        return;
+    }
+    // And the search of the list's other way was the copy's: the first snapshot is no longer shown.
+    expect($this->list->refresh()->kept_reproof)->toBe(['confirmed', 'undecided'])
+        ->and(ClinchScenario::where(['snapshot_id' => $copy->id, 'by_solver' => true])->sole()->kept_reproof)->toBe(['confirmed', 'confirmed'])
+        ->and($copy->refresh()->diagnostics['reproof']['long'])->toMatchArray(['claims' => 1, 'confirmed' => 1]);
+})->with(['a status', 'a way of a list']);
+
+it('keeps a contradiction of a claim whatever the claim has by then, and no other answer for a claim answered meanwhile', function (string $meanwhile, string $answer, string $kept) {
+    $this->status->update(['reproof' => 'undecided']);
+    $this->list->update(['by_solver' => false]);
+    $this->partialMock(EngineCli::class, fn (MockInterface $engine) => $engine->shouldReceive('reproveLong')->once()
+        ->andReturnUsing(function (array $input) use ($meanwhile, $answer): array {
+            // Another run answers the claim while this one searches it.
+            $this->status->update(['reproof' => $meanwhile]);
+
+            return [
+                'schema' => 'reprove-output/1',
+                'input_digest' => (new EngineCli)->inputDigest($input),
+                'results' => [['answer' => $answer, 'searched' => true] + ($answer === 'contradicted' ? ['results' => ($this->completion)()] : []) + $input['claims'][0]],
+                'runtime_ms' => 5,
+            ];
+        }));
+
+    app(SolverReproof::class)->runLong($this->snapshot->season_id);
+
+    expect($this->status->refresh()->reproof)->toBe($kept)
+        ->and($this->status->shownStatus())->toBe($kept === 'confirmed' ? 'eliminated' : 'alive');
+})->with([
+    // A completion that breaks the claim: the confirmation doesn't stand beside it.
+    'a contradiction of a claim confirmed meanwhile' => ['confirmed', 'contradicted', 'contradicted'],
+    'a confirmation of a claim contradicted meanwhile' => ['contradicted', 'confirmed', 'contradicted'],
+    'no answer to a claim confirmed meanwhile' => ['confirmed', 'undecided', 'confirmed'],
+]);
+
+it('searches at length a way left undecided in a list that has a contradicted way', function () {
+    $ways = $this->list->alternatives;
+    $this->status->update(['by_solver' => false]);
+    // The list's own outcome is its worst way's.
+    $this->list->update(['solver_kept' => [$ways[0], $ways[1]], 'kept_reproof' => ['contradicted', 'undecided'], 'reproof' => 'contradicted']);
+    Queue::fake([ReproveSolverClaimsLong::class]);
+    SolverReproof::queueLongIfWanted($this->snapshot);
+    Queue::assertPushed(ReproveSolverClaimsLong::class);
+
+    app(SolverReproof::class)->runLong($this->snapshot->season_id);
+
+    expect($this->list->refresh()->kept_reproof)->toBe(['contradicted', 'confirmed'])
+        ->and($this->list->reproof)->toBe('contradicted')
+        ->and($this->list->shownComplete())->toBeFalse();
+});
+
+it('counts the time of a search that failed, and goes on with the other claims', function () {
+    Exceptions::fake();
+    $ways = $this->list->alternatives;
+    // Three claims: the status, then the list's two ways to prove.
+    $this->status->update(['reproof' => 'undecided']);
+    $this->list->update(['solver_kept' => [$ways[0], $ways[1]], 'kept_reproof' => ['undecided', 'undecided'], 'reproof' => 'undecided']);
+    $calls = 0;
+    $this->partialMock(EngineCli::class, function (MockInterface $engine) use (&$calls): void {
+        // A claim whose search failed isn't searched again in the run.
+        $engine->shouldReceive('reproveLong')->times(3)->andReturnUsing(function (array $input) use (&$calls): array {
+            if (++$calls === 1) {
+                throw new SnapshotException('Engine reprove failed');
+            }
+
+            return [
+                'schema' => 'reprove-output/1',
+                'input_digest' => (new EngineCli)->inputDigest($input),
+                'results' => [['answer' => 'confirmed', 'searched' => true] + $input['claims'][0]],
+                'runtime_ms' => 5,
+            ];
+        });
+    });
+
+    app(SolverReproof::class)->runLong($this->snapshot->season_id);
+
+    Exceptions::assertReported(fn (SnapshotException $e): bool => $e->getMessage() === 'Engine reprove failed');
+    expect($this->status->refresh()->reproof)->toBe('undecided')
+        ->and($this->list->refresh()->kept_reproof)->toBe(['confirmed', 'confirmed'])
+        ->and($this->snapshot->refresh()->diagnostics['reproof']['long'])->toMatchArray(['claims' => 2, 'confirmed' => 2, 'failed' => 1])
+        ->and($this->snapshot->diagnostics['reproof']['long']['runtime_ms'])->toBeGreaterThanOrEqual(10);
+});
+
+it('ends the run at a second failure, and takes the claims whose search failed last in the next runs, the one that failed longest ago first, also on a copy', function () {
+    Exceptions::fake();
+    $ways = $this->list->alternatives;
+    // Three claims: the status, then the list's two ways to prove.
+    $this->status->update(['reproof' => 'undecided']);
+    $this->list->update(['solver_kept' => [$ways[0], $ways[1]], 'kept_reproof' => ['undecided', 'undecided'], 'reproof' => 'undecided']);
+    $asked = [];
+    $this->partialMock(EngineCli::class, function (MockInterface $engine) use (&$asked): void {
+        $engine->shouldReceive('reproveLong')->times(7)->andReturnUsing(function (array $input) use (&$asked): array {
+            $asked[] = $input['claims'][0];
+            // Every search fails, but for the second one of the claim that is asked third (the list's second way).
+            if (count($asked) < 3 || count(array_keys($asked, $asked[2], true)) !== 2 || $input['claims'][0] !== $asked[2]) {
+                throw new SnapshotException('Engine reprove failed (search '.count($asked).')');
+            }
+
+            return [
+                'schema' => 'reprove-output/1',
+                'input_digest' => (new EngineCli)->inputDigest($input),
+                'results' => [['answer' => 'confirmed', 'searched' => true] + $input['claims'][0]],
+                'runtime_ms' => 5,
+            ];
+        });
+    });
+    $run = fn () => app(SolverReproof::class)->runLong($this->snapshot->season_id);
+
+    // The status and the first way fail: the run ends before the second way.
+    expect($run)->toThrow(SnapshotException::class, 'Engine reprove failed (search 2)');
+    expect($this->list->refresh()->kept_reproof)->toBe(['undecided', 'undecided'])
+        ->and($this->snapshot->refresh()->diagnostics['reproof']['long'])->toMatchArray(['claims' => 0, 'failed' => 2]);
+
+    // Only the odds move: the next runs are of a copy, which has the same claims, and the order goes on from there.
+    Queue::fake([ReproveSolverClaimsLong::class]);
+    fakeOdds(pHome: 0.60);
+    $copy = ($this->run)($this->asOf->addMinutes(20));
+    // The next run starts with the way that has not failed, which fails too, and ends at the status.
+    expect($run)->toThrow(SnapshotException::class, 'Engine reprove failed (search 4)');
+    // The one after takes them as they failed: the first way, then the second way again, which has its search.
+    expect($run)->toThrow(SnapshotException::class, 'Engine reprove failed (search 7)');
+
+    expect($asked[2])->toHaveKey('conditions')
+        ->and($asked[2])->not->toBe($asked[1])
+        ->and(array_slice($asked, 3))->toBe([$asked[0], $asked[1], $asked[2], $asked[0]])
+        ->and(ClinchScenario::where(['snapshot_id' => $copy->id, 'by_solver' => true])->sole()->kept_reproof)->toBe(['undecided', 'confirmed'])
+        ->and($copy->refresh()->diagnostics['reproof']['long'])->toMatchArray(['claims' => 1, 'confirmed' => 1, 'failed' => 4]);
+});
+
+it('gives what the search found to a copy that became current while it searched', function () {
+    Queue::fake([ReproveSolverClaims::class, ReproveSolverClaimsLong::class]);
+    $copy = null;
+    $this->partialMock(EngineCli::class, function (MockInterface $engine) use (&$copy): void {
+        $engine->shouldReceive('reprove')->once()->andReturnUsing(function (array $input) use (&$copy): array {
+            // Only the odds move while the claims are searched: the next snapshot copies them, unsearched.
+            fakeOdds(pHome: 0.60);
+            $copy = ($this->run)($this->asOf->addMinutes(20));
+
+            return [
+                'schema' => 'reprove-output/1',
+                'input_digest' => (new EngineCli)->inputDigest($input),
+                // The status is confirmed; against the list's way to prove there is a completion.
+                'results' => array_map(fn (array $claim): array => (isset($claim['conditions'])
+                    ? ['answer' => 'contradicted', 'results' => ($this->completion)($claim['conditions'])]
+                    : ['answer' => 'confirmed']) + ['searched' => true] + $claim, $input['claims']),
+                'runtime_ms' => 5,
+            ];
+        });
+    });
+
+    app(SolverReproof::class)->run($this->snapshot);
+
+    // The page shows the copy by now: it has the confirmation, and the completion with all that follows from it.
+    $status = ClinchStatus::where(['snapshot_id' => $copy->id, 'by_solver' => true])->sole();
+    $list = ClinchScenario::where(['snapshot_id' => $copy->id, 'by_solver' => true])->sole();
+    expect($status->reproof)->toBe('confirmed')
+        ->and($status->shownStatus())->toBe('eliminated')
+        ->and($list->kept_reproof)->toBe(['contradicted'])
+        ->and($list->shownAlternatives())->toBe([])
+        ->and(ClinchContradiction::where('snapshot_id', $copy->id)->count())->toBe(1);
+    // And nothing is left for a search of the copy's own.
+    Queue::fake([ReproveSolverClaims::class]);
+    SolverReproof::queueIfNeeded($copy);
+    Queue::assertNotPushed(ReproveSolverClaims::class);
+});
+
+it('gives a copy the status as a completion against a way of the team\'s list left it, though the copy has other lists', function () {
+    Queue::fake([ReproveSolverClaims::class, ReproveSolverClaimsLong::class]);
+    $this->status->update(['by_solver' => false]);
+    // The list's team is said to be out already, on the solver's word: the status is searched with the list's way.
+    $out = ClinchStatus::where(['snapshot_id' => $this->snapshot->id, 'season_team_id' => $this->list->season_team_id, 'target' => $this->list->target])->sole();
+    $out->update(['status' => 'eliminated', 'controls_destiny' => null, 'by_solver' => true]);
+    $copy = null;
+    $this->partialMock(EngineCli::class, function (MockInterface $engine) use (&$copy): void {
+        $engine->shouldReceive('reprove')->once()->andReturnUsing(function (array $input) use (&$copy): array {
+            // While the claims are searched, a snapshot with the same standings and other lists becomes current
+            // (a game moved to another week, say): it copies the status, unsearched.
+            fakeOdds(pHome: 0.60);
+            $copy = ($this->run)($this->asOf->addMinutes(20));
+            $copy->update(['scenarios_sha256' => str_repeat('0', 64)]);
+
+            return [
+                'schema' => 'reprove-output/1',
+                'input_digest' => (new EngineCli)->inputDigest($input),
+                // The search confirms that the team is out, and finds a completion against the way: in it the team is in.
+                'results' => array_map(fn (array $claim): array => (isset($claim['conditions'])
+                    ? ['answer' => 'contradicted', 'results' => ($this->completion)($claim['conditions'])]
+                    : ['answer' => 'confirmed']) + ['searched' => true] + $claim, $input['claims']),
+                'runtime_ms' => 5,
+            ];
+        });
+    });
+
+    app(SolverReproof::class)->run($this->snapshot);
+
+    // The completion withdrew the confirmation, and the copy gets the status as that left it.
+    $copied = ClinchStatus::where(['snapshot_id' => $copy->id, 'season_team_id' => $out->season_team_id, 'target' => $out->target])->sole();
+    expect($out->refresh()->reproof)->toBe('contradicted')
+        ->and($copied->reproof)->toBe('contradicted')
+        ->and($copied->shownStatus())->toBe('alive');
+});
+
+it('holds a completion against a way of a team\'s list against the team\'s status too', function () {
+    // The list says when its team is out this week; here the team is said to be out already, on a search's word.
+    $this->status->update(['by_solver' => false]);
+    $out = ClinchStatus::where(['snapshot_id' => $this->snapshot->id, 'season_team_id' => $this->list->season_team_id, 'target' => $this->list->target])->sole();
+    $out->update(['status' => 'eliminated', 'controls_destiny' => null]);
+    expect($out->shownStatus())->toBe('eliminated');
+    // A search finds a completion against the way: in it the team reaches the target.
+    ($this->answering)(['answer' => 'contradicted']);
+
+    app(SolverReproof::class)->run($this->snapshot);
+
+    expect($out->refresh()->reproof)->toBe('contradicted')
+        ->and($out->shownStatus())->toBe('alive')
+        ->and($out->contradiction)->toBe(['status' => ($this->completion)($this->list->solver_kept[0])]);
+});
+
+it('shows none of a list once a search has found a completion against one of its ways, also when the list was computed again or copied', function () {
+    [$first, $second] = Game::where('status', 'scheduled')->orderBy('sc_game_id')->take(2)->get()->all();
+    $way = fn (Game $game, array $results, string $result): array => [['game_id' => $game->id, 'results' => $results, 'season_team_id' => $game->home_season_team_id, 'result' => $result]];
+    // Two ways a search proved when the list was worked out, then three that rest on the solver.
+    $ways = [$way($second, ['home', 'tie'], 'win_or_tie'), $way($first, ['tie'], 'tie'), $way($first, ['home'], 'win'), $way($second, ['home'], 'win'), $way($first, ['away'], 'loss')];
+    $this->status->update(['by_solver' => false]);
+    $this->list->update([
+        'alternatives' => $ways, 'ways_by_solver' => [false, false, true, true, true], 'ways_total' => 5, 'ways_proven' => 2,
+        // A search has confirmed the first and the third of the ways to prove; the second is still to be searched.
+        'solver_kept' => array_slice($ways, 2), 'kept_reproof' => ['confirmed', null, 'confirmed'], 'kept_written' => [true, true, true],
+    ]);
+    $page = fn (Snapshot $snapshot): array => Arr::only(collect(app(LeagueOdds::class)->scenarios($snapshot->season, $snapshot->refresh(), $this->list->seasonTeam)['lists'])
+        ->first(fn (array $list): bool => $list['target'] === $this->list->target && $list['outcome'] === 'eliminate'), ['alternatives', 'more', 'complete']);
+    expect($this->list->shownAlternatives())->toBe([$ways[0], $ways[1], $ways[2], $ways[4]])
+        ->and($page($this->snapshot)['alternatives'])->toHaveCount(4);
+    // The search finds a completion against "the second game: home": in it every game is a home win. It lies inside
+    // "the first game: home", which a search had confirmed, and "the second game: home or tie", which one had proved.
+    ($this->answering)(['answer' => 'contradicted']);
+
+    app(SolverReproof::class)->run($this->snapshot);
+
+    // The engine contradicted itself on this list: none of its ways is shown.
+    expect($this->list->refresh()->kept_reproof)->toBe(['confirmed', 'contradicted', 'confirmed'])
+        ->and($this->list->shownAlternatives())->toBe([])
+        ->and($this->list->moreWays())->toBe(0)
+        ->and($this->list->shownComplete())->toBeFalse()
+        ->and($page($this->snapshot))->toEqual(['alternatives' => [], 'more' => 0, 'complete' => false]);
+
+    // The list computed again, as after a long scenarios run: a new row, with nothing of what the search found. The
+    // snapshot still has the completion, and the page shows none of the list.
+    $again = $this->list->replicate()->fill(['kept_reproof' => [null, null, null], 'reproof' => null, 'contradiction' => null]);
+    $this->list->delete();
+    $again->save();
+    expect($again->shownAlternatives())->toBe([$ways[0], $ways[1]])
+        ->and($page($this->snapshot))->toEqual(['alternatives' => [], 'more' => 0, 'complete' => false]);
+
+    // Nor does the page of a snapshot that copies the list.
+    Queue::fake([ReproveSolverClaims::class, ReproveSolverClaimsLong::class]);
+    fakeOdds(pHome: 0.60);
+    $copy = ($this->run)($this->asOf->addMinutes(20));
+    expect($copy->diagnostics['scenarios']['copied_from'])->toBe($this->snapshot->id)
+        ->and($page($copy))->toEqual(['alternatives' => [], 'more' => 0, 'complete' => false]);
+});
+
+it('gives a contradiction to the copy that became current, though the list it was searched for was computed again meanwhile', function () {
+    Queue::fake([ReproveSolverClaimsLong::class]);
+    $this->status->update(['by_solver' => false]);
+    $this->list->update(['kept_reproof' => ['undecided'], 'reproof' => 'undecided']);
+    $copy = null;
+    $this->partialMock(EngineCli::class, function (MockInterface $engine) use (&$copy): void {
+        $engine->shouldReceive('reproveLong')->once()->andReturnUsing(function (array $input) use (&$copy): array {
+            // Only the odds move: the next snapshot copies the list, and a search of its own confirms the way there.
+            // Then the first snapshot's list is computed again, as after a long scenarios run.
+            fakeOdds(pHome: 0.60);
+            $copy = ($this->run)($this->asOf->addMinutes(20));
+            ClinchScenario::where(['snapshot_id' => $copy->id, 'by_solver' => true])->sole()->update(['kept_reproof' => ['confirmed'], 'reproof' => 'confirmed']);
+            $this->list->delete();
+
+            return [
+                'schema' => 'reprove-output/1',
+                'input_digest' => (new EngineCli)->inputDigest($input),
+                'results' => [['answer' => 'contradicted', 'searched' => true, 'results' => ($this->completion)($input['claims'][0]['conditions'])] + $input['claims'][0]],
+                'runtime_ms' => 5,
+            ];
+        });
+    });
+
+    app(SolverReproof::class)->runLong($this->snapshot->season_id);
+
+    // The completion is the copy's too, whatever the copy had for the way: its list shows nothing.
+    $copied = ClinchScenario::where(['snapshot_id' => $copy->id, 'by_solver' => true])->sole();
+    expect($copied->kept_reproof)->toBe(['contradicted'])
+        ->and($copied->reproof)->toBe('contradicted')
+        ->and($copied->shownAlternatives())->toBe([])
+        ->and($copied->shownComplete())->toBeFalse()
+        ->and(ClinchContradiction::where('snapshot_id', $this->snapshot->id)->count())->toBe(1)
+        ->and(ClinchContradiction::where('snapshot_id', $copy->id)->sole()->results)->toBe($copied->contradiction[0]['results']);
+});
+
+it('gives the copy what stands for a claim, not an answer that the claim\'s own snapshot refused', function () {
+    Queue::fake([ReproveSolverClaimsLong::class]);
+    $this->status->update(['reproof' => 'undecided']);
+    $this->list->update(['by_solver' => false]);
+    $copy = null;
+    $this->partialMock(EngineCli::class, function (MockInterface $engine) use (&$copy): void {
+        $engine->shouldReceive('reproveLong')->once()->andReturnUsing(function (array $input) use (&$copy): array {
+            // Only the odds move: the next snapshot copies the status, undecided. Then another run finds a completion
+            // against the claim, while this search is about to confirm it.
+            fakeOdds(pHome: 0.60);
+            $copy = ($this->run)($this->asOf->addMinutes(20));
+            $this->status->update(['reproof' => 'contradicted', 'contradiction' => ['status' => ($this->completion)()]]);
+
+            return [
+                'schema' => 'reprove-output/1',
+                'input_digest' => (new EngineCli)->inputDigest($input),
+                'results' => [['answer' => 'confirmed', 'searched' => true] + $input['claims'][0]],
+                'runtime_ms' => 5,
+            ];
+        });
+    });
+
+    app(SolverReproof::class)->runLong($this->snapshot->season_id);
+
+    // The claim stays contradicted where it was searched, and that is what the copy gets, with the completion.
+    $copied = ClinchStatus::where(['snapshot_id' => $copy->id, 'by_solver' => true])->sole();
+    expect($this->status->refresh()->reproof)->toBe('contradicted')
+        ->and($copied->reproof)->toBe('contradicted')
+        ->and($copied->shownStatus())->toBe('alive')
+        ->and($copied->contradiction)->toBe(['status' => ($this->completion)()]);
+});
+
+it('ends the long search after the claim it is on once a deploy has told the queue workers to restart', function () {
+    $ways = $this->list->alternatives;
+    $this->status->update(['by_solver' => false]);
+    $this->list->update(['solver_kept' => [$ways[0], $ways[1]], 'kept_reproof' => ['undecided', 'undecided'], 'reproof' => 'undecided']);
+    $this->partialMock(EngineCli::class, fn (MockInterface $engine) => $engine->shouldReceive('reproveLong')->once()
+        ->andReturnUsing(function (array $input): array {
+            $this->artisan('queue:restart')->run();
+
+            return [
+                'schema' => 'reprove-output/1',
+                'input_digest' => (new EngineCli)->inputDigest($input),
+                'results' => [['answer' => 'confirmed', 'searched' => true] + $input['claims'][0]],
+                'runtime_ms' => 5,
+            ];
+        }));
+
+    app(SolverReproof::class)->runLong($this->snapshot->season_id);
+
+    // The answer it had is kept; the other way waits for the next run, in the new release.
+    expect($this->list->refresh()->kept_reproof)->toBe(['confirmed', 'undecided']);
+});
+
+it('keeps no answer of the long search for a list that was computed again while it searched', function () {
+    $this->status->update(['by_solver' => false]);
+    $this->list->update(['kept_reproof' => ['undecided'], 'reproof' => 'undecided']);
+    $this->partialMock(EngineCli::class, fn (MockInterface $engine) => $engine->shouldReceive('reproveLong')->once()
+        ->andReturnUsing(function (array $input): array {
+            // As the refresh after a long scenarios run does: the list is a new row, pending again.
+            $this->again = $this->list->replicate()->fill(['kept_reproof' => [null], 'reproof' => null]);
+            $this->list->delete();
+            $this->again->save();
+
+            return [
+                'schema' => 'reprove-output/1',
+                'input_digest' => (new EngineCli)->inputDigest($input),
+                'results' => [['answer' => 'confirmed', 'searched' => true] + $input['claims'][0]],
+                'runtime_ms' => 5,
+            ];
+        }));
+
+    app(SolverReproof::class)->runLong($this->snapshot->season_id);
+
+    expect($this->again->refresh()->kept_reproof)->toBe([null])
+        ->and($this->again->reproof)->toBeNull()
+        ->and($this->again->shownComplete())->toBeFalse();
 });

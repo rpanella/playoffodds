@@ -4,6 +4,7 @@ namespace App\Services\Snapshots;
 
 use App\Jobs\ComputeScenarios;
 use App\Jobs\RefreshScenarios;
+use App\Models\ClinchContradiction;
 use App\Models\ClinchScenario;
 use App\Models\ClinchStatus;
 use App\Models\CurrentSnapshot;
@@ -116,18 +117,7 @@ class ScenarioRunner
      */
     public function refreshIfBehind(Snapshot $snapshot): void
     {
-        $snapshot->refresh();
-        $diagnostics = $snapshot->diagnostics['scenarios'] ?? [];
-        if ($snapshot->scenarios_status !== Snapshot::SCENARIOS_DONE || ! CurrentSnapshot::where('snapshot_id', $snapshot->id)->exists()) {
-            return;
-        }
-        $input = InputBuilder::stored($snapshot);
-        $build = $this->engine->standingsBuild();
-        if ($input === null || InputBuilder::scenariosHash($input, $build) !== $snapshot->scenarios_sha256) {
-            return;
-        }
-        $long = $this->longSource($snapshot, $input, $build);
-        if ($long === null || $long->id === ($diagnostics['long_from'] ?? null) || ($long->diagnostics['long_scenarios']['week'] ?? null) !== ($diagnostics['week'] ?? null)) {
+        if (! $this->behind($snapshot)) {
             return;
         }
         try {
@@ -135,6 +125,27 @@ class ScenarioRunner
         } catch (Throwable $e) {
             report($e);
         }
+    }
+
+    /**
+     * Whether the snapshot is the current one and the week's long run it would now start from isn't the one its lists
+     * started from (`refreshIfBehind`): its lists are about to be computed again, and the rows it has replaced.
+     */
+    public function behind(Snapshot $snapshot): bool
+    {
+        $snapshot->refresh();
+        $diagnostics = $snapshot->diagnostics['scenarios'] ?? [];
+        if ($snapshot->scenarios_status !== Snapshot::SCENARIOS_DONE || ! CurrentSnapshot::where('snapshot_id', $snapshot->id)->exists()) {
+            return false;
+        }
+        $input = InputBuilder::stored($snapshot);
+        $build = $this->engine->standingsBuild();
+        if ($input === null || InputBuilder::scenariosHash($input, $build) !== $snapshot->scenarios_sha256) {
+            return false;
+        }
+        $long = $this->longSource($snapshot, $input, $build);
+
+        return $long !== null && $long->id !== ($diagnostics['long_from'] ?? null) && ($long->diagnostics['long_scenarios']['week'] ?? null) === ($diagnostics['week'] ?? null);
     }
 
     /**
@@ -387,8 +398,8 @@ class ScenarioRunner
      * ones, and returns its scenario diagnostics, which record the output's file. An output that doesn't hold
      * together, or doesn't fit what was asked, is refused whole, with nothing written: no week or no games while
      * games are still to play, a game that isn't one of those, a condition worded otherwise than its results
-     * (`condition`), two conditions on one game in a way, two lists for one claim, or a list whose word on what
-     * rests on the solver contradicts itself (`proofFields`).
+     * (`condition`), two conditions on one game in a way, two lists for one claim, a way given twice in a list, or a
+     * list whose word on what rests on the solver contradicts itself (`proofFields`).
      *
      * A list the engine was asked for (`asked`) and didn't write gets a row without a way that isn't complete. The
      * engine writes every list it is asked for, so one is missing only when the engine reports a fault of its own in
@@ -435,6 +446,14 @@ class ScenarioRunner
             $first = array_keys($all);
             usort($first, fn (int $a, int $b): int => [$flags[$a] ?? false, $a] <=> [$flags[$b] ?? false, $b]);
             $first = array_slice($first, 0, max(1, config()->integer('snapshots.scenarios.ways')));
+            $keptWays = $bySolver ? array_values($ways($kept)) : null;
+            // Each way once: one given twice would be shown twice, or counted as two.
+            foreach ([$all, $keptWays ?? []] as $given) {
+                $values = array_map(ClinchScenario::wayKey(...), $given);
+                if (count(array_unique($values)) !== count($values)) {
+                    throw new SnapshotException("Scenario output has a list for {$key} with a way given twice");
+                }
+            }
             ClinchScenario::create([
                 'snapshot_id' => $snapshot->id,
                 'season_team_id' => $seasonTeamId($sc['team']),
@@ -448,8 +467,9 @@ class ScenarioRunner
                 'ways_proven' => count($all) - count(array_filter($flags)),
                 // What rests on the solver is pending until a search has proved the kept ways (`SolverReproof`).
                 'ways_by_solver' => $bySolver ? array_map(fn (int $way): bool => $flags[$way], $first) : null,
-                'solver_kept' => $bySolver ? $ways($kept) : null,
+                'solver_kept' => $keptWays,
                 'kept_reproof' => $bySolver ? array_fill(0, count($kept), null) : null,
+                'kept_written' => $keptWays === null ? null : self::keptWritten($keptWays, array_values(array_intersect_key($all, array_filter($flags)))),
                 'method_version' => $output['method'],
             ]);
         }
@@ -562,8 +582,27 @@ class ScenarioRunner
     }
 
     /**
+     * Per kept way, whether it is one of the list's ways that rest on the solver, as written: the same games with
+     * the same results (no way is given twice, `write`). A search that confirms such a kept way has proved that way
+     * of the list, which is then shown (`ClinchScenario::shownAlternatives`).
+     *
+     * @param  list<list<array{game_id: int, results: list<string>, season_team_id: int, result: string}>>  $kept
+     * @param  list<list<array{game_id: int, results: list<string>, season_team_id: int, result: string}>>  $flagged
+     * @return list<bool>
+     */
+    private static function keptWritten(array $kept, array $flagged): array
+    {
+        $written = array_fill_keys(array_map(ClinchScenario::wayKey(...), $flagged), true);
+
+        return array_map(fn (array $way): bool => isset($written[ClinchScenario::wayKey($way)]), $kept);
+    }
+
+    /**
      * Copies `$from`'s scenarios to `$to` and returns `$to`'s scenario diagnostics. The caller marks `$to` done. The
      * output the lists were written from stays `$from`'s: `$to` has none of its own for a later run to start from.
+     *
+     * With the lists go the completions on record against a clinch or an elimination (`ClinchContradiction`): a list
+     * one of them stands against shows nothing, in the copy as in the snapshot it was found for.
      *
      * @return array<string, mixed>
      */
@@ -571,6 +610,11 @@ class ScenarioRunner
     {
         foreach (ClinchScenario::where('snapshot_id', $from->id)->get() as $row) {
             $copy = $row->replicate();
+            $copy->snapshot_id = $to->id;
+            $copy->save();
+        }
+        foreach (ClinchContradiction::where('snapshot_id', $from->id)->whereIn('question', ['clinched', 'eliminated'])->get() as $against) {
+            $copy = $against->replicate();
             $copy->snapshot_id = $to->id;
             $copy->save();
         }

@@ -181,6 +181,28 @@ class EngineCli
     }
 
     /**
+     * Claims that search left undecided, searched once more at length: each for up to `$searchMs`, one after the
+     * other, at the lowest priority, so the site and the other jobs come first. Answers as `reprove` does.
+     *
+     * @param  array<string, mixed>  $input  The stored input, with `claims`.
+     * @return array<string, mixed>
+     */
+    public function reproveLong(array $input, int $searchMs): array
+    {
+        $claims = is_array($input['claims'] ?? null) ? count($input['claims']) : 0;
+        // A minute past the searches: the engine takes a claim to have had its search only when the whole of it
+        // fits before the run's end (`searched`), and it reads the input first.
+        $totalMs = max(1, $claims) * $searchMs + 60000;
+        $command = [config()->string('snapshots.engine.standings'), 'reprove'];
+        if (PHP_OS_FAMILY !== 'Windows') {
+            $command = ['nice', '-n', '19', ...$command];
+        }
+
+        // The run stops itself at `$totalMs`; the timeout is for one that doesn't.
+        return $this->run('reprove', $command, ['search_time_limit_ms' => $searchMs, 'total_time_limit_ms' => $totalMs] + $input, intdiv($totalMs, 1000) + 120);
+    }
+
+    /**
      * The digest of an input as a scenarios output names the input it was made from (`input_digest`): of every field
      * the standings engine reads. An output is an answer to the input whose digest it names, and to no other.
      *
@@ -288,11 +310,12 @@ class EngineCli
     /**
      * @param  list<string>  $command
      * @param  array<string, mixed>  $input
+     * @param  int|null  $timeout  In seconds; the engine's own (`snapshots.engine.timeout`) when null.
      * @return array<string, mixed>
      */
-    private function run(string $tool, array $command, array $input): array
+    private function run(string $tool, array $command, array $input, ?int $timeout = null): array
     {
-        $result = Process::timeout(config()->integer('snapshots.engine.timeout'))
+        $result = Process::timeout($timeout ?? config()->integer('snapshots.engine.timeout'))
             ->env($this->environment())
             ->input(InputBuilder::json($input))
             ->run($command);

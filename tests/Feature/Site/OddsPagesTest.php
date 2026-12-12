@@ -159,7 +159,12 @@ it('shows nothing of a claim that rests on the solver until the search has confi
     $this->get('/nfl/denver-broncos')->assertOk()->assertInertia(fn (Assert $page) => $page
         ->where('scenarios.lists.0', fn ($list) => $list['outcome'] === 'clinch' && $list['target'] === 'playoffs'
             && $list['complete'] === $shown
-            && array_map(fn ($way) => $way[0]['text'], $list['alternatives']) === ($shown ? ['DEN win or tie', 'CIN loss or tie'] : ['DEN win or tie'])));
+            // A list with a contradicted way shows none of its ways: the engine contradicted itself on it.
+            && array_map(fn ($way) => $way[0]['text'], $list['alternatives']) === match (true) {
+                $shown => ['DEN win or tie', 'CIN loss or tie'],
+                $reproof === 'contradicted' => [],
+                default => ['DEN win or tie'],
+            }));
     $clinch = collect(app(LeagueOdds::class)->rows($this->season, CurrentSnapshot::find($this->season->id)->snapshot))->keyBy('id');
     expect($clinch[$out->season_team_id]['clinch']['playoffs']['status'])->toBe($shown ? 'eliminated' : 'alive')
         // A contradicted "controls its destiny" is a "does not"; a pending one is left unsaid.
@@ -173,6 +178,7 @@ it('shows nothing of a claim that rests on the solver until the search has confi
 })->with([
     'not searched yet' => [null, false],
     'undecided' => ['undecided', false],
+    'undecided after the long search' => ['undecided_long', false],
     'contradicted' => ['contradicted', false],
     'confirmed' => ['confirmed', true],
 ]);
@@ -198,6 +204,11 @@ it('shows no more ways of a list than a page shows and counts the rest, also for
     expect($whole->shownAlternatives())->toBe([$whole->alternatives[1]])->and($whole->moreWays())->toBe(0);
     $whole->update(['kept_reproof' => ['confirmed'], 'reproof' => 'confirmed']);
     expect($whole->shownAlternatives())->toBe([$whole->alternatives[1]])->and($whole->moreWays())->toBe(1);
+
+    // A row stored whole that holds a way twice shows and counts it once.
+    [$solver, $proved] = $whole->alternatives;
+    $whole->update(['alternatives' => [$solver, $solver, $proved], 'ways_by_solver' => [true, true, false]]);
+    expect($whole->shownAlternatives())->toBe([$proved])->and($whole->moreWays())->toBe(1);
 });
 
 it('leaves out the lists for a target the team has settled since they were worked out', function () {

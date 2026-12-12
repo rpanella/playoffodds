@@ -86,6 +86,15 @@ return [
     'reproof' => [
         'search_ms' => (int) env('SNAPSHOT_REPROOF_SEARCH_MS', 30000),
         'total_ms' => (int) env('SNAPSHOT_REPROOF_TOTAL_MS', 240000),
+        // A claim that search leaves undecided is searched once more at length, on the long scenarios run's queue and
+        // worker (`scenarios.long`) and at the lowest priority, one claim at a time: `search_ms` per claim, and
+        // `total_ms` for all the claims on one set of results (no search starts without the time for one left). The
+        // connection's retry_after must outlast both together.
+        'long' => [
+            'enabled' => (bool) env('SNAPSHOT_LONG_REPROOF', true),
+            'search_ms' => (int) env('SNAPSHOT_LONG_REPROOF_SEARCH_MS', 15 * 60 * 1000),
+            'total_ms' => (int) env('SNAPSHOT_LONG_REPROOF_TOTAL_MS', 6 * 3600 * 1000),
+        ],
     ],
 
     // The engine's tools. `simulate` runs under Node. `standings` is the native standings engine (crates/), built

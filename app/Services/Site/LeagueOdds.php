@@ -2,6 +2,7 @@
 
 namespace App\Services\Site;
 
+use App\Models\ClinchContradiction;
 use App\Models\ClinchScenario;
 use App\Models\ClinchStatus;
 use App\Models\CurrentSnapshot;
@@ -144,6 +145,10 @@ class LeagueOdds
      * the team has clinched or is out of, as its statuses count now, is left out: it was computed while that was
      * still pending.
      *
+     * A list that a completion on record stands against shows none of its ways and isn't complete: a search found
+     * results that break a claim of that list, which is a fault of the engine. The snapshot's own record of such
+     * completions (`ClinchContradiction`) counts as well as the list's, since the list may have been computed again.
+     *
      * @return array{week: int|null, carried: list<array{week: int|null, game: string}>, ways: int, lists: list<array<string, mixed>>}|null
      */
     public function scenarios(Season $season, Snapshot $snapshot, ?SeasonTeam $team = null): ?array
@@ -157,13 +162,21 @@ class LeagueOdds
             ->get()
             ->filter(fn (ClinchStatus $c): bool => $c->shownStatus() !== ClinchStatus::ALIVE)
             ->map(fn (ClinchStatus $c): string => "{$c->season_team_id}:{$c->target}");
+        // The lists before the completions on record: one found and the list computed again in between is then seen.
         $rows = ClinchScenario::where('snapshot_id', $snapshot->id)
             ->when($team !== null, fn ($q) => $q->where('season_team_id', $team?->id))
+            ->get();
+        $against = ClinchContradiction::where('snapshot_id', $snapshot->id)->whereIn('question', ['clinched', 'eliminated'])
+            ->when($team !== null, fn ($q) => $q->where('season_team_id', $team?->id))
             ->get()
+            ->map(fn (ClinchContradiction $c): string => "{$c->season_team_id}:{$c->target}:".($c->question === 'clinched' ? ClinchScenario::CLINCH : ClinchScenario::ELIMINATE));
+        $disproved = fn (ClinchScenario $sc): bool => $sc->disproved() || $against->contains("{$sc->season_team_id}:{$sc->target}:{$sc->outcome}");
+        $ways = fn (ClinchScenario $sc): array => $disproved($sc) ? [] : $sc->shownAlternatives();
+        $rows = $rows
             ->reject(fn (ClinchScenario $sc): bool => $settled->contains("{$sc->season_team_id}:{$sc->target}"))
             // An empty complete list: it can't happen this week, which pages leave unsaid.
-            ->filter(fn (ClinchScenario $sc): bool => $sc->shownAlternatives() !== [] || ! $sc->shownComplete());
-        $gameIds = $rows->flatMap(fn (ClinchScenario $sc): array => array_column(array_merge(...$sc->shownAlternatives()), 'game_id'))->unique()->values();
+            ->filter(fn (ClinchScenario $sc): bool => $ways($sc) !== [] || $disproved($sc) || ! $sc->shownComplete());
+        $gameIds = $rows->flatMap(fn (ClinchScenario $sc): array => array_column(array_merge(...$ways($sc)), 'game_id'))->unique()->values();
         $games = Game::whereIn('id', $gameIds)->get()->keyBy('id');
         $targets = ['playoffs' => 0, 'division' => 1, 'top_seed' => 2];
         $carriedIds = $snapshot->diagnostics['scenarios']['carried'] ?? [];
@@ -175,7 +188,7 @@ class LeagueOdds
                     <=> [$teams[$b->season_team_id]->conference, $teams[$b->season_team_id]->division, $teams[$b->season_team_id]->team->name],
                 fn (ClinchScenario $a, ClinchScenario $b): int => [$a->outcome !== ClinchScenario::CLINCH, $targets[$a->target] ?? 9] <=> [$b->outcome !== ClinchScenario::CLINCH, $targets[$b->target] ?? 9],
             ])
-            ->map(function (ClinchScenario $sc) use ($teams, $games, $carriedIds): array {
+            ->map(function (ClinchScenario $sc) use ($teams, $games, $carriedIds, $disproved, $ways): array {
                 $st = $teams[$sc->season_team_id];
 
                 return [
@@ -184,15 +197,15 @@ class LeagueOdds
                     'outcome' => $sc->outcome,
                     'heading' => self::scenarioHeading($sc->outcome, $sc->target, $st->division),
                     'can' => self::scenarioHeading($sc->outcome, $sc->target, $st->division, after: 'can'),
-                    'complete' => $sc->shownComplete(),
+                    'complete' => ! $disproved($sc) && $sc->shownComplete(),
                     // The ways the list has beside the ones here: a list keeps as many as a page shows.
-                    'more' => $sc->moreWays(),
+                    'more' => $disproved($sc) ? 0 : $sc->moreWays(),
                     // A carried game is flagged: its teams also play this week, so "ATL win" alone could be either.
                     'alternatives' => array_map(fn (array $alternative): array => array_map(fn (array $c): array => [
                         'text' => $teams[$c['season_team_id']]->team->abbreviation.' '.self::RESULT_WORDS[$c['result']],
                         'game' => self::gameLabel($games[$c['game_id']], $teams),
                         'carried' => in_array($c['game_id'], $carriedIds, true),
-                    ], $alternative), $sc->shownAlternatives()),
+                    ], $alternative), $ways($sc)),
                 ];
             })->values()->all();
 

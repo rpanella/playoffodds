@@ -86,6 +86,18 @@ it('names the Python for the solver and the number of workers to the engine', fu
         && $process->environment === ['STANDINGS_PYTHON' => '/opt/standings/bin/python']);
 });
 
+it('gives the long search its time for each claim and a margin, at the lowest priority where there is one', function () {
+    Process::fake(['*' => Process::result('{"results": []}')]);
+
+    app(EngineCli::class)->reproveLong(['league' => 'nfl', 'claims' => [['team' => 'nfl-den'], ['team' => 'nfl-kc']]], 900000);
+
+    $command = [$this->binary, 'reprove'];
+    Process::assertRan(fn ($process): bool => $process->command === (PHP_OS_FAMILY === 'Windows' ? $command : ['nice', '-n', '19', ...$command])
+        && json_decode($process->input, true) === ['search_time_limit_ms' => 900000, 'total_time_limit_ms' => 1860000, 'league' => 'nfl', 'claims' => [['team' => 'nfl-den'], ['team' => 'nfl-kc']]]
+        // Past the engine's own limit for a job on the clinch worker.
+        && $process->timeout === 1980);
+});
+
 it('says what the engine had to say beside its error', function () {
     Process::fake(['*' => Process::result(
         errorOutput: json_encode(['error' => 'internal_error', 'message' => "can't write the output", 'notices' => ['no solver, answering by search alone (`python3`: program not found)']]),

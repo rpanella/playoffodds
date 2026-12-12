@@ -23,7 +23,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
  * @property bool|null $controls_destiny Alive teams only; null once clinched or eliminated.
  * @property bool $timed_out
  * @property bool $by_solver The clinch or elimination rests on the solver: no search has proved it (D73).
- * @property string|null $reproof What searching it again without the solver found: confirmed, undecided or contradicted.
+ * @property string|null $reproof What searching it again without the solver found: confirmed, undecided (the long search takes it up), undecided_long or contradicted.
  * @property bool $destiny_by_solver "Controls its own destiny" rests on the solver.
  * @property string|null $destiny_reproof What searching that again found, as `reproof`.
  * @property array<string, list<array{game: string, result: string}>>|null $contradiction The completion that contradicts a claim, under `status` or `destiny`: every game that was open, with its result.
@@ -38,11 +38,14 @@ class ClinchStatus extends Model
 
     /**
      * The status to show and to act on: a clinch or an elimination that rests on the solver counts once a search
-     * has confirmed it. Until then, and when a search contradicted it, the team is alive.
+     * has confirmed it. Until then the team is alive; and so it is when a search found a completion against the
+     * clinch or the elimination, whatever proved it.
      */
     public function shownStatus(): string
     {
-        return $this->by_solver && $this->reproof !== SolverReproof::CONFIRMED ? self::ALIVE : $this->status;
+        $pending = $this->by_solver && $this->reproof !== SolverReproof::CONFIRMED;
+
+        return $pending || $this->reproof === SolverReproof::CONTRADICTED ? self::ALIVE : $this->status;
     }
 
     /**
