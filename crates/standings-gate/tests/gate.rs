@@ -122,6 +122,18 @@ fn the_checker_passes_a_true_way() {
 ///   with a club of another division only if it loses, and then takes the last wild card on its conference record.
 ///   The rows of the wild-card race are written for every rival the team can end level with; before the
 ///   strength-of-victory rows went, a winless team's rivals were looked at for its win only.
+/// - `top-seed-tie-ahead-at-the-conference-record`: three division winners end level and nobody has swept the two
+///   others. Where one of them drops out at the conference record and the team loses the seed to the other on a
+///   later step, the correction row left out that the two were level at the conference record, and so excluded the
+///   season in which the team is ahead there and has the seed. The rows after the conference record had kept such
+///   candidates out of the model until phase 4 removed them; the full tier of the gate found it on real weeks.
+/// - `wildcard-swept-before-the-last-place` (Codex's season): three clubs tie for the last wild card but one and
+///   nobody is swept. The correction row left out that the team itself is not swept there. Swept out of that tie,
+///   the team is still in the race for the last place, against another field, and takes it.
+/// - `wildcard-after-another-club-takes-the-division` (Codex's season, one open game): the team has lost a tied
+///   division title, and a club of its division is below it. The correction row only said that club is not level
+///   with the team. Above the team it takes the title, the club that had it joins the wild-card race, and in that
+///   field the team gets the last place.
 #[test]
 fn the_row_test_is_clean_on_the_small_seasons() {
     let seasons = [
@@ -137,6 +149,9 @@ fn the_row_test_is_clean_on_the_small_seasons() {
         ("top-seed-tie-with-a-club-without-a-conference-game", "T"),
         ("wildcard-tie-with-a-club-without-a-conference-game", "T"),
         ("wildcard-tie-of-a-winless-club-after-a-loss", "T"),
+        ("top-seed-tie-ahead-at-the-conference-record", "T"),
+        ("wildcard-swept-before-the-last-place", "T"),
+        ("wildcard-after-another-club-takes-the-division", "T"),
     ];
     assert_eq!(seasons.map(|(name, _)| name.to_string()).to_vec(), {
         let mut stored = data_names("seasons", ".input.json");

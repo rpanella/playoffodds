@@ -1558,7 +1558,9 @@ impl<'a> QuestionModel<'a> {
                         m != self.team
                             && sc.iter().all(|o| o == m || self.can_ever_beat(o, m))
                     });
-                    if !team_can_sweep && !rival_can_be_swept {
+                    // The row below needs the conference records of these clubs as a premise, so each has one.
+                    let have_conf_games = sc.iter().all(|c| self.idx.scheduled_conf_games_count[c] > 0);
+                    if !team_can_sweep && !rival_can_be_swept && have_conf_games {
                         surv_conf_proj = Some(sc);
                     }
                     break;
@@ -1643,7 +1645,18 @@ impl<'a> QuestionModel<'a> {
                     neg_clause.push((gt, false));
                 }
             } else if d_val < 0 {
-                if self.want_make && (d == own_div || div_has_above[d] || !div_has_eq[d]) {
+                // A club below the team that ends above it instead does not help the team, so the premise is only
+                // that the two are not level. One case is different: a playoff question, a club of the team's own
+                // division, and nobody of that division above the team. Above the team that club takes the title
+                // from the club that beat the team to it, which then is in the wild-card race: another field, in
+                // which the team can get a place. There the club stays below the team (Codex, review of the phase 4
+                // fault; the season `wildcard-after-another-club-takes-the-division`).
+                let rise_moves_own_title =
+                    d == own_div && self.target == ClinchTarget::Playoffs && !div_has_above[d];
+                if self.want_make
+                    && !rise_moves_own_title
+                    && (d == own_div || div_has_above[d] || !div_has_eq[d])
+                {
                     neg_clause.push((eq0, true));
                 } else {
                     // Premise was `!ge0`, so negation is `ge0` (`true`)!
@@ -1685,6 +1698,21 @@ impl<'a> QuestionModel<'a> {
                 && dec.kind == TieKind::Seeding
                 && (dec.clubs.0 & !sc.0) != 0
             {
+                // A step with a club the row leaves out is no premise of the row, but for one thing it says: the
+                // clubs that went on from the conference record were level there. Without that premise the row
+                // said the team loses the seed also where it is ahead of them at that step, which is how it gets
+                // the seed (BUF 2020 week 13, level with KC and CLE; found by the full tier of the gate once the
+                // rows after the conference record were gone, which had kept such candidates out of the model).
+                if dec.step == DecisionKind::Step(StepId::ConferenceRecord) && dec.survivors == sc {
+                    let exprs: Vec<(usize, MipExpr, i64)> = sc
+                        .iter()
+                        .map(|c| {
+                            let d = 2 * i64::from(self.idx.scheduled_conf_games_count[c]);
+                            (c, self.conf_exprs[c].clone(), d)
+                        })
+                        .collect();
+                    self.push_ratio_survivor_negations(&exprs, sc, has_unknowable, &mut neg_clause);
+                }
                 continue;
             } else if wc_pruned_on_final_slot
                 && matches!(dec.kind, TieKind::DivisionTitle | TieKind::DivisionOrder)
@@ -1741,7 +1769,14 @@ impl<'a> QuestionModel<'a> {
                                     }
                                 }
                             }
-                            let can_be_swept = (!self.want_make || c != self.team)
+                            // That the team is not swept out of the tie is left out of the premises only where
+                            // being swept ends what it is asked about: a tie for a division title or for the top
+                            // seed. Swept out of the tie for one wild card, the team is still in the race for the
+                            // next, and against another field, because another club took the place it was swept
+                            // from (Codex, review of the phase 4 fault; the season
+                            // `wildcard-swept-before-the-last-place`).
+                            let swept_is_the_end = self.want_make && self.target != ClinchTarget::Playoffs;
+                            let can_be_swept = (c != self.team || !swept_is_the_end)
                                 && other_set.iter().all(|o| {
                                     self.base.h2h_w[c * MAX_TEAMS + o] == 0
                                         && self.base.h2h_t[c * MAX_TEAMS + o] == 0
