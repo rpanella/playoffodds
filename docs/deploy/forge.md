@@ -46,11 +46,22 @@ row test at a reduced sample, and the checker and the region test on the weeks t
 gate's own tiers take longer than a hosted runner has: run `gate quick` (an hour and a half with two jobs) before
 pushing a change to the engine, and `gate full` (all 39 weeks, hours) before a larger piece of work on it is closed.
 
+The same workflow starts the deploy (section 2). It runs on every push to `main`; when the release for the pushed
+`crates/` is already there it skips the build, which takes seconds, and otherwise it builds first, which takes about
+ten minutes. Its last step asks Forge to deploy, so a deploy never starts before its release exists, and a push
+whose engine fails the tests or the gate isn't deployed at all.
+
 ## 2. Site
 
 - Domain: `playoffodds.com`, with `www` as an alias.
 - Repository: `rpanella/playoffodds`, branch `main`, Laravel project type, web directory `/public`.
 - Zero-downtime deployments on. Forge then shares `storage/` across releases, so snapshot inputs survive deploys.
+- "Push to deploy" off (the site's settings, "Deployments" tab). Forge would start the deploy at the push, before
+  the workflow of section 1 has published the engine's release, and the deploy script would fail at the download.
+- The workflow asks for the deploy instead. Copy the "Deploy hook" URL from the same tab into a secret of the
+  repository named `FORGE_DEPLOY_HOOK` (GitHub: Settings, "Secrets and variables", Actions). The URL holds a token:
+  it belongs nowhere else. Without the secret the workflow asks for nothing. It asks only when the commit it ran
+  for is still the head of `main`, because Forge deploys the head; a later push has its own run.
 - DNS: A records for `playoffodds.com` and `www.playoffodds.com` pointing at the server's IP. Once they resolve,
   add a Let's Encrypt certificate in Forge.
 
@@ -158,11 +169,11 @@ $RESTART_QUEUES()
 `npm ci` alone, without Forge's `|| npm install` fallback, so a lockfile out of step with `package.json` fails the
 deploy instead of installing different versions.
 
-A deploy fails, before anything is activated, when the release for this commit's `crates/` isn't there yet (the
-workflow runs the engine's tests and a part of its gate after a push that changes `crates/`, which takes a while;
-deploy again when it has finished), when the
-download isn't the file its sums name, when the binary isn't the one for this tree, and when the engine doesn't find
-its solver.
+A deploy fails, before anything is activated, when the release for this commit's `crates/` isn't there yet (`curl`
+reports a 404; it happens to a deploy started by hand, or by "Push to deploy", while the workflow is still building
+after a push that changes `crates/`: deploy again when it has finished), when the download isn't the file its sums
+name, when the binary isn't the one for this tree, and when the engine doesn't find its solver. The workflow only
+starts a deploy: whether it worked is in Forge, not in the workflow's run.
 
 ## 5. Scheduler and queue worker
 

@@ -8,15 +8,15 @@
 # quick`) takes an hour and a half with two jobs on a desktop, and the full tier (`gate full`, all 39 weeks) takes
 # hours. Those are a developer's: the quick tier before an engine change is pushed, the full tier before a larger
 # piece of work on the engine is closed.
-name: Standings engine
+#
+# The last step asks Forge to deploy, so a deploy never starts before the release it downloads is there. That is why
+# this runs on every push to main: a push that leaves the engine's sources alone finds its release in the first step,
+# skips the build and goes straight to the deploy. Forge's own "Push to deploy" has to be off (docs/deploy/forge.md).
+name: Standings engine and deploy
 
 on:
   push:
     branches: [main]
-    paths:
-      - 'crates/**'
-      - 'packages/cli/build.mjs'
-      - '.github/workflows/standings-cli.yml'
   workflow_dispatch:
 
 permissions:
@@ -28,7 +28,7 @@ concurrency:
 
 jobs:
   build:
-    name: Build and release (linux-x86_64)
+    name: Build and release (linux-x86_64), then deploy
     # The server's Ubuntu: a binary built here runs there.
     runs-on: ubuntu-24.04
     timeout-minutes: 180
@@ -120,3 +120,24 @@ jobs:
             --target "${GITHUB_SHA}" \
             --title "Standings engine ${{ steps.tree.outputs.hash }}" \
             --notes "The native standings engine built from the crates/ tree ${{ steps.tree.outputs.hash }} (commit ${GITHUB_SHA}), for linux-x86_64."
+
+      # Forge deploys the head of main, whichever commit asked. So only the run of that head asks: an older run would
+      # start a deploy of a newer commit whose release may not be built yet, and that commit's own run asks anyway.
+      # Without the secret nothing is asked, and Forge deploys as it is set up to.
+      - name: Deploy (Forge)
+        if: github.ref == 'refs/heads/main'
+        env:
+          FORGE_DEPLOY_HOOK: ${{ secrets.FORGE_DEPLOY_HOOK }}
+        run: |
+          set -euo pipefail
+          if [ -z "${FORGE_DEPLOY_HOOK}" ]; then
+            echo "::notice::No FORGE_DEPLOY_HOOK secret, so Forge was not asked to deploy."
+            exit 0
+          fi
+          head=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq .object.sha)
+          if [ "${head}" != "${GITHUB_SHA}" ]; then
+            echo "::notice::main is at ${head} by now; the run of that commit asks for the deploy."
+            exit 0
+          fi
+          curl -fsS --max-time 30 -o /dev/null -X POST "${FORGE_DEPLOY_HOOK}"
+          echo "Forge was asked to deploy ${GITHUB_SHA}."
