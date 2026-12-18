@@ -12,6 +12,7 @@ use App\Models\ClinchContradiction;
 use App\Models\ClinchScenario;
 use App\Models\ClinchStatus;
 use App\Models\Game;
+use App\Models\SeasonTeam;
 use App\Models\Snapshot;
 use App\Services\Site\LeagueOdds;
 use App\Services\Snapshots\ClinchRunner;
@@ -75,6 +76,12 @@ beforeEach(function () {
             ->first(fn (array $c): bool => ($c['game'] ?? null) === "sc-{$game->sc_game_id}" || ($c['game_id'] ?? null) === $game->id)['results'][0]
             ?? ($winner === 'nfl-'.strtolower($game->awayTeam->team->abbreviation) ? 'away' : 'home')])
         ->all();
+    // A completion against Atlanta's elimination from the playoffs, after what it is about: every game still to play
+    // is a home win, but New Orleans wins at Tampa Bay (sc-271), and with that Atlanta takes its division.
+    $this->atlantaIn = fn (): array => [
+        ['season_team_id' => SeasonTeam::whereRelation('team', 'abbreviation', 'ATL')->value('id'), 'target' => 'playoffs'],
+        ($this->completion)([['game' => 'sc-271', 'results' => ['away']]]),
+    ];
     // What the engine answers when the test answers for it: `$answers` per claim, in the order the claims are asked.
     $this->answering = fn (array ...$answers) => $this->partialMock(EngineCli::class, fn (MockInterface $engine) => $engine
         ->shouldReceive('reprove')->once()->andReturnUsing(fn (array $input): array => [
@@ -817,6 +824,80 @@ it('holds a completion against a way of a team\'s list against the team\'s statu
     expect($out->refresh()->reproof)->toBe('contradicted')
         ->and($out->shownStatus())->toBe('alive')
         ->and($out->contradiction)->toBe(['status' => ($this->completion)($this->list->solver_kept[0])]);
+});
+
+it('holds a completion that was on record before the statuses were computed against the status', function () {
+    // A completion against Atlanta's elimination is on record for the snapshot before its statuses are: found for
+    // another snapshot with these results and carried here, while this one's clinch job had not run.
+    [$about, $completion] = ($this->atlantaIn)();
+    $about += ['snapshot_id' => $this->snapshot->id];
+    ClinchStatus::where('snapshot_id', $this->snapshot->id)->delete();
+    $this->snapshot->update(['clinch_status' => Snapshot::CLINCH_PENDING]);
+    ClinchContradiction::create($about + ['question' => 'eliminated', 'results' => $completion]);
+    // The engine says that Atlanta is out.
+    $this->partialMock(EngineCli::class, fn (MockInterface $engine) => $engine->shouldReceive('clinch')->once()->andReturnUsing(function (array $input): array {
+        $clinch = (new EngineCli)->clinch($input);
+        $clinch['statuses'] = array_map(fn (array $c): array => [$c['team'], $c['target']] === ['nfl-atl', 'playoffs']
+            ? ['status' => 'eliminated', 'controls_destiny' => null] + $c
+            : $c, $clinch['statuses']);
+
+        return $clinch;
+    }));
+
+    app(ClinchRunner::class)->run($this->snapshot);
+
+    // In the completion Atlanta is in the playoffs, so the status doesn't stand.
+    $out = ClinchStatus::where($about)->sole();
+    expect($this->snapshot->refresh()->clinch_status)->toBe(Snapshot::CLINCH_DONE)
+        ->and($out->status)->toBe('eliminated')
+        ->and($out->reproof)->toBe('contradicted')
+        ->and($out->shownStatus())->toBe('alive')
+        ->and($out->contradiction)->toBe(['status' => $completion]);
+});
+
+it('holds a completion on record against a status that the clinch job copies from a snapshot without it', function () {
+    Queue::fake([ReproveSolverClaims::class, ReproveSolverClaimsLong::class]);
+    // Atlanta is said to be out of the playoffs, on a search's word.
+    [$about, $completion] = ($this->atlantaIn)();
+    ClinchStatus::where(['snapshot_id' => $this->snapshot->id] + $about)->sole()->update(['status' => 'eliminated', 'controls_destiny' => null]);
+    // The next snapshot has the same results and still waits for its clinch job. A completion against the
+    // elimination, found for yet another snapshot with these results, is carried to it meanwhile.
+    fakeOdds(pHome: 0.60);
+    $later = ($this->run)($this->asOf->addMinutes(20));
+    ClinchStatus::where('snapshot_id', $later->id)->delete();
+    $later->update(['clinch_status' => Snapshot::CLINCH_PENDING]);
+    ClinchContradiction::create(['snapshot_id' => $later->id, 'question' => 'eliminated', 'results' => $completion] + $about);
+
+    app(ClinchRunner::class)->run($later);
+
+    // The status comes from the first snapshot, which has no such completion; here it doesn't stand.
+    $copied = ClinchStatus::where(['snapshot_id' => $later->id] + $about)->sole();
+    expect($later->refresh()->diagnostics['clinch']['copied_from'])->toBe($this->snapshot->id)
+        ->and($copied->status)->toBe('eliminated')
+        ->and($copied->reproof)->toBe('contradicted')
+        ->and($copied->shownStatus())->toBe('alive')
+        ->and($copied->contradiction)->toBe(['status' => $completion])
+        ->and(ClinchStatus::where(['snapshot_id' => $this->snapshot->id] + $about)->sole()->shownStatus())->toBe('eliminated');
+});
+
+it('holds a completion that a snapshot copies with its lists against the status it copies', function () {
+    Queue::fake([ReproveSolverClaims::class, ReproveSolverClaimsLong::class]);
+    // A snapshot with a completion on record against Atlanta's elimination, whose status still says that Atlanta is
+    // out: as one has them that took its statuses from one snapshot and its lists from another.
+    [$about, $completion] = ($this->atlantaIn)();
+    ClinchStatus::where(['snapshot_id' => $this->snapshot->id] + $about)->sole()->update(['status' => 'eliminated', 'controls_destiny' => null]);
+    ClinchContradiction::create(['snapshot_id' => $this->snapshot->id, 'question' => 'eliminated', 'results' => $completion] + $about);
+
+    // Only the odds move: the next snapshot copies the statuses, and the completion with the lists.
+    fakeOdds(pHome: 0.60);
+    $copy = ($this->run)($this->asOf->addMinutes(20));
+
+    $copied = ClinchStatus::where(['snapshot_id' => $copy->id] + $about)->sole();
+    expect($copy->diagnostics['scenarios']['copied_from'])->toBe($this->snapshot->id)
+        ->and(ClinchContradiction::where('snapshot_id', $copy->id)->count())->toBe(1)
+        ->and($copied->reproof)->toBe('contradicted')
+        ->and($copied->shownStatus())->toBe('alive')
+        ->and($copied->contradiction)->toBe(['status' => $completion]);
 });
 
 it('shows none of a list once a search has found a completion against one of its ways, also when the list was computed again or copied', function () {

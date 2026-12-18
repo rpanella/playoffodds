@@ -483,6 +483,21 @@ class SolverReproof
     }
 
     /**
+     * Holds every completion on record for the snapshot (`ClinchContradiction`) against its statuses, as
+     * `withdrawStatus` does for one when it is found. For whoever writes a snapshot's statuses, or copies completions
+     * to it, apart from a search: a completion can be on record before the status it stands against is written
+     * (carried to a snapshot whose clinch job had not run), and a copy takes its statuses and its completions from
+     * snapshots that need not be the same one.
+     */
+    public static function withdrawDisprovedStatuses(string $snapshotId): void
+    {
+        $recorded = ClinchContradiction::where('snapshot_id', $snapshotId)->whereIn('question', ['clinched', 'eliminated'])->orderBy('id')->get();
+        foreach ($recorded as $against) {
+            self::withdrawStatus($snapshotId, $against->season_team_id, $against->target, $against->question, $against->results);
+        }
+    }
+
+    /**
      * Counts a search of the long search that failed, with the time it took, in the snapshot's diagnostics, and keeps
      * which claims failed, the last to fail last (`failedKey`): the next runs take them after the claims that have
      * not failed, the one that failed longest ago first.

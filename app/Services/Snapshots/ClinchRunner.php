@@ -94,6 +94,8 @@ class ClinchRunner
                     'method_version' => $clinch['method'],
                 ]);
             }
+            // A completion found for another snapshot with these results may be on record here already.
+            SolverReproof::withdrawDisprovedStatuses($snapshot->id);
 
             return [
                 'method' => $clinch['method'],
@@ -114,6 +116,9 @@ class ClinchRunner
     /**
      * Copies `$from`'s statuses to `$to` and returns `$to`'s clinch diagnostics. The caller marks `$to` done.
      *
+     * A status comes as `$from` has it, with what a search found for it. A completion on record for `$to` itself
+     * stands against it as well (`SolverReproof::withdrawDisprovedStatuses`): `$from` need not have it.
+     *
      * @return array<string, mixed>
      */
     public function copy(Snapshot $from, Snapshot $to): array
@@ -123,6 +128,7 @@ class ClinchRunner
             $copy->snapshot_id = $to->id;
             $copy->save();
         }
+        SolverReproof::withdrawDisprovedStatuses($to->id);
 
         return array_merge($from->diagnostics['clinch'] ?? [], ['copied_from' => $from->id]);
     }

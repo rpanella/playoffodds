@@ -602,7 +602,9 @@ class ScenarioRunner
      * output the lists were written from stays `$from`'s: `$to` has none of its own for a later run to start from.
      *
      * With the lists go the completions on record against a clinch or an elimination (`ClinchContradiction`): a list
-     * one of them stands against shows nothing, in the copy as in the snapshot it was found for.
+     * one of them stands against shows nothing, in the copy as in the snapshot it was found for, and the team's status
+     * doesn't stand there either. `$to` may have its statuses from another snapshot than `$from`, which had no such
+     * completion.
      *
      * @return array<string, mixed>
      */
@@ -618,6 +620,7 @@ class ScenarioRunner
             $copy->snapshot_id = $to->id;
             $copy->save();
         }
+        SolverReproof::withdrawDisprovedStatuses($to->id);
 
         return array_merge(Arr::except($from->diagnostics['scenarios'] ?? [], ['standings_build', 'output_path', 'carry_epoch', 'rejected']), ['copied_from' => $from->id]);
     }
