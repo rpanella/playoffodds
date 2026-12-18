@@ -57,11 +57,14 @@
 //! `ask` checks the question path: on a season with few open games every answer is compared with every completion,
 //! and on a week the searches and the solver are put to the same questions and must agree.
 //!
-//! The two tiers of the gate: `quick` is the row test on the quick weeks, the row test with learned rows and the
+//! The two tiers of the gate: `quick` is the row test with learned rows on the quick weeks, the same and the
 //! question check on the small seasons and seventy random ones (of the three kinds), the question check on the
 //! quick weeks, then `weeks --check --regions 12` and `repeat` on the quick weeks, and `regions` on the small and
-//! the random seasons; `full` is the same with learned rows on all 39 weeks, two thousand random seasons, and
-//! `weeks --check --regions 12` and `repeat` on all 39 weeks.
+//! the random seasons; `full` is the same on all 39 weeks, with two thousand random seasons.
+//!
+//! Both tiers run the row test with learned rows on real weeks: a wrong correction row shows only so, and rarely.
+//! One that excluded 52 of 2.2 million samples of the 39 weeks excludes six on the quick tier's sixteen, which is
+//! why the quick tier takes all of its weeks and not a few.
 
 use std::process::ExitCode;
 use std::sync::Mutex;
@@ -862,22 +865,20 @@ fn tier(full: bool, args: &Args) -> Result<bool, String> {
         names.iter().filter_map(|n| args.value(n).map(|v| [n.to_string(), v.to_string()])).flatten().collect()
     };
     let what = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
-    let row_flags = |samples: &str, learned: bool| {
+    // Always with learned rows: the corrections are rows of the model too, and a wrong one shows only so.
+    let row_flags = |samples: &str| {
         let mut flags = pass(&["--jobs"]);
-        flags.extend(["--samples".to_string(), samples.to_string()]);
-        if learned {
-            flags.push("--learned".to_string());
-        }
+        flags.extend(["--samples".to_string(), samples.to_string(), "--learned".to_string()]);
         flags
     };
-    // The weeks, then the small seasons, stored and random, which always run with learned rows.
-    let weeks_rows = rows(&Args { flags: row_flags("200", full), rest: what(if full { &["weeks"] } else { &["quick"] }) })?;
+    // The weeks, then the small seasons, stored and random.
+    let weeks_rows = rows(&Args { flags: row_flags("200"), rest: what(if full { &["weeks"] } else { &["quick"] }) })?;
     let small: [&str; 4] = if full {
         ["seasons", "random:1-600", "random:1000001-1000600", "random:2000001-2000800"]
     } else {
         ["seasons", "random:1-20", "random:1000001-1000020", "random:2000001-2000030"]
     };
-    let small_rows = rows(&Args { flags: row_flags("120", true), rest: what(&small) })?;
+    let small_rows = rows(&Args { flags: row_flags("120"), rest: what(&small) })?;
     // The question path: against every completion of the small seasons, and search against solver on the weeks.
     let ask_flags = |samples: &str| {
         let mut flags = pass(&["--jobs"]);
