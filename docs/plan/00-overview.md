@@ -121,5 +121,6 @@ Details and "done when" checks are in [90](90-build-order.md).
 | [features/16-public-api.md](features/16-public-api.md) | JSON API (M4) and expansion | DRAFT v3 |
 | [features/17-draft-order.md](features/17-draft-order.md) | Draft and lottery odds (later) | DRAFT v3 |
 | [90-build-order.md](90-build-order.md) | Milestones, tasks and done-when checks | DRAFT v3 |
+| [91-scenario-engine-plan.md](91-scenario-engine-plan.md) | The plan the Rust standings and scenario engine was rebuilt from, with each phase's results (D90–D98) | RECORD |
 | [99-decisions-open-questions.md](99-decisions-open-questions.md) | Decision log and open questions | LIVE |
 | [playoff-projections-feature-and-technical-reference.md](../../playoff-projections-feature-and-technical-reference.md) | Competitive catalog and generic techniques | REFERENCE |

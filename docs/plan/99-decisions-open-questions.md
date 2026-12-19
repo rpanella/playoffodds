@@ -120,7 +120,7 @@
 
 ## Decisions D90–D98 (2026-12-06 to 2026-12-18, the scenario engine rebuilt in Rust)
 
-Each entry names its commits. The longer record (the design, the two review rounds, each phase's measurements) is the engine plan the owner and the reviewers worked from, which is kept outside the repo.
+Each entry names its commits. The longer record (the design, the two review rounds, each phase's measurements) is the engine plan the owner and the reviewers worked from: [91](91-scenario-engine-plan.md).
 
 | ID | Date | Decision | Rationale |
 |---|---|---|---|
