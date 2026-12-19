@@ -10,7 +10,7 @@ use standings_core::{
     StepDecision, StepId, TieKind, verify_completion,
 };
 
-use crate::model::{IntModel, MipExpr, SolveLimits, SolveResult, gcd_i64};
+use crate::model::{Held, IntModel, MipExpr, SolveLimits, SolveResult, gcd_i64};
 use crate::implicants::{MASK_ANY, MASK_AWAY, MASK_HOME, MASK_TIE};
 
 /// Which rows a model has, and how it is corrected.
@@ -71,6 +71,25 @@ pub enum Turn {
     Failed(String),
 }
 
+/// What holding a model against a counterexample on record gives (`QuestionModel::admits`).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Admits {
+    /// The model has a solution with every open game as in the counterexample.
+    Yes,
+    /// It has none: one of its rows is wrong.
+    No,
+    /// The solver was needed and did not get to an answer: its allowance ran out, or the run's stop cut it. That
+    /// says nothing of the model.
+    Unknown,
+    /// The solver's solution is none of the model as the engine has it: a game, a domain or a row does not hold.
+    Broken,
+    /// The solver could not be asked: its helper failed, or refused the model. With the reason.
+    Failed(String),
+}
+
+/// The effort the solver may use to find a solution with every open game pinned. It needs a small part of it.
+const PINNED_EFFORT: f64 = 1.0;
+
 /// What a solve costs beyond the effort CP-SAT counts: the exchange with the helper, and the replay and
 /// correction of a candidate (measured at about 3.6 ms a solve, where a unit of CP-SAT's effort is about 2.5 s).
 /// It also makes sure that a turn of solves CP-SAT counts as nothing comes to an end.
@@ -121,6 +140,13 @@ pub struct QuestionModel<'a> {
     effort: f64,
     sol_buf: Vec<i64>,
     pub total_cuts_added: usize,
+    /// The model's columns before its first correction. A model built with the same options has the same ones.
+    base_cols: usize,
+    /// The counterexamples on record the model was held against, each by its number, with the solution the model
+    /// had for it.
+    held: Vec<(u64, Held)>,
+    /// The solves that holding the model against counterexamples took (`admits`).
+    pub(crate) pinned_solves: u64,
 }
 
 impl<'a> QuestionModel<'a> {
@@ -221,11 +247,15 @@ impl<'a> QuestionModel<'a> {
             effort: 0.0,
             sol_buf: Vec::new(),
             total_cuts_added: 0,
+            base_cols: 0,
+            held: Vec::new(),
+            pinned_solves: 0,
         };
 
         if !backend.open_games.is_empty() {
             backend.build_eager_model();
         }
+        backend.base_cols = backend.model.columns();
         Some(backend)
     }
 
@@ -285,13 +315,7 @@ impl<'a> QuestionModel<'a> {
             constant: 0,
             terms,
         };
-        let (lo, hi) = norm_expr.bounds(&self.model.col_int_bounds);
-        let b = self.model.add_binary_var();
-        if hi < rhs_adj {
-            self.model.set_col_bounds(b, 0, 0);
-        } else if lo < rhs_adj {
-            self.model.add_indicator_ge(b, false, &norm_expr, rhs_adj);
-        }
+        let b = self.model.imply_ge(&norm_expr, rhs_adj);
         self.imply_cache.insert(key, b);
         b
     }
@@ -1393,6 +1417,107 @@ impl<'a> QuestionModel<'a> {
         };
         self.reset_cube_bounds();
         turn
+    }
+
+    /// Which of the two sets of first rows the model has: the lean one (0), or the one with the rows written to make
+    /// the solver faster (1). Two models of a list with the same set have the same first columns.
+    pub(crate) fn family(&self) -> usize {
+        usize::from(self.optional_rows)
+    }
+
+    /// The values the model's first columns have in the solution it holds for counterexample `id`.
+    pub(crate) fn base_of(&self, id: u64) -> Option<&[i64]> {
+        self.held.iter().find(|(held_id, _)| *held_id == id).map(|(_, held)| &held.values()[..self.base_cols])
+    }
+
+    /// Drops the solutions held for counterexamples that are not on record any more.
+    pub(crate) fn forget_held(&mut self, on_record: impl Fn(u64) -> bool) {
+        self.held.retain(|(id, _)| on_record(*id));
+    }
+
+    /// The values of the three columns of an open game that ended as `outcome`.
+    fn game_values(outcome: Outcome) -> [i64; 3] {
+        match outcome {
+            Outcome::HomeWin => [1, 0, 1],
+            Outcome::Tie => [0, 1, 1],
+            _ => [0, 0, 0],
+        }
+    }
+
+    /// Whether `values` has every open game as in `results`.
+    fn games_as_in(&self, values: &[i64], results: &[Outcome]) -> bool {
+        self.open_games.iter().enumerate().all(|(k, &g)| {
+            let cols = [self.wh_cols[k], self.wt_cols[k], self.wha_cols[k]];
+            cols.into_iter().zip(Self::game_values(results[g])).all(|(col, value)| values.get(col as usize) == Some(&value))
+        })
+    }
+
+    /// Whether the model has a solution with every open game as in `results`: counterexample `id` of the list, a
+    /// completion that the seeding code accepts as a counterexample and that agrees with the model's base. A model
+    /// that has none has a wrong row.
+    ///
+    /// The solution the model had for it the last time is tried first, with the columns and rows added since
+    /// (`IntModel::follows`); for a model that has not seen it, `base`: the first columns of the solution that
+    /// another model with the same first rows has for it, which this model holds against every row of its own.
+    /// Where that gives no solution the solver is asked, with every open game pinned, and its solution is held
+    /// against the games, the domains and every row here before it is kept. The solver is not asked past `cut_at`.
+    /// The model is left as it was, but for what it holds.
+    ///
+    /// `id` names one completion for as long as the model lives. What is held under it is used only while its games
+    /// are the ones of `results`.
+    pub fn admits(&mut self, id: u64, results: &[Outcome], base: Option<&[i64]>, cut_at: Option<Instant>) -> Admits {
+        if self.open_games.iter().any(|&g| results[g] == Outcome::Unplayed) {
+            return Admits::Unknown;
+        }
+        if let Some(at) = self.held.iter().position(|(held_id, _)| *held_id == id) {
+            if self.games_as_in(self.held[at].1.values(), results) && self.model.follows(&mut self.held[at].1) {
+                return Admits::Yes;
+            }
+            self.held.swap_remove(at);
+        } else if let Some(base) = base.filter(|base| base.len() == self.base_cols && self.games_as_in(base, results)) {
+            let mut held = Held::of(base.to_vec());
+            if self.model.follows(&mut held) {
+                self.held.push((id, held));
+                return Admits::Yes;
+            }
+        }
+
+        // Before a solve the worker can go to another task, as between the solves of a turn.
+        crate::turns::breathe();
+        let seconds = cut_at.map(|at| at.saturating_duration_since(Instant::now()).as_secs_f64());
+        if seconds.is_some_and(|s| s <= 0.0) {
+            return Admits::Unknown;
+        }
+        let mut asked = Vec::new();
+        for (k, &g) in self.open_games.iter().enumerate() {
+            let cols = [self.wh_cols[k], self.wt_cols[k], self.wha_cols[k]];
+            for (col, value) in cols.into_iter().zip(Self::game_values(results[g])) {
+                asked.push((col, self.model.temp_col_bounds(col)));
+                self.model.set_temp_col_bounds(col, value, value);
+            }
+        }
+        // The solve is not counted in the work of the list as a task (`turns::worked`), nor in the effort of its turns:
+        // whether a list is a long one, and with that what it lends, is the same with this check as without it.
+        let result = self.model.solve(SolveLimits { effort: Some(PINNED_EFFORT), seconds }, true, &mut self.sol_buf);
+        self.pinned_solves += 1;
+        for (col, bounds) in asked {
+            self.model.set_temp_col_bounds(col, bounds.0, bounds.1);
+        }
+        if let Some(why) = self.model.take_failure() {
+            return Admits::Failed(why);
+        }
+        match result {
+            SolveResult::Infeasible => Admits::No,
+            SolveResult::Unknown => Admits::Unknown,
+            SolveResult::Feasible => {
+                let mut held = Held::of(self.sol_buf.clone());
+                if !self.games_as_in(held.values(), results) || !self.model.follows(&mut held) {
+                    return Admits::Broken;
+                }
+                self.held.push((id, held));
+                Admits::Yes
+            }
+        }
     }
 
     /// Whether the model has no row about open game `k` beyond the one that ties its three columns together.

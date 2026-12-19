@@ -151,6 +151,39 @@ pub(crate) struct Row {
     pub terms: Vec<(i32, i64)>,
 }
 
+/// The column made for a threshold, the sum it is about, and the least value of the sum that goes with 1.
+struct Threshold {
+    col: i32,
+    terms: Vec<(i32, i64)>,
+    at_least: i128,
+}
+
+/// A value for each of a model's first columns that satisfied the model's first rows when it was last looked at
+/// (`IntModel::follows`): what is kept of a completion the model must have a solution for, so that only the rows
+/// added since need to be looked at the next time.
+///
+/// It belongs to the one model it was held against. What it says of the rows and domains it has been through is
+/// true of that model only, so it is never handed to another: another model gets the values alone (`Held::of`),
+/// and holds them against every row and domain of its own.
+#[derive(Clone, Default)]
+pub(crate) struct Held {
+    values: Vec<i64>,
+    rows_done: usize,
+    /// The model's count of narrowed domains when every domain was last looked at; `None` before the first time.
+    narrowed: Option<u64>,
+}
+
+impl Held {
+    /// Values that have not been held against any row or domain yet.
+    pub(crate) fn of(values: Vec<i64>) -> Self {
+        Self { values, rows_done: 0, narrowed: None }
+    }
+
+    pub(crate) fn values(&self) -> &[i64] {
+        &self.values
+    }
+}
+
 pub struct IntModel {
     /// The domain of each column. It only ever narrows: the rows built so far (their big-M constants and their open
     /// sides) rely on the domains they were built with.
@@ -170,6 +203,10 @@ pub struct IntModel {
     pub effort_used: f64,
     /// Why the last solve could not be made, if it could not.
     failure: Option<String>,
+    /// The columns made for a threshold (`reify_ge`, `imply_ge`), in the order of the columns.
+    thresholds: Vec<Threshold>,
+    /// How often the domain of a column narrowed after the column was made.
+    narrowed: u64,
 }
 
 impl Default for IntModel {
@@ -190,6 +227,8 @@ impl IntModel {
             remote: cpsat::Remote::default(),
             effort_used: 0.0,
             failure: None,
+            thresholds: Vec::new(),
+            narrowed: 0,
         }
     }
 
@@ -217,7 +256,18 @@ impl IntModel {
             self.infeasible = true;
             return;
         }
+        if (lb, ub) != (old_lb, old_ub) {
+            self.narrowed += 1;
+        }
         self.col_int_bounds[col as usize] = (lb, ub);
+    }
+
+    /// The same for the column that was made last, which nothing has looked at yet.
+    fn fix_new_col(&mut self, col: i32, value: i64) {
+        debug_assert_eq!(col as usize + 1, self.col_int_bounds.len());
+        let narrowed = self.narrowed;
+        self.set_col_bounds(col, value, value);
+        self.narrowed = narrowed;
     }
 
     /// Sets the column's bounds for the next solves and leaves its domain alone.
@@ -308,16 +358,99 @@ impl IntModel {
         let (lo, hi) = expr.bounds(&self.col_int_bounds);
         let b = self.add_binary_var();
         if lo >= rhs {
-            self.set_col_bounds(b, 1, 1);
+            self.fix_new_col(b, 1);
             return b;
         }
         if hi < rhs {
-            self.set_col_bounds(b, 0, 0);
+            self.fix_new_col(b, 0);
             return b;
         }
         self.add_indicator_ge(b, false, expr, rhs);
         self.add_indicator_le(b, true, expr, rhs - 1);
+        self.thresholds.push(Threshold { col: b, terms: expr.terms.clone(), at_least: i128::from(rhs) - i128::from(expr.constant) });
         b
+    }
+
+    /// A new binary column `b` with `b == 1 => expr >= rhs`, and no row for `b == 0`.
+    pub fn imply_ge(&mut self, expr: &MipExpr, rhs: i64) -> i32 {
+        let (lo, hi) = expr.bounds(&self.col_int_bounds);
+        let b = self.add_binary_var();
+        if hi < rhs {
+            self.fix_new_col(b, 0);
+            return b;
+        }
+        if lo < rhs {
+            self.add_indicator_ge(b, false, expr, rhs);
+        }
+        self.thresholds.push(Threshold { col: b, terms: expr.terms.clone(), at_least: i128::from(rhs) - i128::from(expr.constant) });
+        b
+    }
+
+    /// The number of columns.
+    pub fn columns(&self) -> usize {
+        self.col_int_bounds.len()
+    }
+
+    /// The sum of a row or of a threshold under `values`; `None` where a column has no value there, or the sum
+    /// does not fit (the values may be anything a helper sent).
+    fn sum_under(terms: &[(i32, i64)], values: &[i64]) -> Option<i128> {
+        let mut sum = 0i128;
+        for &(col, coeff) in terms {
+            sum = sum.checked_add(wide(coeff, *values.get(col as usize)?))?;
+        }
+        Some(sum)
+    }
+
+    /// Whether `held` goes on to a solution of the model as it is now. Each column the model has got since gets the
+    /// one value its domain leaves it, or, if it was made for a threshold, 1 where its sum reaches the threshold and
+    /// 0 where it does not; then every row added since is looked at, and every domain if one has narrowed.
+    ///
+    /// `true` is exact: `held` then is a solution, a value for every column inside its domain with every row
+    /// satisfied (given that it satisfied the rows it had been held against, which is why a `Held` stays with its
+    /// model). `false` says only that these values are not one, and leaves `held` as it was: the model may have
+    /// another solution with the same first columns.
+    ///
+    /// The domains are the ones the columns have for good. The bounds asked for the next solves
+    /// (`set_temp_col_bounds`) are not looked at: the caller sees to it that the values agree with the ones it means.
+    pub(crate) fn follows(&self, held: &mut Held) -> bool {
+        let (was, cols) = (held.values.len(), self.col_int_bounds.len());
+        if self.infeasible || was > cols || held.rows_done > self.rows.len() {
+            return false;
+        }
+        let mut threshold = self.thresholds.partition_point(|t| (t.col as usize) < was);
+        for col in was..cols {
+            let (lo, hi) = self.col_int_bounds[col];
+            let made_for = self.thresholds.get(threshold).filter(|t| t.col as usize == col);
+            threshold += usize::from(made_for.is_some());
+            let value = match made_for {
+                _ if lo == hi => Some(lo),
+                Some(t) => Self::sum_under(&t.terms, &held.values).map(|sum| i64::from(sum >= t.at_least)),
+                None => None,
+            };
+            match value.filter(|value| (lo..=hi).contains(value)) {
+                Some(value) => held.values.push(value),
+                None => {
+                    held.values.truncate(was);
+                    return false;
+                }
+            }
+        }
+        let domains_hold = held.narrowed == Some(self.narrowed)
+            || (0..was).all(|col| {
+                let (lo, hi) = self.col_int_bounds[col];
+                (lo..=hi).contains(&held.values[col])
+            });
+        let rows_hold = domains_hold
+            && self.rows[held.rows_done..].iter().all(|row| {
+                Self::sum_under(&row.terms, &held.values).is_some_and(|sum| i128::from(row.lo) <= sum && sum <= i128::from(row.hi))
+            });
+        if !rows_hold {
+            held.values.truncate(was);
+            return false;
+        }
+        held.rows_done = self.rows.len();
+        held.narrowed = Some(self.narrowed);
+        true
     }
 
     /// A clause over literals `(col, positive)`: at least one of them holds.
@@ -434,6 +567,92 @@ mod tests {
             sum.add_term(m.add_int_var(i64::MAX, i64::MAX), i64::MAX);
         }
         m.add_ge(&sum, 0);
+    }
+
+    /// A solution that is held goes on through what the model gets later: each column made for a threshold gets the
+    /// value its sum gives it, and the rows added since decide.
+    #[test]
+    fn a_held_solution_goes_on_through_new_columns_and_rows() {
+        let mut m = IntModel::new();
+        let (x, y) = (m.add_binary_var(), m.add_binary_var());
+        let mut sum = MipExpr::var(x, 1);
+        sum.add_term(y, 1);
+        sum.add_constant(10);
+        let mut held = Held::of(vec![1, 0]);
+        assert!(m.follows(&mut held));
+
+        let both = m.reify_ge(&sum, 12);
+        let one = m.reify_ge(&sum, 11);
+        let may = m.imply_ge(&sum, 11);
+        let may_not = m.imply_ge(&sum, 12);
+        let always = m.imply_ge(&sum, 10);
+        let never = m.reify_ge(&sum, 13);
+        assert!(m.follows(&mut held));
+        assert_eq!(held.values, [1, 0, 0, 1, 1, 0, 1, 0]);
+        assert_eq!((both, one, may, may_not, always, never), (2, 3, 4, 5, 6, 7));
+
+        m.add_clause(&[(both, true), (one, true)]);
+        assert!(m.follows(&mut held));
+        // A row these values do not satisfy: the answer is no, and what is held stays as it was.
+        let rows = held.rows_done;
+        m.add_clause(&[(both, true), (may_not, true)]);
+        assert!(!m.follows(&mut held));
+        assert_eq!((held.values.len(), held.rows_done), (8, rows));
+    }
+
+    /// Values the model has not seen are held against every row and every domain.
+    #[test]
+    fn values_new_to_a_model_are_held_against_all_of_it() {
+        let mut m = IntModel::new();
+        let x = m.add_int_var(0, 3);
+        m.add_int_var(2, 2);
+        m.add_ge(&MipExpr::var(x, 1), 2);
+        assert!(!m.follows(&mut Held::of(vec![1, 2])), "the row");
+        assert!(!m.follows(&mut Held::of(vec![2, 1])), "the domain");
+        assert!(!m.follows(&mut Held::of(vec![2, 2, 0])), "more values than columns");
+        assert!(!m.follows(&mut Held::of(vec![i64::MAX, 2])), "a value no solver should send");
+        assert!(m.follows(&mut Held::of(vec![2, 2])));
+        let mut short = Held::of(vec![3]);
+        assert!(m.follows(&mut short), "a column with one value left gets it");
+        assert_eq!(short.values, [3, 2]);
+    }
+
+    /// Where nothing says which value a new column takes, the answer is no: the solver is asked instead.
+    #[test]
+    fn a_column_follows_only_where_its_value_is_known() {
+        let mut m = IntModel::new();
+        m.add_binary_var();
+        let mut held = Held::of(vec![1]);
+        let free = m.add_binary_var();
+        assert!(!m.follows(&mut held));
+        assert_eq!(held.values, [1]);
+        m.set_col_bounds(free, 1, 1);
+        assert!(m.follows(&mut held));
+        assert_eq!(held.values, [1, 1]);
+        m.add_int_var(300, 300);
+        assert!(m.follows(&mut held));
+        assert_eq!(held.values, [1, 1, 300]);
+    }
+
+    /// A domain that narrows after a solution was held is held against it too, and a model without any solution
+    /// follows nothing.
+    #[test]
+    fn a_domain_that_narrows_later_is_seen() {
+        let mut m = IntModel::new();
+        let (x, y) = (m.add_binary_var(), m.add_binary_var());
+        let mut held = Held::of(vec![1, 0]);
+        assert!(m.follows(&mut held));
+        m.set_col_bounds(y, 0, 0);
+        assert!(m.follows(&mut held));
+        m.set_col_bounds(x, 0, 0);
+        assert!(!m.follows(&mut held));
+
+        let mut none = IntModel::new();
+        let z = none.add_binary_var();
+        let mut held = Held::of(vec![1]);
+        assert!(none.follows(&mut held));
+        none.add_ge(&MipExpr::var(z, 1), 2);
+        assert!(!none.follows(&mut held));
     }
 
     fn value(e: &MipExpr, sol: &[i64]) -> i64 {

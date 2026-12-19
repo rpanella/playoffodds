@@ -15,14 +15,18 @@
 //! - there is no "unknown": a question ends with an answer, unless the run is stopped from outside;
 //! - no answer depends on a clock: every allowance is a count of work;
 //! - a method that contradicts the seeding code is a fault of the engine and is reported as one, never turned into
-//!   an answer.
+//!   an answer;
+//! - a solver model that has no solution for a counterexample the list has on record has a wrong row, which is the
+//!   same fault. Each model is held against those counterexamples when it calls a way impossible and before a second
+//!   proof of its counts. Where that needs the solver and the run's stop has come, it is left undone: the check
+//!   finds a wrong row where it can, and what a model says rests on its proofs as before.
 
 use std::time::Instant;
 
 use standings_core::{ClinchTarget, Outcome, RulesModule, SeasonIndex, SeasonState, verify_completion};
 
 use crate::cpsat::solver_available;
-use crate::question_model::{QuestionModel, ModelOptions, Turn};
+use crate::question_model::{Admits, QuestionModel, ModelOptions, Turn};
 use crate::implicants::{MASK_ANY, MASK_AWAY, MASK_HOME, MASK_TIE};
 use crate::points_bnb::{exact_combinatorial_search, exact_combinatorial_search_game_only, points_branch_and_bound};
 use crate::status_search::{status_first_search, status_first_search_counted, status_first_search_takes};
@@ -141,6 +145,9 @@ pub struct AskStats {
     pub impossible_by_solver: u64,
     /// Questions the cheap searches did not answer.
     pub came_to_turns: u64,
+    /// The times a solver model was held against the counterexamples on record, and the solves that took.
+    pub record_checks: u64,
+    pub record_solves: u64,
     /// Rounds of turns, summed over the questions, and the most any one question took.
     pub rounds: u64,
     pub most_rounds: u32,
@@ -169,6 +176,14 @@ const MOST_ROUNDS: u32 = 20;
 const SECOND_PROOF_SEARCH_TURNS: u32 = 1;
 const SECOND_PROOF_LEAN_TURNS: u32 = 2;
 const SECOND_PROOF_EXACT_TURNS: u32 = 2;
+/// The counterexamples a list has on record at a time, to hold its solver models against: the latest to come on
+/// record of all the completions that passed the replay, whether one answered a question or the list made it from
+/// one it had. One that is replayed again while it is on record keeps its place, and leaves when as many others
+/// have come after it. Which ones are kept decides what the check finds. With the wrong row of plan 23.5 back, on NO 2025 wk 12, top seed,
+/// eliminate, the latest 16 showed the row at question 304, 109 questions before a second proof did. A sample of 64
+/// of all the list had found did not show it, and neither did the latest 64 of those that answered a question: most
+/// of those are the solver's own, and a model has a solution for what it proposed itself.
+const COUNTEREXAMPLES_ON_RECORD: usize = 64;
 
 /// Whether `wide` allows every result that `way` allows, game by game.
 fn contains(wide: &[u8], way: &[u8]) -> bool {
@@ -233,6 +248,14 @@ impl Stage {
 const STATUS: usize = 0;
 const EXACT: usize = 1;
 
+/// A counterexample on record: its number on the list, the completion, and for each of the two sets of first rows a
+/// model can have (`QuestionModel::family`) the first columns of a solution that a model had for it.
+struct Recorded {
+    id: u64,
+    results: Vec<Outcome>,
+    base: [Option<Vec<i64>>; 2],
+}
+
 /// Answers the questions of one list: one team, one target, clinch or elimination, one week.
 pub struct Asker<'a> {
     idx: &'a SeasonIndex,
@@ -250,6 +273,10 @@ pub struct Asker<'a> {
     /// games the team only does worse (or better) at every step of the seeding rules.
     base: SeasonState,
     scratch: SeasonState,
+    /// The latest completions that passed the replay as counterexamples on this list, and how many there were in
+    /// all. Every solver model of the list must have a solution for each one on record (`held_against_record`).
+    on_record: Vec<Recorded>,
+    recorded: u64,
     open_games: Vec<usize>,
     col_of_game: Vec<Option<usize>>,
     model: Option<QuestionModel<'a>>,
@@ -323,6 +350,8 @@ impl<'a> Asker<'a> {
             week_games: week_games.to_vec(),
             own_win,
             scratch: base.clone(),
+            on_record: Vec::new(),
+            recorded: 0,
             base,
             open_games,
             col_of_game,
@@ -344,6 +373,12 @@ impl<'a> Asker<'a> {
         if let Some(model) = self.model.as_mut() {
             model.add_wrong_row_for_test(0);
         }
+    }
+
+    /// For the test of what a cut leaves undone only: the time at which a turn or a solve is cut, from here on.
+    #[doc(hidden)]
+    pub fn set_cut_for_test(&mut self, cut_at: Option<Instant>) {
+        self.options.cut_at = cut_at;
     }
 
     /// The time at which the run is stopped, for what a list does between its questions.
@@ -480,8 +515,9 @@ impl<'a> Asker<'a> {
     /// assignments is kept for the list's later second proofs: all it carries from one way to the next is that
     /// certain completions, which the seeding code has replayed, are no counterexamples. A model that learns general
     /// correction rows is made afresh for every way, so that a wrong row learned on one way cannot help to prove
-    /// another. The last solve of a proof runs without presolve. The answer says which prover proved the way. A
-    /// counterexample found here means the list's model was wrong about the way, which is a fault.
+    /// another. The last solve of a proof runs without presolve. A model that has proven the way is held against the
+    /// counterexamples on record before its proof counts (`held_against_record`). The answer says which prover
+    /// proved the way. A counterexample found here means the list's model was wrong about the way, which is a fault.
     pub fn second_proof(&mut self, way: &[u8]) -> Result<Proof, Stop> {
         match self.second_proof_or_counterexample(way)? {
             Ok(proof) => Ok(proof),
@@ -590,12 +626,20 @@ impl<'a> Asker<'a> {
                 return Err(Stop::Fault(format!("a model of the second proof could not be built ({})", self.describe(&asked))));
             };
             let outcome = self.second_proof_on(&mut model, &asked, turns);
+            // A model that has proven the way is held against the counterexamples on record before the proof counts.
+            let wrong_row = match outcome {
+                Ok(Some(Ok(()))) => Self::held_against_record(&mut self.on_record, &mut model, self.options.cut_at, &mut self.stats),
+                _ => None,
+            };
             if kept {
                 self.second_models[slot] = Some(model);
             }
             let outcome = outcome?;
             if only.is_none() && proof != Proof::Solver {
                 self.second_stages[slot + 1].record(outcome.is_some());
+            }
+            if let Some(why) = wrong_row {
+                return Err(Stop::Fault(format!("a model of the second proof ({proof:?}) {why} ({})", self.describe(&asked))));
             }
             match outcome {
                 Some(Ok(())) => {
@@ -695,7 +739,7 @@ impl<'a> Asker<'a> {
     }
 
     /// The replay of a "possible" answer: the completion lies inside the way, agrees with every result already
-    /// settled, and the seeding code calls it a counterexample.
+    /// settled, and the seeding code calls it a counterexample. One that passes goes on record.
     fn replay(&mut self, way: &[u8], results: &[Outcome]) -> bool {
         for (v, &g) in self.week_games.iter().enumerate() {
             let bit = match results[g] {
@@ -715,7 +759,84 @@ impl<'a> Asker<'a> {
             }
             self.scratch.apply(self.idx, g, results[g], None);
         }
-        self.scratch.result == results && self.is_counterexample(&self.scratch)
+        let holds = self.scratch.result == results && self.is_counterexample(&self.scratch);
+        if holds && !self.on_record.iter().any(|known| known.results == results) {
+            if self.on_record.len() == COUNTEREXAMPLES_ON_RECORD {
+                self.on_record.remove(0);
+            }
+            self.recorded += 1;
+            self.on_record.push(Recorded { id: self.recorded, results: results.to_vec(), base: [None, None] });
+        }
+        holds
+    }
+
+    /// Holds a solver model against every counterexample on record: with every open game as in the counterexample
+    /// the model must have a solution (`QuestionModel::admits`). What is wrong where it has none: one of its rows
+    /// excludes a completion that the seeding code accepts as a counterexample, so nothing the model calls
+    /// impossible can be believed. The text names that completion, by the result of each game of the season in the
+    /// order of the games. A solver that could not be asked is the fault it is in a turn. A counterexample for
+    /// which the solver was needed and did not get to an answer says nothing.
+    fn held_against_record(
+        on_record: &mut [Recorded],
+        model: &mut QuestionModel<'a>,
+        cut_at: Option<Instant>,
+        stats: &mut AskStats,
+    ) -> Option<String> {
+        stats.record_checks += 1;
+        model.forget_held(|id| on_record.iter().any(|known| known.id == id));
+        let (family, solves_before) = (model.family(), model.pinned_solves);
+        let mut wrong = None;
+        // The latest first: they are the likeliest to show a row that was learned just now.
+        for known in on_record.iter_mut().rev() {
+            let what = match model.admits(known.id, &known.results, known.base[family].as_deref(), cut_at) {
+                Admits::Yes => {
+                    if known.base[family].is_none() {
+                        known.base[family] = model.base_of(known.id).map(<[i64]>::to_vec);
+                    }
+                    continue;
+                }
+                Admits::Unknown => continue,
+                Admits::Failed(why) => {
+                    wrong = Some(format!("could not be held against a counterexample on record: {why}"));
+                    break;
+                }
+                Admits::No => "has no solution for",
+                Admits::Broken => "got a solution from the solver that is none of the model as the engine has it, for",
+            };
+            let games: String = known
+                .results
+                .iter()
+                .map(|result| match result {
+                    Outcome::HomeWin => 'h',
+                    Outcome::AwayWin => 'a',
+                    Outcome::Tie => 't',
+                    Outcome::Unplayed => '-',
+                })
+                .collect();
+            wrong = Some(format!("{what} a completion that the seeding code accepts as a counterexample, the games in order {games}"));
+            break;
+        }
+        stats.record_solves += model.pinned_solves - solves_before;
+        wrong
+    }
+
+    /// The list's own model and the models kept for its second proofs, held against the counterexamples on record
+    /// once more, for the end of a list: a counterexample that turned up after a model last answered has not been
+    /// put to that model yet.
+    pub fn models_hold(&mut self) -> Result<(), Stop> {
+        let mut wrong = None;
+        for (which, model) in std::iter::once(&mut self.model).chain(self.second_models.iter_mut()).enumerate() {
+            if let Some(model) = model.as_mut()
+                && let Some(why) = Self::held_against_record(&mut self.on_record, model, self.options.cut_at, &mut self.stats)
+            {
+                wrong = Some((if which == 0 { "the list's model" } else { "a model kept for second proofs" }, why));
+                break;
+            }
+        }
+        match wrong {
+            None => Ok(()),
+            Some((name, why)) => Err(Stop::Fault(format!("{name} {why} ({})", self.describe(&vec![MASK_ANY; self.week_games.len()])))),
+        }
     }
 
     /// A completion a method returned as a counterexample, replayed. One that fails is a fault of that method.
@@ -943,6 +1064,12 @@ impl<'a> Asker<'a> {
             Turn::Failed(why) => Err(Stop::Fault(format!("{why} ({})", self.describe(way)))),
             Turn::Possible(results) => self.possible(way, results, Method::Solver, "the solver loop").map(Some),
             Turn::Impossible(proven) => {
+                // The model's word counts only while it has a solution for every counterexample on record.
+                if let Some(model) = self.model.as_mut()
+                    && let Some(why) = Self::held_against_record(&mut self.on_record, model, self.options.cut_at, &mut self.stats)
+                {
+                    return Err(Stop::Fault(format!("the list's model {why} ({})", self.describe(way))));
+                }
                 // The solver may prove a wider way than was asked: one that leaves out games its model does not use.
                 if contains(&proven, way) {
                     Ok(Some(Answer::Impossible { way: proven, by: Method::Solver }))

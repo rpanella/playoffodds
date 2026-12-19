@@ -2178,6 +2178,14 @@ fn solve_scenario_list(
     // become long says so before them, and the lists that wait for its ways do not wait through them.
     turns::say_if_long();
 
+    // A counterexample that turned up after a model last answered is put to that model before anything is written.
+    if fault.is_none()
+        && let Err(Stop::Fault(why)) = asker.models_hold()
+    {
+        fault = Some(why);
+        complete = false;
+    }
+
     // Every kept way was proven as it stands when it was kept, so only proven ways are written, merged or not.
     let written = if fault.is_some() {
         Written::default()

@@ -103,6 +103,8 @@ elif fault[0] == "bad":
 pub fn misbehaving() -> PathBuf {
     let folder = std::env::temp_dir().join(format!("standings-helper-faults-{}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
+    // Faults that an earlier process of the same number left behind are not this test's.
+    let _ = std::fs::remove_file(folder.join("faults"));
     std::fs::write(folder.join("sitecustomize.py"), SITECUSTOMIZE).unwrap();
     // SAFETY: the caller is a test that has a process of its own, and no other thread of it runs yet.
     unsafe { std::env::set_var("PYTHONPATH", &folder) };

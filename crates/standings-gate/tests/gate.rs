@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use standings_clinch::ask::{Answer, AskOptions, Asker, Balance, Mode};
+use standings_clinch::ask::{Answer, AskOptions, Asker, Balance, Methods, Mode, Stop};
 use standings_clinch::implicants::{MASK_ANY, MASK_AWAY, MASK_HOME, MASK_TIE};
 use standings_clinch::{
     ClinchOptions, ClinchQuestion, EarlierScenarios, GameCondition, GameResult, ReproveAnswer, ReproveClaim, ReproveGameCondition,
@@ -206,6 +206,134 @@ fn the_question_path_answers_as_every_completion_says() {
     let wrong = AskCheckOptions { wrong_row: true, ..opts };
     let report = ask_check(&load_season("random-3").unwrap(), &wrong);
     assert!(report.wrong > 0 && report.fails.iter().any(|f| f.contains(" solver ")), "{:?}", report.fails.first());
+}
+
+/// The models of a list are held against the counterexamples the list has on record: a model with a wrong row has no
+/// solution for a counterexample that a search found, and the list is told. The row here says that the list's first
+/// open game is a home win, so it is caught where a counterexample on record has that game end otherwise, and only
+/// there.
+#[test]
+fn a_wrong_row_is_caught_on_a_counterexample_on_record() {
+    let season = load_season("random-3").unwrap();
+    let idx = &season.idx;
+    let week = season.week.len();
+    let mut ways = vec![vec![MASK_ANY; week]];
+    for v in 0..week {
+        for result in [MASK_HOME, MASK_AWAY, MASK_TIE] {
+            let mut way = vec![MASK_ANY; week];
+            way[v] = result;
+            ways.push(way);
+        }
+    }
+    let (mut caught, mut held) = (0, 0);
+    for team in 0..idx.n {
+        for target in [ClinchTarget::Playoffs, ClinchTarget::Division, ClinchTarget::TopSeed] {
+            for want_make in [false, true] {
+                // The games of this list that are open: the team's own games after this week are settled for it.
+                let Some(first_open) = (0..idx.game_ids.len()).find(|&g| {
+                    season.baseline.result[g] == Outcome::Unplayed && (season.week.contains(&g) || (idx.home[g] != team && idx.away[g] != team))
+                }) else {
+                    continue;
+                };
+                let options = AskOptions { methods: Methods::SearchOnly, ..AskOptions::default() };
+                let mut asker = Asker::new(idx, &season.baseline, season.rules, team, target, want_make, Mode::Plain, &season.week, options);
+                let mut otherwise = false;
+                for way in &ways {
+                    if let Answer::Possible { results, .. } = asker.ask(way).unwrap() {
+                        otherwise |= results[first_open] != Outcome::HomeWin;
+                    }
+                }
+                assert!(asker.models_hold().is_ok(), "a list that has no model yet has none to hold");
+                asker.add_wrong_row_for_test();
+                // Past the cut of a run the solver is not asked, and a check that is left undone says nothing.
+                asker.set_cut_for_test(Some(Instant::now()));
+                assert!(asker.models_hold().is_ok());
+                asker.set_cut_for_test(None);
+                match asker.models_hold() {
+                    Err(Stop::Fault(why)) => {
+                        assert!(otherwise && why.starts_with("the list's model has no solution for a completion"), "{why}");
+                        // The fault names the completion, and it is one the wrong row excludes.
+                        let games = why.split("the games in order ").nth(1).and_then(|rest| rest.split(' ').next()).expect("the completion");
+                        assert!(games.len() == idx.game_ids.len() && games.as_bytes()[first_open] != b'h', "{why}");
+                        caught += 1;
+                    }
+                    Ok(()) => {
+                        assert!(!otherwise, "{} {target:?} {want_make}: the wrong row was not caught", idx.team_ids[team]);
+                        held += 1;
+                    }
+                    Err(Stop::Stopped) => panic!("nothing stops this run"),
+                }
+            }
+        }
+    }
+    assert!(caught > 0 && held > 0, "caught on {caught} lists, held on {held}");
+}
+
+/// A completion that the list hands in itself goes on record like one that answered a question, and a model is held
+/// against the record when it calls a way impossible, whatever that way is: the wrong row is caught on the completion
+/// before the model's word on another way counts. Without the completion on record the same model's word stands (the
+/// way is impossible in truth).
+#[test]
+fn a_wrong_row_is_caught_before_the_models_word_on_another_way_counts() {
+    let season = load_season("random-3").unwrap();
+    let idx = &season.idx;
+    let week = season.week.len();
+    let every = vec![MASK_ANY; week];
+    let mut ways = vec![every.clone()];
+    for v in 0..week {
+        for result in [MASK_HOME, MASK_AWAY, MASK_TIE] {
+            let mut way = every.clone();
+            way[v] = result;
+            ways.push(way);
+        }
+    }
+    let mut lists = 0;
+    for team in 0..idx.n {
+        for target in [ClinchTarget::Playoffs, ClinchTarget::Division, ClinchTarget::TopSeed] {
+            for want_make in [false, true] {
+                let Some(first_open) = (0..idx.game_ids.len()).find(|&g| {
+                    season.baseline.result[g] == Outcome::Unplayed && (season.week.contains(&g) || (idx.home[g] != team && idx.away[g] != team))
+                }) else {
+                    continue;
+                };
+                let asker = |methods| {
+                    let options = AskOptions { methods, ..AskOptions::default() };
+                    Asker::new(idx, &season.baseline, season.rules, team, target, want_make, Mode::Plain, &season.week, options)
+                };
+                // By the search: a counterexample the wrong row excludes, and a way without any that it lies outside.
+                let mut search = asker(Methods::SearchOnly);
+                let (mut excluded, mut impossible) = (None, Vec::new());
+                for way in &ways {
+                    match search.ask(way).unwrap() {
+                        Answer::Possible { results, .. } if results[first_open] != Outcome::HomeWin => excluded = Some(results),
+                        Answer::Possible { .. } => {}
+                        Answer::Impossible { .. } => impossible.push(way),
+                    }
+                }
+                let Some(completion) = excluded else {
+                    continue;
+                };
+                let outside = |way: &&&Vec<u8>| season.week.iter().zip(way.iter()).any(|(&g, &allowed)| (mask_of(completion[g]) & allowed) == 0);
+                let Some(&way) = impossible.iter().find(outside) else {
+                    continue;
+                };
+                lists += 1;
+
+                let mut alone = asker(Methods::SolverOnly);
+                alone.add_wrong_row_for_test();
+                assert!(matches!(alone.ask(way), Ok(Answer::Impossible { .. })));
+
+                let mut told = asker(Methods::SolverOnly);
+                assert!(told.holds(&every, &completion));
+                told.add_wrong_row_for_test();
+                match told.ask(way) {
+                    Err(Stop::Fault(why)) => assert!(why.starts_with("the list's model has no solution for a completion"), "{why}"),
+                    other => panic!("{} {target:?} {want_make}: the wrong row was not caught: {other:?}", idx.team_ids[team]),
+                }
+            }
+        }
+    }
+    assert!(lists > 0);
 }
 
 /// A team does not win out when it loses or ties a game of this week: such a way is answered at once, whatever the
