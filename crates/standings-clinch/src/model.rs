@@ -151,11 +151,21 @@ pub(crate) struct Row {
     pub terms: Vec<(i32, i64)>,
 }
 
-/// The column made for a threshold, the sum it is about, and the least value of the sum that goes with 1.
-struct Threshold {
+/// A column whose value follows from the columns before it, and the sum it is made from: what `IntModel::follows`
+/// needs to carry a held solution on to the column.
+struct Made {
     col: i32,
     terms: Vec<(i32, i64)>,
-    at_least: i128,
+    how: MadeHow,
+}
+
+enum MadeHow {
+    /// 1 where the sum reaches this value, and 0 where it does not (`reify_ge`, `imply_ge`).
+    Threshold(i128),
+    /// The sum and this constant (`add_sum_var`).
+    Sum(i64),
+    /// This binary column times the sum and this constant (`add_mccormick_product`).
+    Product(i32, i64),
 }
 
 /// A value for each of a model's first columns that satisfied the model's first rows when it was last looked at
@@ -203,8 +213,8 @@ pub struct IntModel {
     pub effort_used: f64,
     /// Why the last solve could not be made, if it could not.
     failure: Option<String>,
-    /// The columns made for a threshold (`reify_ge`, `imply_ge`), in the order of the columns.
-    thresholds: Vec<Threshold>,
+    /// The columns whose value follows from the columns before them, in the order of the columns.
+    made: Vec<Made>,
     /// How often the domain of a column narrowed after the column was made.
     narrowed: u64,
 }
@@ -227,7 +237,7 @@ impl IntModel {
             remote: cpsat::Remote::default(),
             effort_used: 0.0,
             failure: None,
-            thresholds: Vec::new(),
+            made: Vec::new(),
             narrowed: 0,
         }
     }
@@ -367,8 +377,47 @@ impl IntModel {
         }
         self.add_indicator_ge(b, false, expr, rhs);
         self.add_indicator_le(b, true, expr, rhs - 1);
-        self.thresholds.push(Threshold { col: b, terms: expr.terms.clone(), at_least: i128::from(rhs) - i128::from(expr.constant) });
+        self.made.push(Made { col: b, terms: expr.terms.clone(), how: MadeHow::Threshold(i128::from(rhs) - i128::from(expr.constant)) });
         b
+    }
+
+    /// A new column that is equal to `expr`.
+    pub fn add_sum_var(&mut self, expr: &MipExpr) -> i32 {
+        let (lo, hi) = expr.bounds(&self.col_int_bounds);
+        let col = self.add_int_var(lo, hi);
+        let mut same = expr.clone();
+        same.add_term(col, -1);
+        self.add_eq(&same, 0);
+        self.made.push(Made { col, terms: expr.terms.clone(), how: MadeHow::Sum(expr.constant) });
+        col
+    }
+
+    /// The product `bin * expr` as a linear expression: `lo * bin + w`, with a new column `w = bin * (expr - lo)`.
+    pub fn add_mccormick_product(&mut self, bin_col: i32, expr: &MipExpr) -> MipExpr {
+        let (lo, hi) = expr.bounds(&self.col_int_bounds);
+        if lo == hi {
+            return MipExpr::var(bin_col, lo);
+        }
+        let span = narrow(i128::from(hi) - i128::from(lo));
+        let w = self.add_int_var(0, span);
+        // w <= span * bin
+        let mut r1 = MipExpr::var(w, 1);
+        r1.add_term(bin_col, -span);
+        self.add_le(&r1, 0);
+        // w <= expr - lo
+        let mut r2 = MipExpr::var(w, 1);
+        r2.add_scaled(expr, -1);
+        self.add_le(&r2, narrow(-i128::from(lo)));
+        // w >= (expr - lo) - span * (1 - bin)
+        let mut r3 = MipExpr::var(w, 1);
+        r3.add_scaled(expr, -1);
+        r3.add_term(bin_col, -span);
+        self.add_ge(&r3, narrow(-i128::from(hi)));
+        self.made.push(Made { col: w, terms: expr.terms.clone(), how: MadeHow::Product(bin_col, narrow(i128::from(expr.constant) - i128::from(lo))) });
+
+        let mut out = MipExpr::var(w, 1);
+        out.add_term(bin_col, lo);
+        out
     }
 
     /// A new binary column `b` with `b == 1 => expr >= rhs`, and no row for `b == 0`.
@@ -382,7 +431,7 @@ impl IntModel {
         if lo < rhs {
             self.add_indicator_ge(b, false, expr, rhs);
         }
-        self.thresholds.push(Threshold { col: b, terms: expr.terms.clone(), at_least: i128::from(rhs) - i128::from(expr.constant) });
+        self.made.push(Made { col: b, terms: expr.terms.clone(), how: MadeHow::Threshold(i128::from(rhs) - i128::from(expr.constant)) });
         b
     }
 
@@ -402,8 +451,9 @@ impl IntModel {
     }
 
     /// Whether `held` goes on to a solution of the model as it is now. Each column the model has got since gets the
-    /// one value its domain leaves it, or, if it was made for a threshold, 1 where its sum reaches the threshold and
-    /// 0 where it does not; then every row added since is looked at, and every domain if one has narrowed.
+    /// one value its domain leaves it, or the value that follows from the columns before it: for a column made for
+    /// a threshold, 1 where its sum reaches the threshold and 0 where it does not; for a sum or a product, what it
+    /// comes to. Then every row added since is looked at, and every domain if one has narrowed.
     ///
     /// `true` is exact: `held` then is a solution, a value for every column inside its domain with every row
     /// satisfied (given that it satisfied the rows it had been held against, which is why a `Held` stays with its
@@ -417,14 +467,21 @@ impl IntModel {
         if self.infeasible || was > cols || held.rows_done > self.rows.len() {
             return false;
         }
-        let mut threshold = self.thresholds.partition_point(|t| (t.col as usize) < was);
+        let mut next = self.made.partition_point(|made| (made.col as usize) < was);
         for col in was..cols {
             let (lo, hi) = self.col_int_bounds[col];
-            let made_for = self.thresholds.get(threshold).filter(|t| t.col as usize == col);
-            threshold += usize::from(made_for.is_some());
-            let value = match made_for {
+            let made = self.made.get(next).filter(|made| made.col as usize == col);
+            next += usize::from(made.is_some());
+            let value = match made {
                 _ if lo == hi => Some(lo),
-                Some(t) => Self::sum_under(&t.terms, &held.values).map(|sum| i64::from(sum >= t.at_least)),
+                Some(made) => Self::sum_under(&made.terms, &held.values).and_then(|sum| match made.how {
+                    MadeHow::Threshold(at_least) => Some(i64::from(sum >= at_least)),
+                    MadeHow::Sum(constant) => i64::try_from(sum.checked_add(i128::from(constant))?).ok(),
+                    MadeHow::Product(bin, constant) => {
+                        let factor = i128::from(*held.values.get(bin as usize)?);
+                        i64::try_from(sum.checked_add(i128::from(constant))?.checked_mul(factor)?).ok()
+                    }
+                }),
                 None => None,
             };
             match value.filter(|value| (lo..=hi).contains(value)) {
@@ -615,6 +672,36 @@ mod tests {
         let mut short = Held::of(vec![3]);
         assert!(m.follows(&mut short), "a column with one value left gets it");
         assert_eq!(short.values, [3, 2]);
+    }
+
+    /// A sum and a product are carried on like a threshold: their columns get what they come to.
+    #[test]
+    fn a_held_solution_goes_on_through_sums_and_products() {
+        let mut m = IntModel::new();
+        let (x, y, z) = (m.add_int_var(0, 4), m.add_int_var(0, 4), m.add_binary_var());
+        let mut sum = MipExpr::var(x, 2);
+        sum.add_term(y, 1);
+        sum.add_constant(3);
+        let total = m.add_sum_var(&sum);
+        let product = m.add_mccormick_product(z, &sum);
+        // 2x + y + 3 is between 3 and 15: the product is 3z + w with a new column w = z * (2x + y).
+        assert_eq!(product.terms, [(z, 3), (total + 1, 1)]);
+        for (values, sum_is, w_is) in [([1, 2, 1], 7, 4), ([4, 0, 0], 11, 0), ([0, 0, 1], 3, 0), ([4, 4, 1], 15, 12)] {
+            let mut held = Held::of(values.to_vec());
+            assert!(m.follows(&mut held), "{values:?}");
+            assert_eq!(held.values[3..], [sum_is, w_is], "{values:?}");
+        }
+        // And the solver has the same values for the same columns.
+        assert!(cpsat::solver_available(), "the CP-SAT helper must start (set STANDINGS_PYTHON)");
+        let mut sol = Vec::new();
+        for (col, value) in [(x, 4), (y, 4), (z, 1)] {
+            m.set_temp_col_bounds(col, value, value);
+        }
+        assert_eq!(m.solve(SolveLimits::default(), true, &mut sol), SolveResult::Feasible);
+        assert_eq!(sol, [4, 4, 1, 15, 12]);
+        // A product with a factor that has one value is that value times the column, and no new column.
+        let fixed = m.add_int_var(5, 5);
+        assert_eq!(m.add_mccormick_product(z, &MipExpr::var(fixed, 2)).terms, [(z, 10)]);
     }
 
     /// Where nothing says which value a new column takes, the answer is no: the solver is asked instead.

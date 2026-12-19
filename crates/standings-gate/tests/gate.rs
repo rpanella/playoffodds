@@ -10,12 +10,13 @@ use standings_clinch::{
     ReproveOptions, Scenario, ScenarioOptions, ScenariosOutput, TeamResult, compute_clinch, compute_scenarios, reprove_claims,
 };
 use standings_gate::asks::{AskCheckOptions, ask_check};
-use standings_core::{ClinchTarget, GameStatus, Outcome, StandingsInput, verify_completion};
+use standings_core::{ClinchTarget, GameStatus, MAX_TEAMS, Outcome, StandingsInput, verify_completion};
 use standings_gate::check::{CheckOptions, check_output};
 use standings_gate::lists::{
     ListReport, RepeatReport, ResumeReport, all_inside, compare_lists, compare_resumed, compare_runs, compare_statuses, load_expected, strict_output,
 };
 use standings_gate::regions::{RegionOptions, check_regions};
+use standings_clinch::question_model::{ModelOptions, QuestionModel};
 use standings_gate::rows::{RowOptions, replay, row_test};
 use standings_gate::{Season, data_dir, data_names, input_path, load_season, mask_of, parse_results, read_input, read_text};
 
@@ -102,8 +103,8 @@ fn the_checker_passes_a_true_way() {
     assert_eq!((report.ways_checked, report.false_ways), (1, 0));
 }
 
-/// Each small season is a tie in which the model once went wrong, with the team it went wrong for. They stay so that
-/// a fault like it is caught if one comes back.
+/// Each small season is a tie in which the model once went wrong, with the team it went wrong for, but for the last,
+/// which is there for code that came back. They stay so that a fault like it is caught if one comes back.
 ///
 /// - The first four: three clause families of the model excluded real counterexamples (the sweep clauses, `swp3c`
 ///   and `pwccom3`; plan sections 16.2 and 17.2). The families are deleted.
@@ -134,6 +135,11 @@ fn the_checker_passes_a_true_way() {
 ///   division title, and a club of its division is below it. The correction row only said that club is not level
 ///   with the team. Above the team it takes the title, the club that had it joins the wild-card race, and in that
 ///   field the team gets the last place.
+/// - `division-tie-level-at-strength-of-victory` (the random season 2000022, on a schedule with the rows written to
+///   make the solver faster): a guard, no fault was found here. The team's division tie goes to the strength of
+///   victory, and the correction row is written from the exact comparison that phase 5 brought back. A club that
+///   went out at that step can end level with the club that went on as well as ahead of it; a row that says
+///   "ahead" alone excludes nine counterexamples of this season.
 #[test]
 fn the_row_test_is_clean_on_the_small_seasons() {
     let seasons = [
@@ -152,6 +158,7 @@ fn the_row_test_is_clean_on_the_small_seasons() {
         ("top-seed-tie-ahead-at-the-conference-record", "T"),
         ("wildcard-swept-before-the-last-place", "T"),
         ("wildcard-after-another-club-takes-the-division", "T"),
+        ("division-tie-level-at-strength-of-victory", "N0"),
     ];
     assert_eq!(seasons.map(|(name, _)| name.to_string()).to_vec(), {
         let mut stored = data_names("seasons", ".input.json");
@@ -334,6 +341,106 @@ fn a_wrong_row_is_caught_before_the_models_word_on_another_way_counts() {
         }
     }
     assert!(lists > 0);
+}
+
+/// The exact comparison of two clubs at the strength-of-victory step has the sign the seeding code's own sum has,
+/// in every completion of small seasons: stored ones and random ones of the three kinds, with clubs that meet twice,
+/// schedules of unequal length, wins at home and away, and ties. A club without a win among its settled games has
+/// no exact form, and no other club lacks one. The comparison is read from the model of each of the two playoff
+/// lists: a completion is a counterexample of one of them, and that model has to have a solution for it.
+#[test]
+fn the_exact_strength_of_victory_has_the_sign_of_the_seeding_codes() {
+    let mut names: Vec<String> = data_names("seasons", ".input.json");
+    names.extend([3, 9, 17, 1_000_002, 1_000_011, 2_000_001, 2_000_004, 2_000_013].map(|seed| format!("random-{seed}")));
+    let results = [Outcome::HomeWin, Outcome::AwayWin, Outcome::Tie];
+    let (mut compared, mut signs, mut without) = (0u64, [0u64; 3], 0u64);
+    for name in &names {
+        let season = load_season(name).unwrap();
+        let idx = &season.idx;
+        // The list of the first club that has an open game left when its own later games are settled.
+        let Some((team, base, open)) = (0..idx.n).find_map(|team| {
+            let mut base = season.baseline.clone();
+            for &g in &idx.team_games[team] {
+                if base.result[g] == Outcome::Unplayed && !season.week.contains(&g) {
+                    base.apply(idx, g, if idx.home[g] == team { Outcome::HomeWin } else { Outcome::AwayWin }, None);
+                }
+            }
+            let open: Vec<usize> = (0..idx.game_ids.len()).filter(|&g| base.result[g] == Outcome::Unplayed).collect();
+            (!open.is_empty() && open.len() <= 6).then_some((team, base, open))
+        }) else {
+            continue;
+        };
+        let mut col_of_game = vec![None; idx.game_ids.len()];
+        for (k, &g) in open.iter().enumerate() {
+            col_of_game[g] = Some(k);
+        }
+        let cols: Vec<Option<usize>> = (0..open.len()).map(Some).collect();
+        // The models of the two playoff lists: a completion answers the question of one of them, and that one has
+        // a solution for it.
+        let mut models = [true, false].map(|want_make| {
+            let (open, col_of_game, cols) = (open.clone(), col_of_game.clone(), cols.clone());
+            QuestionModel::new(idx, &base, season.rules, team, ClinchTarget::Playoffs, want_make, open.clone(), col_of_game, open, cols, ModelOptions::of_list())
+                .unwrap()
+        });
+        let settled_win = |club: usize| {
+            idx.team_games[club].iter().any(|&g| {
+                (idx.home[g] == club && base.result[g] == Outcome::HomeWin) || (idx.away[g] == club && base.result[g] == Outcome::AwayWin)
+            })
+        };
+        let clubs: Vec<usize> = idx.conf_teams[idx.conf_of[team]].iter().collect();
+        // Every completion, or every third of a season with six open games: there the first game's result goes
+        // round with the others, so that it has each of its three.
+        let all = 3usize.pow(open.len() as u32);
+        let third = all > 243;
+        for code in (0..if third { all / 3 } else { all }).map(|i| {
+            if third { 3 * i + (0..open.len()).map(|digit| i / 3usize.pow(digit as u32) % 3).sum::<usize>() % 3 } else { i }
+        }) {
+            let mut state = base.clone();
+            let mut c = code;
+            for &g in &open {
+                state.apply(idx, g, results[c % 3], None);
+                c /= 3;
+            }
+            // The seeding code's sum: the points and the games of every club beaten, once for each win.
+            let sov = |club: usize| {
+                let (mut num, mut den) = (0i64, 0i64);
+                for other in 0..idx.n {
+                    let wins = i64::from(state.h2h_w[club * MAX_TEAMS + other]);
+                    num += wins * state.pct_num(other);
+                    den += wins * state.pct_den(other);
+                }
+                (num, den)
+            };
+            // Two pairs of clubs for each completion, so that every pair has its turn.
+            for pick in 0..2 {
+                let a = clubs[(code + pick) % clubs.len()];
+                let b = clubs[(code / clubs.len() + pick + 1) % clubs.len()];
+                if a == b {
+                    continue;
+                }
+                for (model, want_make) in models.iter_mut().zip([true, false]) {
+                    let pair = format!("{name}: {} and {} in completion {code}", idx.team_ids[a], idx.team_ids[b]);
+                    // A completion is a counterexample of the list whose question it answers.
+                    let counterexample = verify_completion(idx, &state, season.rules, team, ClinchTarget::Playoffs, want_make, false, None);
+                    match model.exact_sov_sign_for_test(a, b, &state.result).unwrap_or_else(|why| panic!("{pair}: {why}")) {
+                        Some(Some(sign)) => {
+                            let ((num_a, den_a), (num_b, den_b)) = (sov(a), sov(b));
+                            assert!(settled_win(a) && settled_win(b) && den_a > 0 && den_b > 0, "{pair}: an exact form for a club without a win");
+                            assert_eq!(sign, (num_a * den_b - num_b * den_a).signum(), "{pair}");
+                            compared += 1;
+                            signs[(sign + 1) as usize] += 1;
+                        }
+                        Some(None) => assert!(!counterexample, "{pair}: the model has no solution for a counterexample of its list"),
+                        None => {
+                            assert!(!settled_win(a) || !settled_win(b), "{pair}: no exact form");
+                            without += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(compared > 2_000 && signs.iter().all(|&count| count > 50) && without > 0, "{compared} compared, signs {signs:?}, {without} without");
 }
 
 /// A team does not win out when it loses or ties a game of this week: such a way is answered at once, whatever the

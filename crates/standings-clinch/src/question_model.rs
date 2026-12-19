@@ -133,6 +133,20 @@ pub struct QuestionModel<'a> {
     top_dw_cols: [Option<i32>; MAX_TEAMS],
     /// Per-rival `(dw[i] && conf(i) >= conf(team))` binary for `(ClinchTarget::TopSeed, true)`.
     top_dw_ceq_cols: [Option<i32>; MAX_TEAMS],
+    /// Whether a correction at the strength-of-victory step compares the clubs exactly (`exact_sov_diff`): in the
+    /// model of an elimination list with the rows written to make the solver faster, where it corrects by general
+    /// rows. Before phase 4 those lists had the comparison, and the others never had it.
+    exact_sov: bool,
+    /// The products of a binary column and an expression that the exact comparison has made, by the column and a
+    /// number for the expression: the club whose points it is, or 20,000 and the column of a club's numerator;
+    /// with -1, the column that is 1 where the away side wins the game whose column this is.
+    products: HashMap<(i32, i32), MipExpr>,
+    /// For each club the exact comparison has met (`exact_sov`): the column of its numerator, the part of its
+    /// denominator that its settled games give, and for each of its open games the column that is 1 where the club
+    /// wins it with what the win adds to the denominator.
+    exact_sov_vars: [Option<(i32, i64, Vec<(i32, i64)>)>; MAX_TEAMS],
+    /// What every club's two points a game have in common, taken out of the denominators.
+    opp_den_gcd: i64,
     /// The rows written to make the solver faster are in the model (it is not a lean one).
     optional_rows: bool,
     exact_corrections: bool,
@@ -214,6 +228,11 @@ impl<'a> QuestionModel<'a> {
             .filter(|&i| i != team && (target != ClinchTarget::Division || idx.div_of[i] == own_div))
             .collect();
 
+        let mut opp_den_gcd = 0i64;
+        for club in 0..idx.n {
+            opp_den_gcd = gcd_i64(opp_den_gcd, 2 * i64::from(idx.scheduled_games_count[club]));
+        }
+
         let mut backend = Self {
             idx,
             rules,
@@ -242,6 +261,10 @@ impl<'a> QuestionModel<'a> {
             imply_cache: HashMap::new(),
             top_dw_cols: [None; MAX_TEAMS],
             top_dw_ceq_cols: [None; MAX_TEAMS],
+            exact_sov: optional_rows && want_make && !options.exact_corrections,
+            products: HashMap::new(),
+            exact_sov_vars: std::array::from_fn(|_| None),
+            opp_den_gcd: opp_den_gcd.max(1),
             optional_rows,
             exact_corrections: options.exact_corrections,
             effort: 0.0,
@@ -1488,21 +1511,10 @@ impl<'a> QuestionModel<'a> {
         if seconds.is_some_and(|s| s <= 0.0) {
             return Admits::Unknown;
         }
-        let mut asked = Vec::new();
-        for (k, &g) in self.open_games.iter().enumerate() {
-            let cols = [self.wh_cols[k], self.wt_cols[k], self.wha_cols[k]];
-            for (col, value) in cols.into_iter().zip(Self::game_values(results[g])) {
-                asked.push((col, self.model.temp_col_bounds(col)));
-                self.model.set_temp_col_bounds(col, value, value);
-            }
-        }
         // The solve is not counted in the work of the list as a task (`turns::worked`), nor in the effort of its turns:
         // whether a list is a long one, and with that what it lends, is the same with this check as without it.
-        let result = self.model.solve(SolveLimits { effort: Some(PINNED_EFFORT), seconds }, true, &mut self.sol_buf);
+        let result = self.solve_with_games(results, SolveLimits { effort: Some(PINNED_EFFORT), seconds });
         self.pinned_solves += 1;
-        for (col, bounds) in asked {
-            self.model.set_temp_col_bounds(col, bounds.0, bounds.1);
-        }
         if let Some(why) = self.model.take_failure() {
             return Admits::Failed(why);
         }
@@ -1518,6 +1530,45 @@ impl<'a> QuestionModel<'a> {
                 Admits::Yes
             }
         }
+    }
+
+    /// One solve with every open game pinned as in `results`. The solution, if there is one, is in `sol_buf`, and
+    /// the bounds asked for the games are put back.
+    fn solve_with_games(&mut self, results: &[Outcome], limits: SolveLimits) -> SolveResult {
+        let mut asked = Vec::new();
+        for (k, &g) in self.open_games.iter().enumerate() {
+            let cols = [self.wh_cols[k], self.wt_cols[k], self.wha_cols[k]];
+            for (col, value) in cols.into_iter().zip(Self::game_values(results[g])) {
+                asked.push((col, self.model.temp_col_bounds(col)));
+                self.model.set_temp_col_bounds(col, value, value);
+            }
+        }
+        let result = self.model.solve(limits, true, &mut self.sol_buf);
+        for (col, bounds) in asked {
+            self.model.set_temp_col_bounds(col, bounds.0, bounds.1);
+        }
+        result
+    }
+
+    /// For the test of the exact comparison only: the sign of the strength of victory of `a` less that of `b` as the
+    /// model's columns have it when the open games end as in `results`, a result for every game of the season. The
+    /// comparison is made whatever the model's options say of it. `Ok(None)` where it has no exact form for one of
+    /// the two clubs; `Ok(Some(None))` where the model has no solution with those games, as it has none for a
+    /// completion that cannot answer its question; an error where the solver did not answer.
+    #[doc(hidden)]
+    pub fn exact_sov_sign_for_test(&mut self, a: usize, b: usize, results: &[Outcome]) -> Result<Option<Option<i64>>, String> {
+        self.exact_sov = true;
+        let Some(diff) = self.exact_sov_diff(a, b) else {
+            return Ok(None);
+        };
+        match self.solve_with_games(results, SolveLimits::default()) {
+            SolveResult::Infeasible => return Ok(Some(None)),
+            SolveResult::Unknown => return Err(self.model.take_failure().unwrap_or_else(|| "the solver did not answer".to_string())),
+            SolveResult::Feasible => {}
+        }
+        let value: i128 =
+            i128::from(diff.constant) + diff.terms.iter().map(|&(col, coeff)| i128::from(coeff) * i128::from(self.sol_buf[col as usize])).sum::<i128>();
+        Ok(Some(Some(value.signum() as i64)))
     }
 
     /// Whether the model has no row about open game `k` beyond the one that ties its three columns together.
@@ -1969,28 +2020,31 @@ impl<'a> QuestionModel<'a> {
                         (dec.clubs, dec.survivors)
                     };
 
-                    // The games of the clubs at this step stay as the candidate has them; with those, the row is
-                    // about the records of the clubs they beat.
-                    for c in active_clubs.iter() {
-                        for &g in &self.idx.team_games[c] {
-                            if let Some(k) = self.col_of_game[g] {
-                                let v = vals[k];
-                                if self.idx.home[g] == c {
-                                    neg_clause.push((self.wh_cols[k], v != 2));
-                                } else {
-                                    neg_clause.push((self.wha_cols[k], v == 0));
+                    // Where the model has the exact comparison, the row is about how the clubs compare whoever
+                    // they beat. Otherwise the games of the clubs at this step stay as the candidate has them; with
+                    // those, the row is about the records of the clubs they beat.
+                    if !self.push_exact_sov_survivor_negations(active_clubs, active_surv, has_unknowable, &mut neg_clause) {
+                        for c in active_clubs.iter() {
+                            for &g in &self.idx.team_games[c] {
+                                if let Some(k) = self.col_of_game[g] {
+                                    let v = vals[k];
+                                    if self.idx.home[g] == c {
+                                        neg_clause.push((self.wh_cols[k], v != 2));
+                                    } else {
+                                        neg_clause.push((self.wha_cols[k], v == 0));
+                                    }
                                 }
                             }
                         }
+                        let exprs: Vec<(usize, MipExpr, i64)> = active_clubs
+                            .iter()
+                            .map(|c| {
+                                let (e, d) = self.sov_expr_for_scratch(c);
+                                (c, e, d)
+                            })
+                            .collect();
+                        self.push_ratio_survivor_negations(&exprs, active_surv, has_unknowable, &mut neg_clause);
                     }
-                    let exprs: Vec<(usize, MipExpr, i64)> = active_clubs
-                        .iter()
-                        .map(|c| {
-                            let (e, d) = self.sov_expr_for_scratch(c);
-                            (c, e, d)
-                        })
-                        .collect();
-                    self.push_ratio_survivor_negations(&exprs, active_surv, has_unknowable, &mut neg_clause);
                 }
                 StepId::HeadToHead => {
                     let exprs: Vec<(usize, MipExpr, i64)> = dec
@@ -2144,6 +2198,144 @@ impl<'a> QuestionModel<'a> {
                 _ => (self.wha_cols[k], true),
             })
             .collect()
+    }
+
+    /// The product of binary column `bin` and `expr`, made once; `key` names `expr`.
+    fn product(&mut self, bin: i32, key: i32, expr: &MipExpr) -> MipExpr {
+        if let Some(made) = self.products.get(&(bin, key)) {
+            return made.clone();
+        }
+        let product = self.model.add_mccormick_product(bin, expr);
+        self.products.insert((bin, key), product.clone());
+        product
+    }
+
+    /// The strength of victory of `club` as the seeding code has it for a finished season, in exact form: the
+    /// column of its numerator (the points of every club it beat, once for each win), the part of its denominator
+    /// that its settled games give, and for each of its open games the column that is 1 where the club wins it,
+    /// with what the win adds to the denominator. `None` where the model does not compare exactly (`exact_sov`),
+    /// and for a club that has no win among its settled games: its denominator can come to nothing, which the
+    /// seeding code treats as a case of its own.
+    fn get_or_build_exact_sov(&mut self, club: usize) -> Option<(i32, i64, Vec<(i32, i64)>)> {
+        if !self.exact_sov {
+            return None;
+        }
+        if let Some(made) = &self.exact_sov_vars[club] {
+            return Some(made.clone());
+        }
+        let (idx, gcd) = (self.idx, self.opp_den_gcd);
+        let den_of = move |opp: usize| 2 * i64::from(idx.scheduled_games_count[opp]) / gcd;
+        let mut base_den = 0i64;
+        let mut num = MipExpr::constant(0);
+        let mut open = Vec::new();
+        for &g in &self.idx.team_games[club] {
+            if self.col_of_game[g].is_some() {
+                open.push(g);
+            } else if (self.idx.home[g] == club && self.base.result[g] == Outcome::HomeWin)
+                || (self.idx.away[g] == club && self.base.result[g] == Outcome::AwayWin)
+            {
+                let opp = self.idx.opponent(g, club);
+                num.add_scaled(&self.pts_exprs[opp], 1);
+                base_den += den_of(opp);
+            }
+        }
+        if base_den <= 0 {
+            return None;
+        }
+
+        let mut open_terms = Vec::with_capacity(open.len());
+        for g in open {
+            let opp = self.idx.opponent(g, club);
+            let k = self.col_of_game[g].expect("an open game");
+            let wins = if self.idx.home[g] == club {
+                self.wh_cols[k]
+            } else if let Some(away_wins) = self.products.get(&(self.wha_cols[k], -1)) {
+                away_wins.terms[0].0
+            } else {
+                // The away side wins where the home side neither wins nor ties.
+                let mut not_home = MipExpr::constant(1);
+                not_home.add_term(self.wha_cols[k], -1);
+                let away_wins = self.model.add_sum_var(&not_home);
+                self.products.insert((self.wha_cols[k], -1), MipExpr::var(away_wins, 1));
+                away_wins
+            };
+            let opp_points = self.pts_exprs[opp].clone();
+            let won_points = self.product(wins, opp as i32, &opp_points);
+            num.add_scaled(&won_points, 1);
+            open_terms.push((wins, den_of(opp)));
+        }
+
+        let made = (self.model.add_sum_var(&num), base_den, open_terms);
+        self.exact_sov_vars[club] = Some(made.clone());
+        Some(made)
+    }
+
+    /// The strength of victory of `a` less that of `b`, multiplied by both denominators (which are above zero): its
+    /// sign is the sign of the difference.
+    fn exact_sov_diff(&mut self, a: usize, b: usize) -> Option<MipExpr> {
+        let (num_a, base_den_a, open_a) = self.get_or_build_exact_sov(a)?;
+        let (num_b, base_den_b, open_b) = self.get_or_build_exact_sov(b)?;
+        let mut diff = MipExpr::constant(0);
+        diff.add_term(num_a, base_den_b);
+        let num_a_expr = MipExpr::var(num_a, 1);
+        for (wins, den) in open_b {
+            let part = self.product(wins, 20_000 + num_a, &num_a_expr);
+            diff.add_scaled(&part, den);
+        }
+        diff.add_term(num_b, -base_den_a);
+        let num_b_expr = MipExpr::var(num_b, 1);
+        for (wins, den) in open_a {
+            let part = self.product(wins, 20_000 + num_b, &num_b_expr);
+            diff.add_scaled(&part, -den);
+        }
+        Some(diff)
+    }
+
+    /// The premises of a strength-of-victory step, negated, in exact form: how each club of the step compares with
+    /// one that went on (the team, if it did). `false`, with nothing added, where the model does not have the exact
+    /// comparison for every club of the step.
+    fn push_exact_sov_survivor_negations(
+        &mut self,
+        clubs: ClubSet,
+        survivors: ClubSet,
+        has_unknowable: bool,
+        neg_clause: &mut Vec<(i32, bool)>,
+    ) -> bool {
+        let rep = if survivors.contains(self.team) {
+            self.team
+        } else {
+            let Some(first) = survivors.first() else {
+                return false;
+            };
+            first
+        };
+        for c in clubs.iter() {
+            if self.get_or_build_exact_sov(c).is_none() {
+                return false;
+            }
+        }
+        let team_must_survive = !has_unknowable
+            && self.want_make
+            && (self.target == ClinchTarget::TopSeed || self.target == ClinchTarget::Division)
+            && rep == self.team;
+        for c in clubs.iter() {
+            if c == rep {
+                continue;
+            }
+            let diff = self.exact_sov_diff(rep, c).expect("built above for every club of the step");
+            if survivors.contains(c) {
+                if !team_must_survive {
+                    let lt0 = self.imply_ge_col(&diff.negated(), 1);
+                    neg_clause.push((lt0, true));
+                }
+                let gt0 = self.imply_ge_col(&diff, 1);
+                neg_clause.push((gt0, true));
+            } else {
+                let le0 = self.imply_ge_col(&diff.negated(), 0);
+                neg_clause.push((le0, true));
+            }
+        }
+        true
     }
 
     fn push_ratio_survivor_negations(
