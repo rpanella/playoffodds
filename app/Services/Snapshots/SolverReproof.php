@@ -640,16 +640,20 @@ class SolverReproof
      * search until then. It is the worst of its ways' after that, so a list with a contradicted way can still have
      * one left to the long search.
      *
+     * In the order the lists were written, which is put here and not asked of the database: a row holds its kept
+     * ways, hundreds of them in a large list, and MySQL fails a query that has it sort a row larger than its sort
+     * buffer ("Out of sort memory", 256 KB as installed).
+     *
      * @return Collection<int, ClinchScenario>
      */
     private static function listsAt(Snapshot $snapshot, ?string $at): Collection
     {
-        $lists = ClinchScenario::where(['snapshot_id' => $snapshot->id, 'by_solver' => true])->orderBy('id');
+        $lists = ClinchScenario::where(['snapshot_id' => $snapshot->id, 'by_solver' => true]);
         if ($at === null) {
-            return $lists->whereNull('reproof')->get();
+            return $lists->whereNull('reproof')->get()->sortBy('id')->values();
         }
 
-        return $lists->whereIn('reproof', [$at, self::CONTRADICTED])->get()
+        return $lists->whereIn('reproof', [$at, self::CONTRADICTED])->get()->sortBy('id')
             ->filter(fn (ClinchScenario $list): bool => in_array($at, $list->kept_reproof ?? [], true) || ($list->reproof === $at && ($list->solver_kept ?? []) === []))
             ->values();
     }

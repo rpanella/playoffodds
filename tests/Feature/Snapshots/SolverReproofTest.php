@@ -291,6 +291,37 @@ it('writes a list once, however many of its kept ways were searched', function (
         ->and($this->list->reproof)->toBe('undecided');
 });
 
+it('reads the lists to search without having the database sort them, and asks about them in the order they were written', function () {
+    // A row holds its kept ways. On production a list with 392 of them was larger than MySQL's sort buffer, and the
+    // query that sorted the lists failed every run of the job ("Out of sort memory").
+    $later = ($this->resting)(ClinchScenario::where(['snapshot_id' => $this->snapshot->id, 'outcome' => ClinchScenario::ELIMINATE])
+        ->where('id', '>', $this->list->id)->whereJsonLength('alternatives', '>', 0)->orderBy('id')->firstOrFail());
+    $this->status->update(['by_solver' => false]);
+    $team = fn (ClinchScenario $list): string => 'nfl-'.strtolower($list->seasonTeam->team->abbreviation);
+    $asked = [];
+    $this->partialMock(EngineCli::class, function (MockInterface $engine) use (&$asked): void {
+        $engine->shouldReceive('reprove')->once()->andReturnUsing(function (array $input) use (&$asked): array {
+            $asked = array_map(fn (array $claim): array => [$claim['team'], $claim['target']], $input['claims']);
+
+            return [
+                'schema' => 'reprove-output/1',
+                'input_digest' => (new EngineCli)->inputDigest($input),
+                'results' => array_map(fn (array $claim): array => ['answer' => 'confirmed', 'searched' => true] + $claim, $input['claims']),
+                'runtime_ms' => 5,
+            ];
+        });
+    });
+    $sorted = 0;
+    DB::listen(function (QueryExecuted $query) use (&$sorted): void {
+        $sorted += preg_match('/^select\b.*\bfrom\s+["`]clinch_scenarios["`].*\border by\b/is', $query->sql);
+    });
+
+    app(SolverReproof::class)->run($this->snapshot);
+
+    expect($sorted)->toBe(0)
+        ->and($asked)->toBe([[$team($this->list), $this->list->target], [$team($later), $later->target]]);
+});
+
 it('takes no list as proved while one of its ways to prove has no outcome, also when the row has none on record', function () {
     $ways = $this->list->alternatives;
     // Two ways to prove, and no record of their outcomes: the search confirms the first and has no time for the second.
