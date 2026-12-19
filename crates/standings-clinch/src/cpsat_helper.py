@@ -87,7 +87,12 @@ def main():
                 params.num_workers = 1
                 params.random_seed = 1
                 params.linearization_level = 2
-                params.cp_model_presolve = f[2] == b"1"
+                presolve = f[2] == b"1"
+                params.cp_model_presolve = presolve
+                if presolve:
+                    # One round of presolve. On the 975 recorded solves of a long list (DAL 2021 wk 15) a solve
+                    # took 0.72 of the time with one round, and none changed between "impossible" and a solution.
+                    params.max_presolve_iterations = 1
                 if f[3] != b"-":
                     params.max_deterministic_time = float(f[3])
                 if f[4] != b"-":

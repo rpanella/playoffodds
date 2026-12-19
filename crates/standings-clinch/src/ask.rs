@@ -182,7 +182,12 @@ struct Stage {
     answered: u16,
     tries: u32,
     skipped: u32,
+    /// For a solver model of second proofs: its tries in a row that settled nothing after it had sat out.
+    failed_returns: u32,
 }
+
+/// How often the wait of a solver model of second proofs doubles: 8 ways, 16, 32, and 64 from there on.
+const MOST_DOUBLINGS: u32 = 3;
 
 impl Stage {
     fn on(&mut self, need: u32) -> bool {
@@ -196,16 +201,32 @@ impl Stage {
     fn record(&mut self, answered: bool) {
         self.answered = (self.answered << 1) | u16::from(answered);
         self.tries += 1;
+        if answered {
+            self.failed_returns = 0;
+        }
     }
 
     /// The same for a prover of second proofs, of which a list has few: it sits out once it settled none of its
-    /// last two tries, and is tried again every eighth time.
-    fn on_in_second_proofs(&mut self) -> bool {
+    /// last two tries. The search is then tried again every eighth way, because a way it proves is one that can be
+    /// shown at once. A solver model (`waits_longer`) waits longer each time it comes back and settles nothing
+    /// again: 8 ways, then 16, 32, and 64 from there on, and 8 again once it has settled a way. One failed try of
+    /// the lean model and of the model with exact corrections costs several proofs by the copy of the list's
+    /// model: tried every eighth way they took 38% of the second proofs' time on LAC 2023 wk 14, top seed,
+    /// eliminate, and neither model settled any of its 989 second proofs.
+    fn on_in_second_proofs(&mut self, waits_longer: bool) -> bool {
         if self.tries < 2 || (self.answered & 0b11) != 0 {
             return true;
         }
         self.skipped += 1;
-        self.skipped % 8 == 0
+        if !waits_longer {
+            return self.skipped % 8 == 0;
+        }
+        if self.skipped < (8 << self.failed_returns.min(MOST_DOUBLINGS)) {
+            return false;
+        }
+        self.skipped = 0;
+        self.failed_returns += 1;
+        true
     }
 }
 
@@ -451,8 +472,9 @@ impl<'a> Asker<'a> {
     /// The lean model proves what counting proves. A way whose proof needs the tiebreak rows does not finish on it:
     /// a mid-season way that the list's model proved in 0.4 s was open after 135 s of search and lean model, which
     /// is why the later provers exist and the earlier ones are kept short. One of the first three that has settled
-    /// neither of its last two ways on a list sits out, and is tried again every eighth time (on top-seed lists
-    /// the search, the lean model and the third model together spent about ten seconds a way without settling one).
+    /// neither of its last two ways on a list sits out (on top-seed lists the search, the lean model and the third
+    /// model together spent about ten seconds a way without settling one). The search is tried again every eighth
+    /// way; the two models wait longer each time they come back and fail again (`Stage::on_in_second_proofs`).
     ///
     /// No model of a second proof has a correction of the list's own model. A model that corrects with exact
     /// assignments is kept for the list's later second proofs: all it carries from one way to the next is that
@@ -498,7 +520,7 @@ impl<'a> Asker<'a> {
         }
 
         // Where the search is the only prover it does not sit out, and it goes on until it answers.
-        if search_on && (!solver_on || self.second_stages[0].on_in_second_proofs()) {
+        if search_on && (!solver_on || self.second_stages[0].on_in_second_proofs(false)) {
             let turns = if solver_on { SECOND_PROOF_SEARCH_TURNS } else { MOST_ROUNDS };
             let mut status_first =
                 status_first_search_takes(self.idx, &self.base, self.team, self.target, &self.week_games, &asked);
@@ -537,7 +559,7 @@ impl<'a> Asker<'a> {
         for (slot, (options, turns, proof)) in provers.into_iter().enumerate() {
             let (turns, sits_out) = match only {
                 // The copy of the list's model is the prover of last resort and never sits out.
-                None => (turns, proof != Proof::Solver && !self.second_stages[slot + 1].on_in_second_proofs()),
+                None => (turns, proof != Proof::Solver && !self.second_stages[slot + 1].on_in_second_proofs(true)),
                 Some(only) => (MOST_ROUNDS, only != proof),
             };
             if sits_out {
@@ -928,6 +950,57 @@ impl<'a> Asker<'a> {
                     Err(Stop::Fault(format!("the solver loop proved a way that does not contain the one asked ({})", self.describe(way))))
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// How many ways a prover of second proofs sits out before it is tried again, having just failed a try. No
+    /// prover sits out more than 63 ways in a row.
+    fn ways_sat_out(stage: &mut Stage, waits_longer: bool) -> u32 {
+        (0..64).find(|_| stage.on_in_second_proofs(waits_longer)).expect("a prover that sat out 64 ways is tried again")
+    }
+
+    /// A solver model of second proofs that keeps failing is tried after 8 ways, then 16, 32 and 64, and no more
+    /// rarely than every 64th way; once it settles a way it is on again, and its next wait is the short one.
+    #[test]
+    fn a_solver_model_of_second_proofs_waits_longer_each_time_it_fails_again() {
+        let mut stage = Stage::default();
+        // Its first two tries are free, and both fail.
+        for _ in 0..2 {
+            assert!(stage.on_in_second_proofs(true));
+            stage.record(false);
+        }
+        for expected in [7, 15, 31, 63, 63, 63] {
+            assert_eq!(ways_sat_out(&mut stage, true), expected);
+            stage.record(false);
+        }
+
+        assert_eq!(ways_sat_out(&mut stage, true), 63);
+        stage.record(true);
+        // It settled one of its last two tries, so it has the next two whatever comes of the first.
+        assert!(stage.on_in_second_proofs(true));
+        stage.record(false);
+        assert!(stage.on_in_second_proofs(true));
+        stage.record(false);
+        assert_eq!(ways_sat_out(&mut stage, true), 7);
+    }
+
+    /// The search among the provers is tried again every eighth way however often it has failed: what it proves
+    /// can be shown without waiting for the re-proof.
+    #[test]
+    fn the_search_of_second_proofs_is_tried_again_every_eighth_way() {
+        let mut stage = Stage::default();
+        for _ in 0..2 {
+            assert!(stage.on_in_second_proofs(false));
+            stage.record(false);
+        }
+        for _ in 0..6 {
+            assert_eq!(ways_sat_out(&mut stage, false), 7);
+            stage.record(false);
         }
     }
 }
