@@ -250,7 +250,8 @@ impl<'a> List<'a> {
             // right, and comes back with a counterexample when it is not. Six times: as the engine runs it, by
             // its models without the search, and by each of the four provers alone (on a small season the search
             // would otherwise leave the models next to nothing, and the lean model the two after it). The model
-            // with exact corrections is kept from one way of the list to the next, which this checks too.
+            // with exact corrections and the copy of the list's model are kept from one way of the list to the
+            // next, which this checks too.
             if sample % 4 == 0 {
                 for which in 0..6 {
                     let (asker, name) = match which {

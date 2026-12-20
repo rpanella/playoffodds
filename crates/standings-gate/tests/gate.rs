@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use standings_clinch::ask::{Answer, AskOptions, Asker, Balance, Methods, Mode, Stop};
+use standings_clinch::ask::{Answer, AskOptions, Asker, Balance, Methods, Mode, Proof, SecondProof, Stop};
 use standings_clinch::implicants::{MASK_ANY, MASK_AWAY, MASK_HOME, MASK_TIE};
 use standings_clinch::{
     ClinchOptions, ClinchQuestion, EarlierScenarios, GameCondition, GameResult, ReproveAnswer, ReproveClaim, ReproveGameCondition,
@@ -336,6 +336,91 @@ fn a_wrong_row_is_caught_before_the_models_word_on_another_way_counts() {
                 match told.ask(way) {
                     Err(Stop::Fault(why)) => assert!(why.starts_with("the list's model has no solution for a completion"), "{why}"),
                     other => panic!("{} {target:?} {want_make}: the wrong row was not caught: {other:?}", idx.team_ids[team]),
+                }
+            }
+        }
+    }
+    assert!(lists > 0);
+}
+
+/// The copy of the list's model is kept for the list's second proofs, so a wrong row it has from one way is there
+/// when it proves the next. The row here says that the list's first open game is a home win, and the next way has
+/// that game end otherwise and has a counterexample: the copy calls it impossible by the wrong row alone. With that
+/// counterexample on record the proof does not count and the list is told, and a counterexample that comes on record
+/// after the copy's last proof is put to it at the end of the list. Without one on record the copy's word stands,
+/// although the way has a counterexample: the check finds a wrong row on the counterexamples a list has, and on no
+/// others.
+#[test]
+fn a_wrong_row_of_the_kept_copy_is_caught_on_a_counterexample_on_record() {
+    let season = load_season("random-3").unwrap();
+    let idx = &season.idx;
+    let week = season.week.len();
+    let every = vec![MASK_ANY; week];
+    let mut ways = vec![every.clone()];
+    for v in 0..week {
+        for result in [MASK_HOME, MASK_AWAY, MASK_TIE] {
+            let mut way = every.clone();
+            way[v] = result;
+            ways.push(way);
+        }
+    }
+    let mut lists = 0;
+    for team in 0..idx.n {
+        for target in [ClinchTarget::Playoffs, ClinchTarget::Division, ClinchTarget::TopSeed] {
+            for want_make in [false, true] {
+                let Some(first_open) = (0..idx.game_ids.len()).find(|&g| {
+                    season.baseline.result[g] == Outcome::Unplayed && (season.week.contains(&g) || (idx.home[g] != team && idx.away[g] != team))
+                }) else {
+                    continue;
+                };
+                let Some(first_in_week) = season.week.iter().position(|&g| g == first_open) else {
+                    continue;
+                };
+                let asker = |methods, second_proof| {
+                    let options = AskOptions { methods, second_proof, ..AskOptions::default() };
+                    Asker::new(idx, &season.baseline, season.rules, team, target, want_make, Mode::Plain, &season.week, options)
+                };
+                // By the search: a way without a counterexample, for the copy's first proof, and a way in which the
+                // first open game is no home win and that has one.
+                let mut search = asker(Methods::SearchOnly, SecondProof::Tiered);
+                let (mut impossible, mut excluded) = (None, None);
+                for way in &ways {
+                    match search.ask(way).unwrap() {
+                        Answer::Impossible { .. } => impossible = impossible.or(Some(way)),
+                        Answer::Possible { results, .. } if (way[first_in_week] & MASK_HOME) == 0 => excluded = Some((way, results)),
+                        Answer::Possible { .. } => {}
+                    }
+                }
+                let (Some(first), Some((next, completion))) = (impossible, excluded) else {
+                    continue;
+                };
+                lists += 1;
+                let label = format!("{} {target:?} {want_make}", idx.team_ids[team]);
+                let copy_alone = || asker(Methods::Both, SecondProof::Only(Proof::Solver));
+
+                // Nothing on record: the wrong row proves the next way.
+                let mut alone = copy_alone();
+                assert!(matches!(alone.second_proof_or_counterexample(first), Ok(Ok(Proof::Solver))), "{label}");
+                alone.add_wrong_row_to_kept_models_for_test();
+                assert!(matches!(alone.second_proof_or_counterexample(next), Ok(Ok(Proof::Solver))), "{label}");
+                assert!(alone.models_hold().is_ok(), "{label}");
+                // The counterexample comes on record after that proof: the end of the list finds the row.
+                assert!(alone.holds(&every, &completion), "{label}");
+                match alone.models_hold() {
+                    Err(Stop::Fault(why)) => assert!(why.starts_with("a model kept for second proofs has no solution for a completion"), "{why}"),
+                    other => panic!("{label}: the wrong row was not caught at the end of the list: {other:?}"),
+                }
+
+                // The counterexample on record first: the copy's proof of the next way does not count.
+                let mut told = copy_alone();
+                assert!(told.holds(&every, &completion), "{label}");
+                assert!(matches!(told.second_proof_or_counterexample(first), Ok(Ok(Proof::Solver))), "{label}");
+                told.add_wrong_row_to_kept_models_for_test();
+                match told.second_proof_or_counterexample(next) {
+                    Err(Stop::Fault(why)) => {
+                        assert!(why.starts_with("a model of the second proof (Solver) has no solution for a completion"), "{why}");
+                    }
+                    other => panic!("{label}: the wrong row was not caught: {other:?}"),
                 }
             }
         }

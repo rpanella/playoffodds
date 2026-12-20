@@ -66,7 +66,8 @@ pub enum Proof {
     /// A model with the list's rows, corrected with exact assignments only: the proof does not rest on the code that
     /// writes correction rows.
     ExactSolver,
-    /// A copy of the list's model, made for this way.
+    /// A copy of the list's model that has none of its corrections and learns its own. It is kept for the list's
+    /// second proofs, so its proof of a way can rest on a correction it learned on an earlier one.
     Solver,
 }
 
@@ -281,8 +282,8 @@ pub struct Asker<'a> {
     col_of_game: Vec<Option<usize>>,
     model: Option<QuestionModel<'a>>,
     /// The models of second proofs that are kept for the list, each in the place of its prover: those that correct
-    /// with exact assignments (the model with exact corrections; the lean one where it is asked to). A model is
-    /// built when it is first needed and does second proofs only.
+    /// with exact assignments (the model with exact corrections; the lean one where it is asked to), and the copy
+    /// of the list's model. A model is built when it is first needed and does second proofs only.
     second_models: [Option<QuestionModel<'a>>; 3],
     /// Whether the search, the lean model and the model with exact corrections deliver in second proofs on this list.
     second_stages: [Stage; 3],
@@ -371,6 +372,15 @@ impl<'a> Asker<'a> {
     pub fn add_wrong_row_for_test(&mut self) {
         self.build_model();
         if let Some(model) = self.model.as_mut() {
+            model.add_wrong_row_for_test(0);
+        }
+    }
+
+    /// For the test of the check of the kept models only: every model that is kept for second proofs so far gets a
+    /// row that is wrong on purpose.
+    #[doc(hidden)]
+    pub fn add_wrong_row_to_kept_models_for_test(&mut self) {
+        for model in self.second_models.iter_mut().flatten() {
             model.add_wrong_row_for_test(0);
         }
     }
@@ -513,11 +523,24 @@ impl<'a> Asker<'a> {
     ///
     /// No model of a second proof has a correction of the list's own model. A model that corrects with exact
     /// assignments is kept for the list's later second proofs: all it carries from one way to the next is that
-    /// certain completions, which the seeding code has replayed, are no counterexamples. A model that learns general
-    /// correction rows is made afresh for every way, so that a wrong row learned on one way cannot help to prove
-    /// another. The last solve of a proof runs without presolve. A model that has proven the way is held against the
-    /// counterexamples on record before its proof counts (`held_against_record`). The answer says which prover
-    /// proved the way. A counterexample found here means the list's model was wrong about the way, which is a fault.
+    /// certain completions, which the seeding code has replayed, are no counterexamples. The lean model learns
+    /// general correction rows in its two turns and is made afresh for every way, unless it is asked to correct
+    /// with exact assignments (`exact_second_proof`).
+    ///
+    /// The copy of the list's model learns general correction rows and is kept for the list as well. Made afresh
+    /// for every way it repeated work from one way to the next, and on some long lists that was most of their
+    /// time: the 34 second proofs of one clinch list took 118 of its 143 minutes, and 23 of 46 with the copy kept,
+    /// for the same ways. What that gives up: a wrong row the copy learned on one way can help it to prove another,
+    /// where a fresh copy would have had to come to a wrong row from a candidate inside that way. What stands
+    /// against it is a check and no proof. A model that has proven a way is held against the counterexamples on
+    /// record before its proof counts (`held_against_record`), and the kept models once more at the end of the
+    /// list: a row that is found to exclude one of them is a fault. The check sees a wrong row on those
+    /// counterexamples only, and where it needs the solver past the cut of a run it is left undone. Outside the
+    /// engine, the site does not show a way that only a solver model has proven before a search has proven it;
+    /// the engine has by then written the way, built on it, and may have lent it to another list.
+    ///
+    /// The last solve of a proof runs without presolve. The answer says which prover proved the way. A
+    /// counterexample found here means the list's model was wrong about the way, which is a fault.
     pub fn second_proof(&mut self, way: &[u8]) -> Result<Proof, Stop> {
         match self.second_proof_or_counterexample(way)? {
             Ok(proof) => Ok(proof),
@@ -602,7 +625,7 @@ impl<'a> Asker<'a> {
                 continue;
             }
             // A kept model is taken out of its place while it works, and put back whatever comes of it.
-            let kept = options.exact_corrections;
+            let kept = options.exact_corrections || proof == Proof::Solver;
             let model = match self.second_models[slot].take() {
                 Some(model) if kept => Some(model),
                 _ => {
