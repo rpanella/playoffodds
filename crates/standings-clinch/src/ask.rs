@@ -101,8 +101,8 @@ pub enum Methods {
 pub enum Balance {
     /// Always the solver.
     SolverFirst,
-    /// The method that has used less work on this list so far; work counts fourfold for a method that answered
-    /// none of the list's last eight questions that came to turns.
+    /// The method that has used less work on this list so far; work counts fourfold for a method that gave none of
+    /// the last eight answers of the list's turns.
     LessUsedFirst,
 }
 
@@ -164,9 +164,12 @@ const BOUND_NODES: usize = 32_768;
 const BOUND_WIDEN_NODES: usize = 8_192;
 const STATUS_NODES: usize = 2_000;
 const EXACT_NODES: usize = 2_000;
-// The first round's allowances; each later round has four times the one before.
+// The first round's allowances; each later round has four times the one before (`turn_allowances`).
 const TURN_NODES: usize = 32_000;
 const TURN_EFFORT: f64 = 0.05;
+/// The part of its allowance a method has in a round while it has given none of the last eight answers of the
+/// list's turns: a quarter.
+const LATE_PART: usize = 4;
 /// Search nodes that count as much as one unit of solver effort: for `Balance::LessUsedFirst`, and in the work of
 /// the list as a task (`turns::work`), to which the nodes of each of the search's turns are reported.
 const NODES_PER_EFFORT: f64 = 100_000.0;
@@ -422,7 +425,8 @@ impl<'a> Asker<'a> {
         }
     }
 
-    /// Whether the solver answered at least three quarters of the list's last sixteen questions that came to turns.
+    /// Whether the solver gave at least three quarters of the latest answers of the list's turns: of the last
+    /// sixteen, or of all there were while they are fewer, and never of fewer than eight.
     pub fn solver_answers_lately(&self) -> bool {
         let seen = self.turn_questions.min(16);
         let by_search = (self.turn_answers & ((1u32 << seen) - 1) as u16).count_ones();
@@ -961,6 +965,18 @@ impl<'a> Asker<'a> {
     }
 
     /// The search and the solver loop in turns, until one of them answers or `rounds` rounds have passed.
+    ///
+    /// A method that gave none of the last eight answers of the list's turns has a quarter of its allowance in each
+    /// round (`turn_allowances`). With the solver first, it otherwise has the use of up to its whole allowance on
+    /// every question that comes to turns before the search may answer, also on a list whose questions the search
+    /// answers; and a way the solver proves needs a second proof before the list keeps it, unless a proof the list
+    /// has covers it. On one clinch list with 47,243 ways the solver gave 16,473 answers in turns, was called
+    /// 63,528 times in all, and the list made 3,058 second proofs, in 150 minutes. With the quarter the search gave
+    /// every answer of the turns, the solver was called 647 times, and the same ways took 66 minutes; the list
+    /// asked other questions as well by then, so the gain is not the solver's time alone. The method is not
+    /// switched off: the first answer it gives in a turn gives it the whole allowance back. A question that uses
+    /// up its rounds is what it was, a probe without an answer and for `ask` a fault after 20 rounds; a method
+    /// still at a quarter has then had a quarter of its last allowance.
     fn turns(&mut self, way: &[u8], rounds: u32) -> Result<Option<Answer>, Stop> {
         self.stats.came_to_turns += 1;
         let search_on = self.options.methods != Methods::SolverOnly;
@@ -976,7 +992,8 @@ impl<'a> Asker<'a> {
             self.stopped()?;
             self.stats.rounds += 1;
             self.stats.most_rounds = self.stats.most_rounds.max(round + 1);
-            let grown = 4usize.saturating_pow(round);
+            // The record of the turns changes only with an answer, which ends the question.
+            let (nodes, effort) = turn_allowances(round, self.turn_answers, self.turn_questions);
             let solver_first = match self.options.balance {
                 Balance::SolverFirst => true,
                 Balance::LessUsedFirst => self.weighted_use(Method::Solver) <= self.weighted_use(Method::Search),
@@ -988,8 +1005,8 @@ impl<'a> Asker<'a> {
                     self.stopped()?;
                 }
                 let answer = match method {
-                    Method::Solver if solver_on => self.solver_turn(way, TURN_EFFORT * grown as f64)?,
-                    Method::Search if search_on => self.search_turn(way, TURN_NODES.saturating_mul(grown), &mut status_first)?,
+                    Method::Solver if solver_on => self.solver_turn(way, effort)?,
+                    Method::Search if search_on => self.search_turn(way, nodes, &mut status_first)?,
                     _ => None,
                 };
                 if let Some(answer) = answer {
@@ -1006,12 +1023,11 @@ impl<'a> Asker<'a> {
 
     /// The work a method has done on this list, on one scale, for `Balance::LessUsedFirst`.
     fn weighted_use(&self, method: Method) -> f64 {
-        let last_eight = self.turn_answers & 0xFF;
-        let (used, answered_none) = match method {
-            Method::Search => (self.stats.search_nodes as f64 / NODES_PER_EFFORT, last_eight == 0),
-            Method::Solver => (self.stats.solver_effort, last_eight == 0xFF),
+        let used = match method {
+            Method::Search => self.stats.search_nodes as f64 / NODES_PER_EFFORT,
+            Method::Solver => self.stats.solver_effort,
         };
-        if self.turn_questions >= 8 && answered_none { used * 4.0 } else { used }
+        if answered_none_lately(self.turn_answers, self.turn_questions, method) { used * 4.0 } else { used }
     }
 
     /// The search's turn: the status-first search, or the game-by-game search once the status-first search has
@@ -1104,9 +1120,94 @@ impl<'a> Asker<'a> {
     }
 }
 
+/// The search's nodes and the solver's effort for their turns in a round of a question, the first round being 0:
+/// four times the round before, and a quarter of that for a method that has answered none lately, which from the
+/// second round on has what its own round before would have been.
+fn turn_allowances(round: u32, answers: u16, questions: u32) -> (usize, f64) {
+    let grown = 4usize.saturating_pow(round);
+    let part = |method| if answered_none_lately(answers, questions, method) { LATE_PART } else { 1 };
+    (TURN_NODES.saturating_mul(grown) / part(Method::Search), TURN_EFFORT * grown as f64 / part(Method::Solver) as f64)
+}
+
+/// Whether a method gave none of the last eight answers of a list's turns. `answers` has a bit for each question
+/// that was answered in a turn, set when the search answered it, the newest lowest; `questions` is how many there
+/// were. A question that came to turns and was left open is not among them. With fewer than eight neither method
+/// has answered none. A list that asks one method only has every answer from that method, so the rule never falls
+/// on a method that is alone.
+fn answered_none_lately(answers: u16, questions: u32, method: Method) -> bool {
+    let last_eight = answers & 0xFF;
+    questions >= 8
+        && match method {
+            Method::Search => last_eight == 0,
+            Method::Solver => last_eight == 0xFF,
+        }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The record of a list's turns after these answers, the oldest first: `true` for one the search gave.
+    fn record_of(answers: &[bool]) -> (u16, u32) {
+        answers.iter().fold((0, 0), |(bits, questions), &by_search| ((bits << 1) | u16::from(by_search), questions + 1))
+    }
+
+    /// A method has answered none lately once the other one gave each of the last eight answers of the turns, and
+    /// no longer as soon as it gives one itself. Before the list has eight such answers that holds for neither.
+    #[test]
+    fn a_method_has_answered_none_lately_when_the_other_gave_the_last_eight_answers_of_the_turns() {
+        let lately = |answers: &[bool], method| {
+            let (bits, questions) = record_of(answers);
+            answered_none_lately(bits, questions, method)
+        };
+        for by_search in [false, true] {
+            let (other, it) =
+                if by_search { (Method::Search, Method::Solver) } else { (Method::Solver, Method::Search) };
+            let mut answers = vec![by_search; 7];
+            assert!(!lately(&answers, it) && !lately(&answers, other), "seven answers are too few");
+            answers.push(by_search);
+            assert!(lately(&answers, it) && !lately(&answers, other));
+            // Its own answer counts while it is one of the last eight.
+            answers.push(!by_search);
+            for _ in 0..7 {
+                assert!(!lately(&answers, it) && !lately(&answers, other));
+                answers.push(by_search);
+            }
+            assert!(!lately(&answers, it));
+            answers.push(by_search);
+            assert!(lately(&answers, it) && !lately(&answers, other));
+        }
+        // Older answers than the last eight do not count, however many the method gave.
+        let mut answers = vec![true; 30];
+        answers.extend([false; 8]);
+        assert!(lately(&answers, Method::Search) && !lately(&answers, Method::Solver));
+    }
+
+    /// What the two turns of a round are given: the first round's allowances and four times as much in the second,
+    /// and for the method that gave none of the last eight answers a quarter of that, the other one's unchanged.
+    #[test]
+    fn a_method_that_answered_none_lately_has_a_quarter_of_its_allowance_in_a_round() {
+        let allowances = |answers: &[bool], round| {
+            let (bits, questions) = record_of(answers);
+            turn_allowances(round, bits, questions)
+        };
+        // Nine answers, of which the search gave the eighth from the end.
+        let mixed = [false, true, false, false, false, false, false, false, false];
+        for full in [&[][..], &[true; 7][..], &[false; 7][..], &mixed[..]] {
+            assert_eq!(allowances(full, 0), (TURN_NODES, TURN_EFFORT));
+            assert_eq!(allowances(full, 1), (TURN_NODES * 4, TURN_EFFORT * 4.0));
+        }
+        let (by_search, by_solver) = ([true; 8], [false; 8]);
+        assert_eq!(allowances(&by_search, 0), (TURN_NODES, TURN_EFFORT / 4.0));
+        assert_eq!(allowances(&by_solver, 0), (TURN_NODES / 4, TURN_EFFORT));
+        assert_eq!(allowances(&by_search, 1), (TURN_NODES * 4, TURN_EFFORT));
+        assert_eq!(allowances(&by_solver, 1), (TURN_NODES, TURN_EFFORT * 4.0));
+        // The last round's allowances are those of the first, grown as often: nothing has saturated by then.
+        let last = MOST_ROUNDS - 1;
+        let grown = 4usize.checked_pow(last).and_then(|grown| grown.checked_mul(TURN_NODES).map(|_| grown)).unwrap();
+        assert_eq!(allowances(&by_solver, last), (TURN_NODES * grown / 4, TURN_EFFORT * grown as f64));
+        assert_eq!(allowances(&by_search, last), (TURN_NODES * grown, TURN_EFFORT * grown as f64 / 4.0));
+    }
 
     /// How many ways a prover of second proofs sits out before it is tried again, having just failed a try. No
     /// prover sits out more than 63 ways in a row.
