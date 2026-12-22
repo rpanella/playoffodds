@@ -90,9 +90,11 @@ def main():
                 presolve = f[2] == b"1"
                 params.cp_model_presolve = presolve
                 if presolve:
-                    # One round of presolve. On the 975 recorded solves of a long list (DAL 2021 wk 15) a solve
-                    # took 0.72 of the time with one round, and none changed between "impossible" and a solution.
-                    params.max_presolve_iterations = 1
+                    # At most two rounds of presolve, where CP-SAT's default is at most three. Measured on eighteen
+                    # long lists against one round, a list took 1.015 of its time with two and 1.108 with three
+                    # (geometric means). One is too few: the playoff clinch list of DAL 2022 wk 15 did not finish
+                    # in 30 minutes with one round, and takes 70 to 75 s with two and about 50 s with three.
+                    params.max_presolve_iterations = 2
                 if f[3] != b"-":
                     params.max_deterministic_time = float(f[3])
                 if f[4] != b"-":
