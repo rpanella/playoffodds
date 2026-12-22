@@ -39,7 +39,8 @@ pub fn runs(process: u32) -> bool {
 
 /// What Python runs before a helper's script when `misbehaving` has set it up. Each helper that starts writes the
 /// number of its process into `last`, and takes the first line of `faults` away, if there is one, to have that fault
-/// and no other. `dies <seconds>`: the process ends by itself so long after it started. `slow <seconds>`: it waits so
+/// and no other. `dies <seconds>`: the process ends by itself so long after it started. `dies asked`: it ends by
+/// itself when it is asked to solve, with the request read and no answer given. `slow <seconds>`: it waits so
 /// long before it does anything. `deaf`: it never reads a request. `bad`: it says it is no helper, and leaves a
 /// process behind that holds its error stream open for a while. `detach`: it starts the helper again as a process
 /// of its own, with its streams, and ends at once, as a wrapper does that does not wait for what it started; the
@@ -71,6 +72,20 @@ def taken():
 fault = taken()
 if fault is None:
     pass
+elif fault[0] == "dies" and fault[1] == "asked":
+    class Asked:
+        def __init__(self, requests):
+            self.requests = requests
+        def readline(self):
+            line = self.requests.readline()
+            if line.startswith(b"S "):
+                os._exit(1)
+            return line
+        def read(self, count):
+            return self.requests.read(count)
+    class Leaving:
+        buffer = Asked(sys.stdin.buffer)
+    sys.stdin = Leaving()
 elif fault[0] == "dies":
     timer = threading.Timer(float(fault[1]), lambda: os._exit(1))
     timer.daemon = True

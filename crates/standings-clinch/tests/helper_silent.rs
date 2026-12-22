@@ -107,15 +107,16 @@ fn a_helper_that_does_not_answer_is_given_up() {
     common::next_helpers(&faults, &["detach"]);
     assert_eq!(on_a_new_helper(small_model, SolveLimits::default()).0, SolveResult::Feasible);
 
-    // A helper that stops by itself five seconds after it started, which is in the middle of a solve that may use
-    // six units of effort. It is replaced, and the second helper runs out of the effort: no fault, and both
-    // attempts counted.
+    // A helper that stops by itself when it is asked for a solve that may use six units of effort. It is replaced,
+    // and the second helper runs out of the effort: no fault, and both attempts counted. (Not a helper that stops
+    // by the clock, as the ones below: how long six units of effort take is the machine's, and where they take
+    // less than the helper has to live, it answers and no helper is lost.)
     usual();
-    common::next_helpers(&faults, &["dies 5"]);
+    common::next_helpers(&faults, &["dies asked"]);
     let (result, failure, effort, _) = on_a_new_helper(common::hard_model, SolveLimits { effort: Some(6.0), seconds: None });
     assert_eq!((result, failure), (SolveResult::Unknown, None), "the second helper ran out of the effort, which is no fault");
-    assert!(effort > 11.9 && effort < 12.6, "the effort the lost attempt could have used is counted with the second's: {effort}");
     let said = notices();
+    assert!(effort > 11.9 && effort < 12.6, "the effort the lost attempt could have used is counted with the second's: {effort} ({said:?})");
     assert!(said.iter().any(|notice| notice.starts_with("a CP-SAT helper was replaced: ")), "{said:?}");
 
     // Two helpers in a row that stop in the middle of the solve: a fault, and both attempts counted with it.
